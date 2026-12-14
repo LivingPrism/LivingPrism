@@ -117,10 +117,6 @@ jobs:
           Copy-Item "CREDITS.md" "$stage\CREDITS.md" -Force
           Copy-Item "LICENSE" "$stage\LICENSE" -Force
 
-          # Smoke-test plain portable folder directly before zipping
-          & "$stage\LivingPrism.exe" --root "$stage" --check
-          if ($LASTEXITCODE -ne 0) { throw "Portable LivingPrism.exe --check failed with exit $LASTEXITCODE" }
-
           # Create plain inspectable POSIX-slash ZIP archive (zero SFX wrappers or packers)
           Add-Type -AssemblyName System.IO.Compression
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -136,6 +132,13 @@ jobs:
               }
             } finally { $za.Dispose() }
           } finally { $fs.Dispose() }
+
+          # Smoke-test extracting the exact release ZIP and running portable LivingPrism.exe --check
+          # (Start-Process -Wait is required because LivingPrism.exe uses windows_subsystem = "windows")
+          $verifyDir = Join-Path $PWD "verify_extract"
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $verifyDir)
+          $chk = Start-Process -FilePath "$verifyDir\LivingPrism.exe" -ArgumentList @('--root', $verifyDir, '--check') -Wait -PassThru
+          if ($chk.ExitCode -ne 0) { throw "Portable LivingPrism.exe --check failed with exit $($chk.ExitCode)" }
 
           # Emit SHA-256 for the plain ZIP archive AND every compiled binary inside it
           $lines = @(
