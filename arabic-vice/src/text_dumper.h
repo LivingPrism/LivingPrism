@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -72,13 +73,17 @@ struct StreamingRuntimeFns {
     const uint32_t*       storePoolCapPtr         = nullptr;  // game + 0x0AB44380 + 0x44
     const uint32_t*       tableMapNumGroupsPtr    = nullptr;  // game + 0x0AB44488
     const uint8_t* const* tableMapGroupsPtr       = nullptr;  // game + 0x0AB44490
-    const void*           textMetaDataStorePtr    = nullptr;  // game + 0x0AB44380 (optional; walked alongside g_TableNameMap)
-    const void*           textMetaDataStoreVtable = nullptr;  // game + 0x061CF6B0 (optional expected vtable)
-    ResolveStrIndexFn     resolveStrIndex         = nullptr;  // game + 0x03758580
-    StrRequestFn          request                 = nullptr;  // game + 0x04FEFC40
-    StrHasLoadedFn        hasLoaded               = nullptr;  // game + 0x04E7AC10
-    StrReleaseFn          release                 = nullptr;  // game + 0x04FEFC30
-    GetSlotObjectFn       getSlotObject           = nullptr;  // game + 0x004FFEF0
+    const void*           textMetaDataStorePtr       = nullptr;  // game + 0x0AB44380 (optional; walked alongside g_TableNameMap)
+    const void*           textMetaDataStoreVtable    = nullptr;  // game + 0x061CF6B0 (optional expected vtable)
+    ResolveStrIndexFn     resolveStrIndex            = nullptr;  // game + 0x03758580
+    StrRequestFn          request                    = nullptr;  // game + 0x04FEFC40
+    StrHasLoadedFn        hasLoaded                  = nullptr;  // game + 0x04E7AC10
+    StrReleaseFn          release                    = nullptr;  // game + 0x04FEFC30
+    GetSlotObjectFn       getSlotObject              = nullptr;  // game + 0x004FFEF0
+    const uint32_t*       mountedPacksCountPtr            = nullptr;  // game + 0x0AB4446C (optional; delta watch)
+    const uint32_t*       tableMapCountPtr                = nullptr;  // game + 0x0AB4448C (optional; delta watch)
+    bool                  textMetaDataStoreHasHashes      = false;    // true when textMetaDataStorePtr covers +0x80..+0x90 (hashNodes)
+    bool                  textMetaDataStoreHasLiveHashes  = false;    // true when textMetaDataStorePtr covers +0xA0..+0xA4 (live hash count)
 
     bool valid() const noexcept {
         return storeBaseIndexPtr && storePoolCapPtr && tableMapNumGroupsPtr && tableMapGroupsPtr &&
@@ -99,11 +104,20 @@ bool resolveStreamingRuntime1021(const uint8_t* gameBase, StreamingRuntimeFns& o
 struct FullDumpStats {
     size_t   tablesFound          = 0u;
     size_t   metaStoreTablesAdded = 0u;
+    size_t   hashNodeTablesAdded  = 0u;
+    size_t   unloadedSlotsQueued  = 0u;
     size_t   tablesDumped         = 0u;
     size_t   tablesRetried        = 0u;
     size_t   tablesSkipped        = 0u;
     size_t   totalRows            = 0u;
+    size_t   preloadedRows        = 0u;
     size_t   uniqueHashes         = 0u;
+    uint32_t deltaPasses          = 0u;
+    uint32_t allocatedCount       = 0u;
+    uint32_t hashNodeCount        = 0u;
+    uint32_t liveHashCount        = 0u;
+    uint32_t mountedPacksCount    = 0u;
+    uint32_t tableNameMapCount    = 0u;
     uint64_t elapsedMs            = 0u;
     bool     finished             = false;
     bool     ok                   = false;
@@ -117,6 +131,7 @@ public:
     static constexpr uint32_t kWaveTimeoutTicks    = 150u;
     static constexpr uint64_t kWaveTimeoutMs       = 3000ull;
     static constexpr uint64_t kDefaultBootDelayMs  = 30000ull;
+    static constexpr uint64_t kDefaultDeltaPollMs  = 2000ull;
     static constexpr uint8_t  kDefaultMaxRetries   = 2u;
     static constexpr uint32_t kInvalidStrIndex     = 0x0FFFFFFFu;
 
@@ -155,18 +170,27 @@ public:
     }
     uint64_t initMs() const noexcept { return initMs_; }
 
-    // True once post-boot delay has elapsed (or already streaming); safe to check before latching a thread.
+    // True once post-boot delay has elapsed (or already streaming/watching deltas); safe before latching a thread.
     bool isBootDelayElapsed(uint64_t nowMs) const noexcept {
         const State s = state_.load(std::memory_order_acquire);
-        if (s == State::StreamingWave) return true;
+        if (s == State::StreamingWave || s == State::Done) return true;
         if (s != State::WaitingBoot || initMs_ == 0ull || nowMs < initMs_) return false;
         return (nowMs - initMs_) >= minBootDelayMs_;
+    }
+
+    // Cheap O(1) throttle check used in State::Done before polling growth counters for continuous delta re-scans.
+    bool shouldPollDelta(uint64_t nowMs) const noexcept {
+        if (state_.load(std::memory_order_acquire) != State::Done) return false;
+        if (deltaPollIntervalMs_ == 0ull) return true;
+        const uint64_t prev = lastDeltaCheckMs_.load(std::memory_order_relaxed);
+        return (nowMs < prev) || ((nowMs - prev) >= deltaPollIntervalMs_);
     }
 
     // Latches ownerTid via CAS strictly AFTER isBootDelayElapsed(nowMs) so early boot/Scaleform threads
     // (t < minBootDelayMs_) can never steal ownership before 3D gameplay starts.
     bool tryClaimThread(uint64_t nowMs, uint32_t tid, std::atomic<uint32_t>& ownerTid) const noexcept {
-        if (isFinished() || !isBootDelayElapsed(nowMs) || tid == 0u) return false;
+        const State s = state_.load(std::memory_order_acquire);
+        if (s == State::Idle || s == State::Failed || !isBootDelayElapsed(nowMs) || tid == 0u) return false;
         uint32_t expected = ownerTid.load(std::memory_order_acquire);
         if (expected == 0u) {
             if (!ownerTid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) {
@@ -197,8 +221,21 @@ private:
         bool      dumped    = false;
     };
 
+    struct DiagCounts {
+        uint32_t allocatedCount    = 0u;
+        uint32_t hashNodeCount     = 0u;
+        uint32_t liveHashCount     = 0u;
+        uint32_t mountedPacksCount = 0u;
+        uint32_t tableNameMapCount = 0u;
+    };
+
+    DiagCounts readDiagCounts() const noexcept;
+    void preloadExistingCompleteTsv();
+    bool openTmpWithExistingPrefix();
     bool beginEnumeration(uint64_t nowMs);
+    bool tryBeginDeltaPass(uint64_t nowMs);
     bool enqueueExtraMetaStoreSlots(bool latchOnEmpty = true);
+    void recordDumpedSlot(uint32_t slotIdx, uint32_t tableNameHash, uint32_t assetHash);
     void startNextWave(uint64_t nowMs);
     void pollCurrentWave(uint64_t nowMs);
     void finishAndCommit(uint64_t nowMs);
@@ -209,27 +246,37 @@ private:
     StreamingRuntimeFns           rt_{};
     std::wstring                  outPath_;
     std::wstring                  tmpPath_;
-    LogFn                         logFn_             = nullptr;
+    LogFn                         logFn_               = nullptr;
     std::atomic<State>            state_{State::Idle};
-    uint64_t                      initMs_            = 0ull;
-    uint64_t                      startEnumMs_       = 0ull;
-    uint64_t                      lastTickMs_        = 0ull;
-    uint64_t                      minBootDelayMs_    = kDefaultBootDelayMs;
-    uint64_t                      minTickIntervalMs_ = 20ull;
-    uint8_t                       maxRetries_        = kDefaultMaxRetries;
-    bool                          metaStoreScanned_  = false;
-    uint32_t                      baseIndex_         = 0u;
-    uint32_t                      poolCap_           = 0u;
-    uint32_t                      waveTicks_         = 0u;
-    uint64_t                      waveStartMs_       = 0ull;
-    size_t                        waveCount_         = 0u;
-    size_t                        cursor_            = 0u;
+    std::atomic<uint64_t>         lastDeltaCheckMs_{0ull};
+    uint64_t                      initMs_              = 0ull;
+    uint64_t                      startEnumMs_         = 0ull;
+    uint64_t                      lastTickMs_          = 0ull;
+    uint64_t                      minBootDelayMs_      = kDefaultBootDelayMs;
+    uint64_t                      minTickIntervalMs_   = 20ull;
+    uint64_t                      deltaPollIntervalMs_ = kDefaultDeltaPollMs;
+    uint8_t                       maxRetries_          = kDefaultMaxRetries;
+    bool                          metaStoreScanned_    = false;
+    bool                          preloadedOnce_       = false;
+    uint32_t                      baseIndex_           = 0u;
+    uint32_t                      poolCap_             = 0u;
+    uint32_t                      lastAllocatedCount_  = 0u;
+    uint32_t                      lastHashNodeCount_   = 0u;
+    uint32_t                      lastLiveHashCount_   = 0u;
+    uint32_t                      lastMountedPacks_    = 0u;
+    uint32_t                      lastTableMapCount_   = 0u;
+    uint32_t                      waveTicks_           = 0u;
+    uint64_t                      waveStartMs_         = 0ull;
+    size_t                        waveCount_           = 0u;
+    size_t                        cursor_              = 0u;
     std::vector<TableDesc>        queue_;
     std::array<WaveSlot, kWaveSize> wave_{};
     std::ofstream                 outFile_;
     std::string                   writeBuf_;
     std::unordered_set<uint32_t>  uniqueLabels_;
-    std::unordered_set<uint32_t>  dumpedSlots_;
+    std::unordered_map<uint32_t, uint32_t> dumpedSlotFileHash_;
+    std::unordered_set<uint64_t>  dumpedTableAssets_;
+    std::unordered_set<uint32_t>  dumpedAssetHashes_;
     FullDumpStats                 stats_{};
 };
 

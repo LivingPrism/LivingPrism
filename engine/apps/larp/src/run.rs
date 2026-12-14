@@ -377,6 +377,9 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Synchronize pre-boot mod DLLs exporting `ArabicVice_WaitReady` AFTER the
+    // title image is mapped & Larp hooks are installed and BEFORE title code runs.
+    crate::mods::wait_mods_ready(5000);
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

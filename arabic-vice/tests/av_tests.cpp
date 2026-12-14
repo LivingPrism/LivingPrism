@@ -646,6 +646,9 @@ void testGameBinaryProloguesReadOnly() {
     CHECK(readRva(av::kRvaFindEntry, buf, sizeof(av::hooks::kPrologueFindEntry)));
     CHECK(std::memcmp(buf, av::hooks::kPrologueFindEntry, sizeof(av::hooks::kPrologueFindEntry)) == 0);
 
+    CHECK(readRva(av::kRvaTableHandleRelease, buf, sizeof(av::hooks::kPrologueTableHandleRelease)));
+    CHECK(std::memcmp(buf, av::hooks::kPrologueTableHandleRelease, sizeof(av::hooks::kPrologueTableHandleRelease)) == 0);
+
     CHECK(readRva(av::kRvaResolveSubstitution, buf, sizeof(av::hooks::kPrologueResolveSubstitution)));
     CHECK(std::memcmp(buf, av::hooks::kPrologueResolveSubstitution, sizeof(av::hooks::kPrologueResolveSubstitution)) == 0);
 
@@ -728,11 +731,15 @@ void testDllLoadFreePinnedSmoke() {
     HMODULE hMod = LoadLibraryW(dllPath.c_str());
     CHECK(hMod != nullptr);
     if (hMod) {
-        Sleep(10);
+        using WaitReadyFn = BOOL (WINAPI*)(DWORD);
+        const auto waitReady = reinterpret_cast<WaitReadyFn>(GetProcAddress(hMod, "ArabicVice_WaitReady"));
+        CHECK(waitReady != nullptr);
+        if (waitReady) {
+            CHECK(waitReady(5000u) != FALSE);
+        }
         CHECK(FreeLibrary(hMod) != FALSE);
         // Because DllMain pinned ArabicVice.dll BEFORE CreateThread, FreeLibrary must NOT unmap it!
         CHECK(GetModuleHandleW(dllPath.c_str()) == hMod);
-        Sleep(80);
     }
 
     // Verify bootWatcherThread ran, logged disabled stand-down, and closed ArabicVice.log cleanly.
@@ -2591,17 +2598,20 @@ void testSubstitutionsAndSubRingCap() {
     CHECK(formatted.find("~1~") != std::string::npos);
     CHECK(av::shaper::containsArabic(formatted));
 
-    // 4. Real-pack smoke check (when compiled arabic_pack.bin > 10 MB sits beside av_tests.exe):
-    //    verifies host-bound AVPK v2 load time (< 200ms target), speaker decrypt, UI label decrypt,
-    //    and lossless HotBuf::overflow decryption of a newly translated >1024B 0xDB982272 article!
+    // 4. Real-pack smoke check (when compiled arabic_pack.bin > 10 MB sits beside av_tests.exe or in parent build dir):
+    //    verifies host-bound AVPK v2 load time (< 500ms target), speaker decrypt, UI label decrypt,
+    //    lossless HotBuf::overflow decryption, v0.5.1 ~sl:/~t~ logical chunk order, and split subtitle chunks!
     wchar_t exePath[MAX_PATH]{};
     const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (exeLen > 0 && exeLen < MAX_PATH) {
         std::wstring dir(exePath, exeLen);
         const size_t slash = dir.find_last_of(L"\\/");
         dir = (slash == std::wstring::npos) ? L".\\" : dir.substr(0, slash + 1);
-        const std::wstring realPackPath = dir + L"arabic_pack.bin";
+        std::wstring realPackPath = dir + L"arabic_pack.bin";
         WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(realPackPath.c_str(), GetFileExInfoStandard, &fad)) {
+            realPackPath = dir + L"..\\arabic_pack.bin";
+        }
         if (GetFileAttributesExW(realPackPath.c_str(), GetFileExInfoStandard, &fad)) {
             const uint64_t fsz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
             if (fsz > (10ull << 20)) {
@@ -2617,19 +2627,627 @@ void testSubstitutionsAndSubRingCap() {
                             static_cast<unsigned long long>(fsz),
                             static_cast<unsigned long long>(loadMs));
                 CHECK(loadMs < 500ull);
-                CHECK(realPack.labelCount() >= 352000u);
-                CHECK(realPack.subtitleCount() >= 33000u);
-                CHECK(fsz < (40ull << 20));  // < 40 MB target
+                CHECK(realPack.labelCount() >= 352463u);
+                CHECK(realPack.subtitleCount() >= 230000u);
+                CHECK(fsz < (40ull << 20));  // < 40 MiB target (even with 234k+ subtitles via arena interning!)
 
-                // Verify new v0.5.0 speaker name, new prio-10 UI label, and new >1KB long 0xDB982272 doc!
+                // Verify speaker name, prio-10 UI label, >1KB long 0xDB982272 doc, and LP GFX native UI label!
                 const char* calSpk = realPack.findLabelText(av::joaatLower("Cal Hampton"));
                 CHECK(calSpk != nullptr && av::shaper::containsArabic(calSpk));
                 const char* vipLbl = realPack.findLabelText(0x34D068A6u);
                 CHECK(vipLbl != nullptr && av::shaper::containsArabic(vipLbl));
                 const char* longDoc = realPack.findLabelText(0x027F5FA8u);
                 CHECK(longDoc != nullptr && std::strlen(longDoc) > 2000u && av::shaper::containsArabic(longDoc));
+                const char* lpGfx = realPack.findLabelText(0xD3A0C438u);
+                CHECK(lpGfx != nullptr && std::string(lpGfx) == av::shaper::shapeVisualRtlUtf8("الرسوميات"));
+
+                // Verify v0.5.1 real ~sl: timed dialogue label has ZERO reversal across ~sl: chunks!
+                const char* slLbl = realPack.findLabelText(0x763451F2u);
+                CHECK(slLbl != nullptr);
+                if (slLbl) {
+                    const std::string slStr(slLbl);
+                    CHECK(slStr.rfind("~sl:0:3.36~", 0) == 0u);  // Leading ~sl: intact at index 0!
+                    const size_t sl2 = slStr.find("~sl:0.1~");
+                    CHECK(sl2 != std::string::npos && sl2 > 11u && sl2 + 8u < slStr.size());
+                    CHECK(av::shaper::containsArabic(slStr.substr(11u, sl2 - 11u)));
+                    CHECK(av::shaper::containsArabic(slStr.substr(sl2 + 8u)));
+                }
+
+                // Verify v0.5.1 real ~t~ speech label preserves ~t~ at index 0 with NO spurious ~s~!
+                const char* tLbl = realPack.findLabelText(0x125B2622u);
+                CHECK(tLbl != nullptr);
+                if (tLbl) {
+                    const std::string tStr(tLbl);
+                    CHECK(tStr.rfind("~t~", 0) == 0u);
+                    CHECK(tStr.find("~s~") == std::string::npos);
+                    CHECK(av::shaper::containsArabic(tStr));
+                }
+
+                // Verify v0.5.1 split ~sl: dialogue chunks match directly in hkSubtitleCtor lookup!
+                const char* chunk1 = realPack.findSubtitleExact("Well la-de-da!");
+                CHECK(chunk1 != nullptr && av::shaper::containsArabic(chunk1));
+                const char* chunk2 = realPack.findSubtitleExact("fuck I'll do anything.");
+                CHECK(chunk2 != nullptr && av::shaper::containsArabic(chunk2));
             }
         }
+    }
+}
+
+// ---- 17. v0.5.1 Speech Chunk Boundaries, FindEntry Handles, Speaker Limits & Full/Delta Dumper --
+namespace handle_mock {
+
+uint32_t  g_releaseCalls   = 0u;
+uint64_t* g_lastHandlePtr  = nullptr;
+uint64_t  g_lastReleasedVal = 0u;
+
+void __fastcall mockTableHandleRelease(uint64_t* handlePtr) {
+    ++g_releaseCalls;
+    g_lastHandlePtr   = handlePtr;
+    g_lastReleasedVal = handlePtr ? *handlePtr : 0u;
+    if (handlePtr) *handlePtr = 0xFFFFFFFF00000000ull;  // Mimics game Invalidate @ +0x009B31E0
+}
+
+void __fastcall mockTableHandleReleaseCrash(uint64_t* /*handlePtr*/) {
+    volatile uint32_t* bad = nullptr;
+    *bad = 0xBADu;
+}
+
+}  // namespace handle_mock
+
+void testV051RootCauseFixes() {
+    // 17a. Hard speech chunk boundaries (~sl:...~, ~rp~, ~t~, ~z~) in shapeVisualRtlUtf8 & wrapRtlLogical
+    {
+        const std::string c1 = "مرحبا بك في ليونيدا";
+        const std::string c2 = "انتبه للشرطة!";
+        const std::string c3 = "تحرك الآن.";
+        const std::string s1 = av::shaper::shapeVisualRtlUtf8(c1);
+        const std::string s2 = av::shaper::shapeVisualRtlUtf8(c2);
+        const std::string s3 = av::shaper::shapeVisualRtlUtf8(c3);
+
+        // Multi-chunk ~sl:...~ dialogue MUST preserve exact logical tag order & emit NOTHING before leading ~sl:!
+        const std::string timed = "~sl:0:1.97~" + c1 + "~sl:0.12~" + c2 + "~sl:0.35:2.4~" + c3;
+        const std::string shapedTimed = av::shaper::shapeVisualRtlUtf8(timed);
+        CHECK(shapedTimed == ("~sl:0:1.97~" + s1 + "~sl:0.12~" + s2 + "~sl:0.35:2.4~" + s3));
+        CHECK(shapedTimed.rfind("~sl:0:1.97~", 0) == 0u);  // Zero text before first ~sl:!
+
+        // Case-insensitive ~SL:...~, ~RP~, ~T~, ~Z~ all stay in exact logical position!
+        const std::string mixedTags = "~SL:0:2.0~~T~" + c1 + "~rp~" + c2 + "~Z~" + c3;
+        const std::string shapedMixed = av::shaper::shapeVisualRtlUtf8(mixedTags);
+        CHECK(shapedMixed == ("~SL:0:2.0~~T~" + s1 + "~rp~" + s2 + "~Z~" + s3));
+        CHECK(shapedMixed.rfind("~SL:0:2.0~", 0) == 0u);
+
+        // ~t~ is NOT a color tag: must never emit spurious ~s~ reset or bleed across ~n~ line breaks!
+        const std::string tOnly = "~t~بالإسبانية: يا حمار، ركّز!";
+        const std::string shapedT = av::shaper::shapeVisualRtlUtf8(tOnly);
+        CHECK(shapedT == ("~t~" + av::shaper::shapeVisualRtlUtf8("بالإسبانية: يا حمار، ركّز!")));
+        CHECK(shapedT.find("~s~") == std::string::npos);
+
+        const std::string tMultiline = "~t~" + c1 + "~n~" + c2;
+        const std::string shapedTMulti = av::shaper::shapeVisualRtlUtf8(tMultiline);
+        CHECK(shapedTMulti == ("~t~" + s1 + "~n~" + s2));
+        CHECK(shapedTMulti.find("~s~") == std::string::npos);
+
+        // Unclosed color tag inside chunk 1 does NOT bleed across ~sl: split into chunk 2!
+        const std::string colorSplit = "~sl:0:1.0~~r~" + c1 + "~sl:0.5~" + c2;
+        const std::string shapedColorSplit = av::shaper::shapeVisualRtlUtf8(colorSplit);
+        CHECK(shapedColorSplit == ("~sl:0:1.0~~r~" + s1 + "~sl:0.5~" + s2));
+
+        // Non-boundary tag starting with "rp" (real GTA VI tag ~rptinshpshftr~) is NOT misclassified as ~rp~!
+        const std::string rpFalsePos = "نص قبل ~rptinshpshftr~ نص بعد";
+        const std::string shapedRpFp = av::shaper::shapeVisualRtlUtf8(rpFalsePos);
+        CHECK(shapedRpFp.find("~rptinshpshftr~") != std::string::npos);
+        // Because ~rptinshpshftr~ is inline, "نص قبل" moves to visual RIGHT of tag!
+        CHECK(shapedRpFp.find(av::shaper::shapeVisualRtlUtf8("نص قبل")) > shapedRpFp.find("~rptinshpshftr~"));
+
+        // wrapRtlLogical preserves ~sl:, ~rp~, ~t~, ~z~ as hard chunk boundaries and wraps each chunk independently!
+        const std::string longChunk1 = "السطر الأول من الحوار الطويل يظهر في الأعلى والسطر الثاني يظهر في الأسفل";
+        const std::string longChunk2 = "هذه الجملة الثانية مستقلة تماما بعد الفاصل الزمني وتلتف لوحدها بشكل سليم";
+        const std::string wrappedTimed = av::shaper::wrapRtlLogical(
+            "~sl:0:4.5~" + longChunk1 + "~sl:0.2~" + longChunk2 + "~rp~~t~" + c1, 34u);
+        CHECK(wrappedTimed.rfind("~sl:0:4.5~", 0) == 0u);
+        const size_t sl2Pos = wrappedTimed.find("~sl:0.2~");
+        const size_t rpPos  = wrappedTimed.find("~rp~~t~");
+        CHECK(sl2Pos != std::string::npos && rpPos != std::string::npos && sl2Pos < rpPos);
+        // Both chunk 1 and chunk 2 wrapped internally with ~n~
+        CHECK(wrappedTimed.substr(10, sl2Pos - 10).find("~n~") != std::string::npos);
+        CHECK(wrappedTimed.substr(sl2Pos + 8, rpPos - (sl2Pos + 8)).find("~n~") != std::string::npos);
+        // Shaping the wrapped multi-chunk dialogue keeps exact chunk order & top-to-bottom line order!
+        const std::string visWrappedTimed = av::shaper::shapeVisualRtlUtf8(wrappedTimed);
+        CHECK(visWrappedTimed.rfind("~sl:0:4.5~", 0) == 0u);
+        const size_t visSl2 = visWrappedTimed.find("~sl:0.2~");
+        CHECK(visSl2 != std::string::npos);
+        CHECK(visWrappedTimed.find(av::shaper::shapeVisualRtlUtf8("الأول")) < visSl2);
+        CHECK(visWrappedTimed.find(av::shaper::shapeVisualRtlUtf8("الثانية")) > visSl2);
+    }
+
+    // 17b. hkFindEntry Handle Preservation & TableHandleRelease (SEH-guarded)
+    {
+        CHECK(av::hooks::kPrologueTableHandleRelease[0] == 0x56u);
+        CHECK(av::hooks::kPrologueTableHandleRelease[17] == 0x04u);
+
+        CHECK(!av::hooks::isValidTextTableHandle(0ull));
+        CHECK(!av::hooks::isValidTextTableHandle(0xFFFFFFFF00000000ull));
+        CHECK(!av::hooks::isValidTextTableHandle(0xFFFFFFFF12345678ull));
+        CHECK(!av::hooks::isValidTextTableHandle(0x0000000100000000ull));
+        CHECK(av::hooks::isValidTextTableHandle(av::kAnyTextTableId));
+        CHECK(av::hooks::isValidTextTableHandle(0x0000000112345678ull));
+
+        // Case 1: Valid caller *tableHandleInOut MUST be preserved; prior valid *tableFoundOut MUST be released!
+        handle_mock::g_releaseCalls = 0u;
+        handle_mock::g_lastHandlePtr = nullptr;
+        handle_mock::g_lastReleasedVal = 0u;
+        uint64_t inOutValid = 0x0000000112345678ull;
+        uint64_t foundPrior = 0x00000002AABBCCDDull;
+        av::hooks::applyFindEntryHitHandles(&inOutValid, &foundPrior, &handle_mock::mockTableHandleRelease);
+        CHECK(inOutValid == 0x0000000112345678ull);
+        CHECK(foundPrior == av::kAnyTextTableId);
+        CHECK(handle_mock::g_releaseCalls == 1u);
+        CHECK(handle_mock::g_lastHandlePtr == &foundPrior);
+        CHECK(handle_mock::g_lastReleasedVal == 0x00000002AABBCCDDull);
+
+        // Case 2: Invalid *tableHandleInOut (low32==0 or high32==0xFFFFFFFF) MUST be initialized to kAnyTextTableId!
+        //         Invalid or kAnyTextTableId *tableFoundOut MUST NOT call TableHandleRelease!
+        uint64_t inOutZero = 0ull;
+        uint64_t foundAny  = av::kAnyTextTableId;
+        av::hooks::applyFindEntryHitHandles(&inOutZero, &foundAny, &handle_mock::mockTableHandleRelease);
+        CHECK(inOutZero == av::kAnyTextTableId);
+        CHECK(foundAny == av::kAnyTextTableId);
+        CHECK(handle_mock::g_releaseCalls == 1u);
+
+        uint64_t inOutBadHi = 0xFFFFFFFF12345678ull;
+        uint64_t foundInv   = 0xFFFFFFFF00000000ull;
+        av::hooks::applyFindEntryHitHandles(&inOutBadHi, &foundInv, &handle_mock::mockTableHandleRelease);
+        CHECK(inOutBadHi == av::kAnyTextTableId);
+        CHECK(foundInv == av::kAnyTextTableId);
+        CHECK(handle_mock::g_releaseCalls == 1u);
+
+        uint64_t inOutBadLo = 0x0000000500000000ull;
+        av::hooks::applyFindEntryHitHandles(&inOutBadLo, nullptr, &handle_mock::mockTableHandleRelease);
+        CHECK(inOutBadLo == av::kAnyTextTableId);
+
+        // Case 3: SEH safety when releaseFn faults or caller passes null/invalid pointers!
+        uint64_t foundFault = 0x0000000399887766ull;
+        av::hooks::applyFindEntryHitHandles(nullptr, &foundFault, &handle_mock::mockTableHandleReleaseCrash);
+        CHECK(foundFault == av::kAnyTextTableId);
+        av::hooks::applyFindEntryHitHandles(reinterpret_cast<uint64_t*>(0x10u),
+                                            reinterpret_cast<uint64_t*>(0x20u),
+                                            &handle_mock::mockTableHandleRelease);
+    }
+
+    // 17c. formatSubtitleMatch Speaker Limits (closeTag <= 48, speaker <= 128B, case-insensitive :~S~) + Arena Interning
+    {
+        av::TextPack pack;
+        pack.setShapingMode(av::shaper::ShapingMode::VisualRtl);
+        const std::string longArabicSpk = av::shaper::shapeVisualRtlUtf8("ضابط العمليات الخاصة في شرطة فايس سيتي");
+        // Verify Presentation Forms-B UTF-8 byte length is > 64 and <= 128!
+        CHECK(longArabicSpk.size() > 64u && longArabicSpk.size() <= 128u);
+        pack.addSpeakerName("Jason", "جيسون", av::shaper::ShapingMode::VisualRtl);
+        pack.addSubtitle("Stay down!", "انبطح أرضًا!", av::shaper::ShapingMode::VisualRtl);
+        // Add identical Arabic string as BOTH label and subtitle to verify arena string interning!
+        pack.addLabel(0x44440001u, "انبطح أرضًا!", av::shaper::ShapingMode::VisualRtl);
+        pack.addLabel(0x44440002u, "انبطح أرضًا!", av::shaper::ShapingMode::VisualRtl);
+        pack.finalize();
+
+        // Arena interning: 2 labels + 1 subtitle sharing the exact same shaped text point to the exact same bytes!
+        const char* l1 = pack.findLabelText(0x44440001u);
+        const char* l2 = pack.findLabelText(0x44440002u);
+        const char* s1 = pack.findSubtitleExact("Stay down!");
+        CHECK(l1 != nullptr && l1 == l2 && l1 == s1);
+
+        // Long Arabic speaker name (> 64 bytes, <= 128 bytes) + long color tag (> 32, <= 48 bytes) + uppercase :~S~!
+        char out[512]{};
+        const std::string longTag = "~HUD_COLOUR_NET_PLAYER10_DARK_ALT~";  // 34 bytes (closeTag = 33 > 32, <= 48)
+        CHECK(longTag.size() > 33u && longTag.size() <= 49u);
+        const std::string rawLong = longTag + longArabicSpk + ":~S~ Stay down!";
+        CHECK(pack.formatSubtitleMatch(rawLong, out, sizeof(out)));
+        CHECK(std::string(out) ==
+              (av::shaper::shapeVisualRtlUtf8("انبطح أرضًا!") + " " + longTag + ":" + longArabicSpk + "~s~"));
+
+        // Uppercase :~S~ with normal speaker name translated via speaker table
+        CHECK(pack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~S~ Stay down!", out, sizeof(out)));
+        CHECK(std::string(out) ==
+              (av::shaper::shapeVisualRtlUtf8("انبطح أرضًا!") + " ~HC_0xFFAA00~:" + av::shaper::shapeVisualRtlUtf8("جيسون") + "~s~"));
+
+        // Over-limit speaker (> 128 bytes) rejected cleanly
+        const std::string tooLongSpk(129u, 'A');
+        CHECK(!pack.formatSubtitleMatch("~r~" + tooLongSpk + ":~s~ Stay down!", out, sizeof(out)));
+    }
+
+    // 17d. FullGameTableDumper Unloaded Allocated Slots + hashNodes (+0x80/+0x88) + Continuous Delta + Restart Preload
+    {
+        full_dump_mock::g_st = full_dump_mock::MockStreamState{};
+        full_dump_mock::g_st.poolCap = 6u;
+
+        dump_mock::MockTextEntry eMap0{dump_mock::kMockTextEntryVtbl, "Map Resident 0"};
+        dump_mock::MockTextEntry eUnl1{dump_mock::kMockTextEntryVtbl, "Unloaded Alloc Slot 1"};
+        dump_mock::MockTextEntry eHash2{dump_mock::kMockTextEntryVtbl, "HashNode Unloaded Slot 2"};
+        dump_mock::MockTextEntry eDelta4{dump_mock::kMockTextEntryVtbl, "Delta Unloaded Slot 4"};
+        dump_mock::MockTextEntry eDelta5{dump_mock::kMockTextEntryVtbl, "Delta Map Slot 5"};
+
+        auto makeSingleGroup = [](uint32_t h, dump_mock::MockTextEntry* e) {
+            dump_mock::MockSwissGroup g{};
+            std::memset(g.ctrl, 0x80, sizeof(g.ctrl));
+            g.ctrl[0] = static_cast<uint8_t>(h & 0x7Fu);
+            g.entries[0] = {h, 0u, e};
+            return g;
+        };
+        dump_mock::MockSwissGroup g0 = makeSingleGroup(0x31000000u, &eMap0);
+        dump_mock::MockSwissGroup g1 = makeSingleGroup(0x31000001u, &eUnl1);
+        dump_mock::MockSwissGroup g2 = makeSingleGroup(0x31000002u, &eHash2);
+        dump_mock::MockSwissGroup g4 = makeSingleGroup(0x31000004u, &eDelta4);
+        dump_mock::MockSwissGroup g5 = makeSingleGroup(0x31000005u, &eDelta5);
+
+        dump_mock::MockTextMap m0{1u, 0u, &g0};
+        dump_mock::MockTextMap m1{1u, 0u, &g1};
+        dump_mock::MockTextMap m2{1u, 0u, &g2};
+        dump_mock::MockTextMap m4{1u, 0u, &g4};
+        dump_mock::MockTextMap m5{1u, 0u, &g5};
+
+        full_dump_mock::g_st.maps[0] = &m0;
+        full_dump_mock::g_st.maps[1] = &m1;
+        full_dump_mock::g_st.maps[2] = &m2;
+        full_dump_mock::g_st.maps[4] = &m4;
+        full_dump_mock::g_st.maps[5] = &m5;
+        full_dump_mock::g_st.loaded[0] = true;   // Resident
+        full_dump_mock::g_st.loaded[1] = false;  // Unloaded allocated slot -> MUST be streamed!
+        full_dump_mock::g_st.loaded[2] = false;  // Unloaded hashNode-only slot -> MUST be streamed!
+        full_dump_mock::g_st.loaded[4] = false;  // Mounted later in Delta Pass #1!
+        full_dump_mock::g_st.loaded[5] = false;  // Mounted later in Delta Pass #1!
+
+        struct MockHashNode {
+            uint32_t assetHash;
+            uint32_t slotIdx;
+            int32_t  nextIdx;
+        };
+        static_assert(sizeof(MockHashNode) == 12);
+        MockHashNode hashNodes[4]{};
+        // High bits set in slotIdx (0x80400002) -> MUST mask & 0x3FFFFF to get allocated slotIdx 2!
+        hashNodes[0] = {0xEE000002u, 0x80400002u, -1};
+        hashNodes[1] = {0xEE000001u, 0x00000001u, -1};  // Duplicate of allocated slot 1 -> MUST NOT double-queue!
+        hashNodes[2] = {0xDEADBEEFu, 0x00000003u, -1};  // Unallocated slot 3 (bit 3 == 0) -> P1 guard MUST NEVER request!
+
+        dump_mock::MockDef def0{&m0};
+        dump_mock::MockPoolSlot pool[6]{};
+        pool[0] = {&def0,    0xBB000000u, 0u, {}};  // Resident (already in g_TableNameMap with tableHash != assetHash!)
+        pool[1] = {nullptr,  0xEE000001u, 0u, {}};  // UNLOADED allocated slot (pDef == nullptr, valid fileNameHash!)
+        pool[2] = {nullptr,  0x00000000u, 0u, {}};  // UNLOADED allocated slot whose hash comes from hashNodes[0]!
+        pool[4] = {nullptr,  0xEE000004u, 0u, {}};  // Will be allocated on Delta Pass #1
+
+        // Bits 0, 1, 2 allocated; bit 3 intentionally UNALLOCATED (0) to verify P1 stale hashNode guard!
+        uint8_t allocBits[2] = {static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 2)), 0u};
+        alignas(16) uint8_t storeMem[0xA8]{};
+        static const uint64_t kFullStoreVt = 0xCAFE0510CAFE0510ull;
+        *reinterpret_cast<const void**>(storeMem + 0x00)    = &kFullStoreVt;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x08)       = full_dump_mock::g_st.baseIndex;
+        *reinterpret_cast<const void**>(storeMem + 0x38)    = pool;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x40)       = static_cast<uint32_t>(sizeof(dump_mock::MockPoolSlot));
+        *reinterpret_cast<uint32_t*>(storeMem + 0x44)       = 6u;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x48)       = 3u;  // allocatedCount
+        *reinterpret_cast<const uint8_t**>(storeMem + 0x60) = allocBits;
+        *reinterpret_cast<const void**>(storeMem + 0x80)    = hashNodes;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x88)       = 3u;  // hashNodeCount (array scan cap)
+        *reinterpret_cast<uint32_t*>(storeMem + 0xA0)       = 2u;  // liveHashCount (+0xA0)
+
+        uint32_t mountedPacks = 1u;
+        uint32_t tableMapCnt  = 1u;
+
+        full_dump_mock::MockTableNameGroup tgrp{};
+        std::memset(tgrp.ctrl, 0x80, sizeof(tgrp.ctrl));
+        tgrp.ctrl[0] = static_cast<uint8_t>(0xBB000000u & 0x7Fu);
+        tgrp.slots[0] = {0xBB000000u, 0xAA000000u, 0u};
+        uint32_t numMapGroups = 1u;
+        const uint8_t* mapGroupsPtr = reinterpret_cast<const uint8_t*>(&tgrp);
+
+        av::dumper::StreamingRuntimeFns srt{};
+        srt.storeBaseIndexPtr              = &full_dump_mock::g_st.baseIndex;
+        srt.storePoolCapPtr                = &full_dump_mock::g_st.poolCap;
+        srt.tableMapNumGroupsPtr           = &numMapGroups;
+        srt.tableMapGroupsPtr              = &mapGroupsPtr;
+        srt.textMetaDataStorePtr           = storeMem;
+        srt.textMetaDataStoreVtable        = &kFullStoreVt;
+        srt.textMetaDataStoreHasHashes     = true;
+        srt.textMetaDataStoreHasLiveHashes = true;
+        srt.mountedPacksCountPtr           = &mountedPacks;
+        srt.tableMapCountPtr               = &tableMapCnt;
+        srt.resolveStrIndex                = &full_dump_mock::mResolve;
+        srt.request                        = &full_dump_mock::mRequest;
+        srt.hasLoaded                      = &full_dump_mock::mHasLoaded;
+        srt.release                        = &full_dump_mock::mRelease;
+        srt.getSlotObject                  = &full_dump_mock::mGetSlotObject;
+
+        const std::wstring outPath = avTestTempPath(L"av_test_v051_delta_dump.tsv");
+        DeleteFileW(outPath.c_str());
+
+        av::dumper::FullGameTableDumper dumper;
+        CHECK(dumper.init(srt, outPath, nullptr, 0ull, 0ull, 2u));
+
+        uint64_t fakeClock = GetTickCount64();
+        for (int step = 0; step < 200 && !dumper.isFinished(); ++step) {
+            dumper.tick(fakeClock);
+            fakeClock += 25ull;
+        }
+        CHECK(dumper.isFinished());
+        CHECK(dumper.stats().ok);
+        CHECK(dumper.stats().tablesDumped == 3u);        // Slot 0 (map) + Slot 1 (unloaded alloc) + Slot 2 (allocated hashNode)!
+        CHECK(dumper.stats().unloadedSlotsQueued == 2u); // Slots 1 & 2 streamed directly via baseIndex + slotIdx!
+        CHECK(dumper.stats().hashNodeTablesAdded == 1u); // Slot 2 resolved from hashNodes; slot 1 deduped, slot 3 skipped!
+        CHECK(dumper.stats().allocatedCount == 3u);
+        CHECK(dumper.stats().hashNodeCount == 3u);
+        CHECK(dumper.stats().liveHashCount == 2u);
+        CHECK(dumper.stats().mountedPacksCount == 1u);
+        CHECK(dumper.stats().tableNameMapCount == 1u);
+        CHECK(full_dump_mock::g_st.activeReqs == 0);
+        CHECK(full_dump_mock::g_st.reqCount == 2u && full_dump_mock::g_st.relCount == 2u);
+        // P1 Negative check: unallocated hashNode slot 3 MUST NEVER be passed to strRequest::Request!
+        CHECK(full_dump_mock::g_st.reqAttempts[3] == 0u);
+
+        // No growth yet -> ticking in State::Done MUST be a no-op (0 new passes, 0 new requests)!
+        fakeClock += 5000ull;
+        dumper.tick(fakeClock);
+        CHECK(dumper.state() == av::dumper::FullGameTableDumper::State::Done);
+        CHECK(dumper.stats().deltaPasses == 0u);
+        CHECK(full_dump_mock::g_st.reqCount == 2u);
+
+        // Now simulate a new mission/DLC pack mount: allocate unloaded slot 4 + add slot 5 to g_TableNameMap!
+        allocBits[0] |= static_cast<uint8_t>(1u << 4);
+        *reinterpret_cast<uint32_t*>(storeMem + 0x48) = 4u;  // allocatedCount grew 3 -> 4
+        *reinterpret_cast<uint32_t*>(storeMem + 0xA0) = 3u;  // liveHashCount grew 2 -> 3
+        mountedPacks = 2u;
+        tableMapCnt  = 2u;
+        tgrp.ctrl[1] = static_cast<uint8_t>(0xBB000005u & 0x7Fu);
+        tgrp.slots[1] = {0xBB000005u, 0xAA000005u, 0u};
+
+        fakeClock += 5000ull;
+        dumper.tick(fakeClock);
+        CHECK(dumper.state() == av::dumper::FullGameTableDumper::State::StreamingWave);
+        for (int step = 0; step < 200 && !dumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            dumper.tick(fakeClock);
+        }
+        CHECK(dumper.isFinished() && dumper.stats().ok);
+        CHECK(dumper.stats().deltaPasses == 1u);
+        CHECK(dumper.stats().tablesDumped == 5u);
+        CHECK(dumper.stats().uniqueHashes == 5u);
+        CHECK(full_dump_mock::g_st.activeReqs == 0);
+        CHECK(full_dump_mock::g_st.reqAttempts[3] == 0u);
+
+        {
+            std::ifstream in(outPath, std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            const std::string tsv = ss.str();
+            CHECK(tsv.find("0xBB000000\t0xAA000000\t0x31000000\tMap Resident 0\n") != std::string::npos);
+            CHECK(tsv.find("0xEE000001\t0xEE000001\t0x31000001\tUnloaded Alloc Slot 1\n") != std::string::npos);
+            CHECK(tsv.find("0xEE000002\t0xEE000002\t0x31000002\tHashNode Unloaded Slot 2\n") != std::string::npos);
+            CHECK(tsv.find("0xEE000004\t0xEE000004\t0x31000004\tDelta Unloaded Slot 4\n") != std::string::npos);
+            CHECK(tsv.find("0xBB000005\t0xAA000005\t0x31000005\tDelta Map Slot 5\n") != std::string::npos);
+            // Zero duplicate Pass-1 rows after delta append!
+            const size_t first0 = tsv.find("0x31000000\tMap Resident 0");
+            CHECK(first0 != std::string::npos && tsv.find("0x31000000\tMap Resident 0", first0 + 1) == std::string::npos);
+        }
+
+        // Restart accumulation test (P2 dedup fix: tableNameHash != assetHash for slot 0 MUST NOT re-dump!):
+        const uint32_t reqsBeforeRestart = full_dump_mock::g_st.reqCount;
+        av::dumper::FullGameTableDumper restartDumper;
+        CHECK(restartDumper.init(srt, outPath, nullptr, 0ull, 0ull, 2u));
+        fakeClock += 25ull;
+        restartDumper.tick(fakeClock);
+        CHECK(restartDumper.isFinished() && restartDumper.stats().ok);
+        CHECK(restartDumper.stats().preloadedRows == 5u);
+        CHECK(restartDumper.stats().tablesDumped == 0u);  // Zero re-dumps including resident slot 0 (0xBB000000 != 0xAA000000)!
+        CHECK(restartDumper.stats().uniqueHashes == 5u);
+        CHECK(full_dump_mock::g_st.reqCount == reqsBeforeRestart);  // Zero redundant streaming on restart!
+
+        CHECK(DeleteFileW(outPath.c_str()) != FALSE);
+    }
+
+    // 17e. P1 Negative Guards (Freed & Recycled Slot Before strRequest::Request) + P2 Unmount -> Smaller Remount Delta
+    {
+        // Part 1: Freed & recycled slots between queueing and wave execution MUST NEVER reach strRequest::Request!
+        full_dump_mock::g_st = full_dump_mock::MockStreamState{};
+        full_dump_mock::g_st.poolCap = 6u;
+
+        dump_mock::MockTextEntry eRes{dump_mock::kMockTextEntryVtbl, "Resident Filler"};
+        dump_mock::MockSwissGroup gRes{};
+        std::memset(gRes.ctrl, 0x80, sizeof(gRes.ctrl));
+        gRes.ctrl[0] = static_cast<uint8_t>(0x41000000u & 0x7Fu);
+        gRes.entries[0] = {0x41000000u, 0u, &eRes};
+        dump_mock::MockTextMap mRes{1u, 0u, &gRes};
+        dump_mock::MockDef defRes{&mRes};
+
+        // 4 resident slots (0..3) hit kMaxResidentPerTick=4 on Tick 1, leaving unloaded slots 4 & 5 queued for Tick 2!
+        dump_mock::MockPoolSlot pool[6]{};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            pool[i] = {&defRes, 0xF0000000u + i, 0u, {}};
+            full_dump_mock::g_st.maps[i] = &mRes;
+            full_dump_mock::g_st.loaded[i] = true;
+        }
+        pool[4] = {nullptr, 0xF0000004u, 0u, {}};  // Will be FREED before Tick 2!
+        pool[5] = {nullptr, 0xF0000005u, 0u, {}};  // Will be RECYCLED to a different hash before Tick 2!
+        uint8_t allocBits[2] = {0x3Fu, 0u};        // Bits 0..5 all allocated on Tick 1
+
+        alignas(16) uint8_t storeMem[0xA8]{};
+        static const uint64_t kGuardVt = 0xCAFE0511CAFE0511ull;
+        *reinterpret_cast<const void**>(storeMem + 0x00)    = &kGuardVt;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x08)       = full_dump_mock::g_st.baseIndex;
+        *reinterpret_cast<const void**>(storeMem + 0x38)    = pool;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x40)       = static_cast<uint32_t>(sizeof(dump_mock::MockPoolSlot));
+        *reinterpret_cast<uint32_t*>(storeMem + 0x44)       = 6u;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x48)       = 6u;
+        *reinterpret_cast<const uint8_t**>(storeMem + 0x60) = allocBits;
+
+        full_dump_mock::MockTableNameGroup tgrpEmpty{};
+        std::memset(tgrpEmpty.ctrl, 0x80, sizeof(tgrpEmpty.ctrl));
+        uint32_t numMapGroups = 1u;
+        const uint8_t* mapGroupsPtr = reinterpret_cast<const uint8_t*>(&tgrpEmpty);
+
+        av::dumper::StreamingRuntimeFns srt{};
+        srt.storeBaseIndexPtr       = &full_dump_mock::g_st.baseIndex;
+        srt.storePoolCapPtr         = &full_dump_mock::g_st.poolCap;
+        srt.tableMapNumGroupsPtr    = &numMapGroups;
+        srt.tableMapGroupsPtr       = &mapGroupsPtr;
+        srt.textMetaDataStorePtr    = storeMem;
+        srt.textMetaDataStoreVtable = &kGuardVt;
+        srt.resolveStrIndex         = &full_dump_mock::mResolve;
+        srt.request                 = &full_dump_mock::mRequest;
+        srt.hasLoaded               = &full_dump_mock::mHasLoaded;
+        srt.release                 = &full_dump_mock::mRelease;
+        srt.getSlotObject           = &full_dump_mock::mGetSlotObject;
+
+        const std::wstring guardOut = avTestTempPath(L"av_test_v051_slot_guard.tsv");
+        DeleteFileW(guardOut.c_str());
+
+        av::dumper::FullGameTableDumper guardDumper;
+        CHECK(guardDumper.init(srt, guardOut, nullptr, 0ull, 0ull, 2u));
+
+        uint64_t fakeClock = GetTickCount64();
+        // Tick 1: queues all 6 slots, dumps 4 resident slots (hits kMaxResidentPerTick=4), stops before slots 4 & 5!
+        guardDumper.tick(fakeClock);
+        CHECK(!guardDumper.isFinished());
+        CHECK(guardDumper.stats().tablesDumped == 4u);
+        CHECK(full_dump_mock::g_st.reqCount == 0u);
+
+        // Mutate pool BEFORE Tick 2: FREE slot 4 (clear bit 4) AND RECYCLE slot 5 (change fileNameHash)!
+        allocBits[0] &= static_cast<uint8_t>(~(1u << 4));
+        pool[5].fileNameHash = 0x99999995u;
+
+        for (int step = 0; step < 32 && !guardDumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            guardDumper.tick(fakeClock);
+        }
+        CHECK(guardDumper.isFinished() && guardDumper.stats().ok);
+        CHECK(guardDumper.stats().tablesDumped == 4u);
+        CHECK(guardDumper.stats().tablesSkipped == 2u);      // Freed slot 4 + recycled slot 5 skipped cleanly!
+        CHECK(full_dump_mock::g_st.reqCount == 0u);          // NEVER passed freed or recycled slot to strRequest::Request!
+        CHECK(full_dump_mock::g_st.reqAttempts[4] == 0u);
+        CHECK(full_dump_mock::g_st.reqAttempts[5] == 0u);
+        CHECK(DeleteFileW(guardOut.c_str()) != FALSE);
+
+        // Part 2 (P2): Mount Pack A (2 tables) -> Unmount Pack A -> Mount Pack B (1 table, SMALLER than Pack A!)
+        // MUST lower baseline on unmount and trigger Delta Pass for Pack B despite count < Pack A peak!
+        full_dump_mock::g_st = full_dump_mock::MockStreamState{};
+        full_dump_mock::g_st.poolCap = 6u;
+
+        dump_mock::MockTextEntry eBase0{dump_mock::kMockTextEntryVtbl, "Base Pack 0"};
+        dump_mock::MockTextEntry ePackA1{dump_mock::kMockTextEntryVtbl, "Pack A Table 1"};
+        dump_mock::MockTextEntry ePackA2{dump_mock::kMockTextEntryVtbl, "Pack A Table 2"};
+        dump_mock::MockTextEntry ePackB4{dump_mock::kMockTextEntryVtbl, "Pack B Smaller Remount"};
+
+        auto mkGrp = [](uint32_t h, dump_mock::MockTextEntry* e) {
+            dump_mock::MockSwissGroup g{};
+            std::memset(g.ctrl, 0x80, sizeof(g.ctrl));
+            g.ctrl[0] = static_cast<uint8_t>(h & 0x7Fu);
+            g.entries[0] = {h, 0u, e};
+            return g;
+        };
+        dump_mock::MockSwissGroup gb0 = mkGrp(0x51000000u, &eBase0);
+        dump_mock::MockSwissGroup ga1 = mkGrp(0x51000001u, &ePackA1);
+        dump_mock::MockSwissGroup ga2 = mkGrp(0x51000002u, &ePackA2);
+        dump_mock::MockSwissGroup gb4 = mkGrp(0x51000004u, &ePackB4);
+
+        dump_mock::MockTextMap mb0{1u, 0u, &gb0};
+        dump_mock::MockTextMap ma1{1u, 0u, &ga1};
+        dump_mock::MockTextMap ma2{1u, 0u, &ga2};
+        dump_mock::MockTextMap mb4{1u, 0u, &gb4};
+        dump_mock::MockDef db0{&mb0};
+
+        full_dump_mock::g_st.maps[0] = &mb0; full_dump_mock::g_st.loaded[0] = true;
+        full_dump_mock::g_st.maps[1] = &ma1; full_dump_mock::g_st.loaded[1] = false;
+        full_dump_mock::g_st.maps[2] = &ma2; full_dump_mock::g_st.loaded[2] = false;
+        full_dump_mock::g_st.maps[4] = &mb4; full_dump_mock::g_st.loaded[4] = false;
+
+        dump_mock::MockPoolSlot p2[6]{};
+        p2[0] = {&db0,    0xA0000000u, 0u, {}};
+        p2[1] = {nullptr, 0xA0000001u, 0u, {}};
+        p2[2] = {nullptr, 0xA0000002u, 0u, {}};
+        p2[4] = {nullptr, 0xB0000004u, 0u, {}};
+        uint8_t bits2[2] = {0x01u, 0u};  // Pass 1: only base slot 0
+
+        alignas(16) uint8_t store2[0xA8]{};
+        *reinterpret_cast<const void**>(store2 + 0x00)    = &kGuardVt;
+        *reinterpret_cast<uint32_t*>(store2 + 0x08)       = full_dump_mock::g_st.baseIndex;
+        *reinterpret_cast<const void**>(store2 + 0x38)    = p2;
+        *reinterpret_cast<uint32_t*>(store2 + 0x40)       = static_cast<uint32_t>(sizeof(dump_mock::MockPoolSlot));
+        *reinterpret_cast<uint32_t*>(store2 + 0x44)       = 6u;
+        *reinterpret_cast<uint32_t*>(store2 + 0x48)       = 1u;  // allocatedCount = 1
+        *reinterpret_cast<const uint8_t**>(store2 + 0x60) = bits2;
+        *reinterpret_cast<uint32_t*>(store2 + 0xA0)       = 1u;  // liveHashCount = 1
+
+        uint32_t mounted2 = 1u;
+        uint32_t mapCnt2  = 0u;
+        av::dumper::StreamingRuntimeFns srt2 = srt;
+        srt2.textMetaDataStorePtr           = store2;
+        srt2.textMetaDataStoreHasHashes     = true;
+        srt2.textMetaDataStoreHasLiveHashes = true;
+        srt2.mountedPacksCountPtr           = &mounted2;
+        srt2.tableMapCountPtr               = &mapCnt2;
+
+        const std::wstring unmountOut = avTestTempPath(L"av_test_v051_unmount_remount.tsv");
+        DeleteFileW(unmountOut.c_str());
+
+        av::dumper::FullGameTableDumper uDumper;
+        CHECK(uDumper.init(srt2, unmountOut, nullptr, 0ull, 0ull, 2u));
+        for (int step = 0; step < 32 && !uDumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            uDumper.tick(fakeClock);
+        }
+        CHECK(uDumper.isFinished() && uDumper.stats().ok && uDumper.stats().tablesDumped == 1u);
+
+        // 1. Mount Pack A (2 tables: slots 1 & 2 -> peak allocatedCount=3, liveHashCount=3, mountedPacks=2)
+        bits2[0] = static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 2));
+        *reinterpret_cast<uint32_t*>(store2 + 0x48) = 3u;
+        *reinterpret_cast<uint32_t*>(store2 + 0xA0) = 3u;
+        mounted2 = 2u;
+        fakeClock += 5000ull;
+        uDumper.tick(fakeClock);
+        CHECK(uDumper.state() == av::dumper::FullGameTableDumper::State::StreamingWave);
+        for (int step = 0; step < 200 && !uDumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            uDumper.tick(fakeClock);
+        }
+        CHECK(uDumper.isFinished() && uDumper.stats().deltaPasses == 1u && uDumper.stats().tablesDumped == 3u);
+
+        // 2. Unmount Pack A (allocatedCount 3->1, liveHashCount 3->1, mountedPacks 2->1) -> MUST lower baseline, 0 delta pass!
+        bits2[0] = 0x01u;
+        *reinterpret_cast<uint32_t*>(store2 + 0x48) = 1u;
+        *reinterpret_cast<uint32_t*>(store2 + 0xA0) = 1u;
+        mounted2 = 1u;
+        const uint32_t reqsBeforeUnmount = full_dump_mock::g_st.reqCount;
+        fakeClock += 5000ull;
+        uDumper.tick(fakeClock);
+        CHECK(uDumper.state() == av::dumper::FullGameTableDumper::State::Done);
+        CHECK(uDumper.stats().deltaPasses == 1u);
+        CHECK(uDumper.stats().allocatedCount == 1u && uDumper.stats().liveHashCount == 1u);
+        CHECK(full_dump_mock::g_st.reqCount == reqsBeforeUnmount);
+
+        // 3. Mount Pack B (1 table: slot 4 -> allocatedCount=2 < Pack A peak 3, liveHashCount=2 < 3!)
+        //    MUST trigger Delta Pass #2 and dump Pack B cleanly!
+        bits2[0] = static_cast<uint8_t>((1u << 0) | (1u << 4));
+        *reinterpret_cast<uint32_t*>(store2 + 0x48) = 2u;
+        *reinterpret_cast<uint32_t*>(store2 + 0xA0) = 2u;
+        mounted2 = 2u;
+        fakeClock += 5000ull;
+        uDumper.tick(fakeClock);
+        CHECK(uDumper.state() == av::dumper::FullGameTableDumper::State::StreamingWave);
+        for (int step = 0; step < 200 && !uDumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            uDumper.tick(fakeClock);
+        }
+        CHECK(uDumper.isFinished() && uDumper.stats().ok);
+        CHECK(uDumper.stats().deltaPasses == 2u);
+        CHECK(uDumper.stats().tablesDumped == 4u);
+        CHECK(full_dump_mock::g_st.activeReqs == 0);
+        {
+            std::ifstream in(unmountOut, std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            const std::string tsv = ss.str();
+            CHECK(tsv.find("0xA0000000\t0xA0000000\t0x51000000\tBase Pack 0\n") != std::string::npos);
+            CHECK(tsv.find("0xA0000001\t0xA0000001\t0x51000001\tPack A Table 1\n") != std::string::npos);
+            CHECK(tsv.find("0xA0000002\t0xA0000002\t0x51000002\tPack A Table 2\n") != std::string::npos);
+            CHECK(tsv.find("0xB0000004\t0xB0000004\t0x51000004\tPack B Smaller Remount\n") != std::string::npos);
+        }
+        CHECK(DeleteFileW(unmountOut.c_str()) != FALSE);
     }
 }
 
@@ -2652,6 +3270,7 @@ int main() {
     testPackCryptoAndAvpkV2();
     testLayer2RamEncryptionAndHostBinding();
     testSubstitutionsAndSubRingCap();
+    testV051RootCauseFixes();
     std::printf("ArabicVice v%s unit tests: %d passed, %d failed\n", av::kVersion, g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

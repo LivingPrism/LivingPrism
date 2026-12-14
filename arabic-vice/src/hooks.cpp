@@ -24,6 +24,13 @@ const uint8_t kPrologueFindEntry[16] = {
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78
 };
+// Binary-verified @ game_scarlett_master.exe + 0x009B31B0:
+//   push rsi; sub rsp, 0x20; mov rsi, rcx; mov ecx, [rcx]; mov edx, [rsi+4]; call +0x04A36CDE (IsValidHandle)
+const uint8_t kPrologueTableHandleRelease[18] = {
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE,
+    0x8B, 0x09, 0x8B, 0x56, 0x04, 0xE8, 0xDE, 0x6C,
+    0xA3, 0x04
+};
 // Binary-verified @ game_scarlett_master.exe + 0x037582F0:
 //   push rsi; push rdi; push rbx; sub rsp, 0x30;
 //   mov r10d, dword ptr [rip+0x073EC1EA] (-> game+0x0AB444E8); mov dword ptr [rcx], edx
@@ -53,8 +60,9 @@ const TextPack*          g_pack             = nullptr;
 AsyncHarvester*          g_harvester        = nullptr;
 sf::ArabicFontBankCache* g_fontBankCache    = nullptr;
 sf::SfFontRuntimeFns     g_sfRt{};
-ResolveSubstitutionFn    g_resolveSub       = nullptr;
-const uint32_t*          g_subCondMaskPtr   = nullptr;
+ResolveSubstitutionFn    g_resolveSub         = nullptr;
+const uint32_t*          g_subCondMaskPtr     = nullptr;
+TableHandleReleaseFn     g_tableHandleRelease = nullptr;
 LogFn                    g_log              = nullptr;
 std::atomic<bool>        g_hooksEnabled{false};
 std::atomic<bool>        g_installLocked{false};
@@ -293,6 +301,39 @@ uint32_t resolveSubstitutionHashSEH(ResolveSubstitutionFn fn,
 }
 
 __declspec(noinline)
+void callTableHandleReleaseSEH(TableHandleReleaseFn releaseFn, uint64_t* handlePtr) noexcept {
+    if (!releaseFn || !handlePtr) return;
+    __try {
+        releaseFn(handlePtr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+__declspec(noinline)
+void updateTableHandleInOutSEH(uint64_t* tableHandleInOut) noexcept {
+    if (!tableHandleInOut || reinterpret_cast<uintptr_t>(tableHandleInOut) < 0x10000u) return;
+    __try {
+        if (!isValidTextTableHandle(*tableHandleInOut)) {
+            *tableHandleInOut = kAnyTextTableId;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+__declspec(noinline)
+void updateTableFoundOutSEH(uint64_t* tableFoundOut, TableHandleReleaseFn releaseFn) noexcept {
+    if (!tableFoundOut || reinterpret_cast<uintptr_t>(tableFoundOut) < 0x10000u) return;
+    __try {
+        const uint64_t prev = *tableFoundOut;
+        if (prev != kAnyTextTableId && isValidTextTableHandle(prev) && releaseFn) {
+            callTableHandleReleaseSEH(releaseFn, tableFoundOut);
+        }
+        *tableFoundOut = kAnyTextTableId;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+__declspec(noinline)
 bool copyCStringSEH(const char* src, char* dst, size_t cap) noexcept {
     if (!dst || cap == 0) return false;
     dst[0] = '\0';
@@ -456,11 +497,18 @@ void maybeTriggerTableDump() noexcept {
 }
 
 void maybeTickFullGameDumper() noexcept {
-    if (g_fullDumper.isFinished()) return;
+    const auto st = g_fullDumper.state();
+    if (st == dumper::FullGameTableDumper::State::Idle ||
+        st == dumper::FullGameTableDumper::State::Failed) {
+        return;
+    }
 
     // Wait until post-boot delay has elapsed BEFORE CAS-latching g_fullDumpThreadId so early
-    // init/Scaleform threads (t < 10s) never steal ownership before 3D gameplay starts!
+    // init/Scaleform threads (t < minBootDelayMs) never steal ownership before 3D gameplay starts!
     const uint64_t nowMs = GetTickCount64();
+    if (st == dumper::FullGameTableDumper::State::Done && !g_fullDumper.shouldPollDelta(nowMs)) {
+        return;
+    }
     if (!g_fullDumper.tryClaimThread(nowMs, static_cast<uint32_t>(GetCurrentThreadId()), g_fullDumpThreadId)) {
         return;
     }
@@ -470,7 +518,11 @@ void maybeTickFullGameDumper() noexcept {
         std::atomic_flag& f;
         ~FlagGuard() noexcept { f.clear(std::memory_order_release); }
     } guard{g_fullDumpBusy};
-    if (g_fullDumper.isFinished()) return;
+    const auto curSt = g_fullDumper.state();
+    if (curSt == dumper::FullGameTableDumper::State::Idle ||
+        curSt == dumper::FullGameTableDumper::State::Failed) {
+        return;
+    }
     g_fullDumper.tick(nowMs);
 }
 
@@ -490,8 +542,7 @@ void* __fastcall hkFindEntry(uint64_t* tableHandleInOut, uint32_t labelHash,
         const SyntheticTextEntry* hit = lookupLabelWithSubstitution(
             *g_pack, labelHash, exactHash, g_resolveSub, g_subCondMaskPtr, &resolvedHash);
         if (hit) {
-            if (tableHandleInOut) *tableHandleInOut = kAnyTextTableId;
-            if (tableFoundOut)    *tableFoundOut    = kAnyTextTableId;
+            applyFindEntryHitHandles(tableHandleInOut, tableFoundOut, g_tableHandleRelease);
             return const_cast<SyntheticTextEntry*>(hit);
         }
     }
@@ -692,7 +743,14 @@ uint8_t* walkVirtualQueryForPe(bool imageOnly) noexcept {
 
 }  // namespace
 
-// ---- Substitution-Aware O(1) Label Lookup (Hot Path & Unit-Testable) --------------------------
+// ---- Substitution-Aware O(1) Label Lookup & Handle Management (Hot Path & Unit-Testable) ------
+void applyFindEntryHitHandles(uint64_t* tableHandleInOut,
+                              uint64_t* tableFoundOut,
+                              TableHandleReleaseFn releaseFn) noexcept {
+    updateTableHandleInOutSEH(tableHandleInOut);
+    updateTableFoundOutSEH(tableFoundOut, releaseFn);
+}
+
 const SyntheticTextEntry* lookupLabelWithSubstitution(
     const TextPack& pack,
     uint32_t labelHash,
@@ -804,10 +862,11 @@ int installAll(uint8_t* gameBase, const Config& cfg, const TextPack* pack,
     g_pack              = pack;
     g_harvester         = harvester;
     g_fontBankCache     = fontBankCache;
-    g_sfRt              = sf::SfFontRuntimeFns{};
-    g_resolveSub        = nullptr;
-    g_subCondMaskPtr    = nullptr;
-    g_log               = logFn;
+    g_sfRt               = sf::SfFontRuntimeFns{};
+    g_resolveSub         = nullptr;
+    g_subCondMaskPtr     = nullptr;
+    g_tableHandleRelease = nullptr;
+    g_log                = logFn;
     g_translateMenus    = cfg.translateMenus;
     g_translateSubs     = cfg.translateSubtitles;
     g_dumpUntranslated  = cfg.dumpUntranslated;
@@ -846,6 +905,21 @@ int installAll(uint8_t* gameBase, const Config& cfg, const TextPack* pack,
                         static_cast<unsigned long long>(kRvaSubCondMask));
             } else {
                 emitLog("[Substitutions] DISABLED: TextDB_ResolveSubstitution prologue mismatch (falling back to direct labelHash)");
+            }
+        }
+    }
+
+    if (cfg.translateMenus) {
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(gameBase);
+        if (baseAddr <= UINTPTR_MAX - kRvaTableHandleRelease - sizeof(kPrologueTableHandleRelease)) {
+            const uint8_t* pRelFn = gameBase + kRvaTableHandleRelease;
+            if (readablePtr(pRelFn, sizeof(kPrologueTableHandleRelease)) &&
+                std::memcmp(pRelFn, kPrologueTableHandleRelease, sizeof(kPrologueTableHandleRelease)) == 0) {
+                g_tableHandleRelease = reinterpret_cast<TableHandleReleaseFn>(const_cast<uint8_t*>(pRelFn));
+                emitLog("[FindEntry] Verified TableHandleRelease @ game+0x%08llX",
+                        static_cast<unsigned long long>(kRvaTableHandleRelease));
+            } else {
+                emitLog("[FindEntry] WARNING: TableHandleRelease prologue mismatch (fail-closed; prior tableFoundOut handles skipped)");
             }
         }
     }

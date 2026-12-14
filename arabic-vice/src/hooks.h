@@ -36,12 +36,30 @@ using ResolveSubstitutionFn = void (__fastcall*)(uint32_t* outResolvedHash,
                                                  uint32_t  labelHash,
                                                  const uint32_t* condMaskPtr);
 
+// Binary-verified GTA VI 1.0.2.1 TableHandleRelease @ game+0x009B31B0:
+//   void __fastcall TableHandleRelease(uint64_t* handlePtr);
+using TableHandleReleaseFn = void (__fastcall*)(uint64_t* handlePtr);
+
 // Verified 1.0.2.1 expected PIC prologues (exposed for offline/unit verification).
 extern const uint8_t kPrologueFindEntry[16];
+extern const uint8_t kPrologueTableHandleRelease[18];
 extern const uint8_t kPrologueResolveSubstitution[16];
 extern const uint8_t kPrologueSubtitleCtor[15];
 extern const uint8_t kPrologueScaleformLoadFont[18];
 extern const uint8_t kPrologueFontLibFindFont[16];
+
+// Binary-verified RAGE 9 text table handle validity check (matches IsValidHandle @ 0x053E9EA0):
+// valid iff low32 != 0 && high32 != 0xFFFFFFFF.
+inline bool isValidTextTableHandle(uint64_t handle) noexcept {
+    return (handle & 0xFFFFFFFFu) != 0u && (handle >> 32) != 0xFFFFFFFFu;
+}
+
+// Preserves valid caller *tableHandleInOut (only initializing invalid handles to kAnyTextTableId),
+// and releases any prior valid refcounted handle in *tableFoundOut (when != kAnyTextTableId)
+// inside an SEH guard BEFORE writing kAnyTextTableId.
+void applyFindEntryHitHandles(uint64_t* tableHandleInOut,
+                              uint64_t* tableFoundOut,
+                              TableHandleReleaseFn releaseFn) noexcept;
 
 // Resolves labelHash via platform:/data/substitutions.zmt when exactHash == 0, checks pack for
 // the substituted resolvedHash FIRST, and falls back to direct labelHash only on miss.

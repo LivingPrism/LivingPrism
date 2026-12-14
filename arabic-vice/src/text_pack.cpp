@@ -892,31 +892,42 @@ void TextPack::finalize() {
     labelTable_.clear();
     subTable_.clear();
 
-    // Reserve exact arena size up front so pointers stay valid after population.
-    size_t totalBytes = 1;  // offset 0 reserved as empty NUL
-    for (const auto& kv : uniqLabels) totalBytes += kv.second.size() + 1;
-    for (const auto& kv : uniqSubs)   totalBytes += kv.second.size() + 1;
-    arena_.reserve(totalBytes);
+    // Intern identical shaped strings across labels & subtitles into immutable arena_
+    // (100% AVPK v1 & v2 wire-compatible; eliminates duplicate label/subtitle string storage!).
+    std::unordered_map<std::string_view, uint32_t> intern;
+    intern.reserve(uniqLabels.size() + uniqSubs.size());
+
+    size_t maxTotalBytes = 1;  // offset 0 reserved as empty NUL
+    for (const auto& kv : uniqLabels) maxTotalBytes += kv.second.size() + 1;
+    for (const auto& kv : uniqSubs)   maxTotalBytes += kv.second.size() + 1;
+    arena_.reserve(maxTotalBytes);
     arena_.push_back('\0');
 
-    // Build label entries & offsets first, then fix up const char* pointers once arena is frozen.
+    auto internToArena = [&](const std::string& s) -> uint32_t {
+        const std::string_view sv(s);
+        const auto it = intern.find(sv);
+        if (it != intern.end()) return it->second;
+        const uint32_t off = static_cast<uint32_t>(arena_.size());
+        arena_.insert(arena_.end(), s.begin(), s.end());
+        arena_.push_back('\0');
+        intern.emplace(sv, off);
+        return off;
+    };
+
+    // Build label & subtitle offsets first, shrink arena_ cleanly, then fix up const char* pointers.
     std::vector<std::pair<uint32_t, uint32_t>> labelOffsets;
     labelOffsets.reserve(uniqLabels.size());
     for (const auto& kv : uniqLabels) {
-        const uint32_t off = static_cast<uint32_t>(arena_.size());
-        arena_.insert(arena_.end(), kv.second.begin(), kv.second.end());
-        arena_.push_back('\0');
-        labelOffsets.emplace_back(kv.first, off);
+        labelOffsets.emplace_back(kv.first, internToArena(kv.second));
     }
 
     std::vector<std::pair<uint64_t, uint32_t>> subOffsets;
     subOffsets.reserve(uniqSubs.size());
     for (const auto& kv : uniqSubs) {
-        const uint32_t off = static_cast<uint32_t>(arena_.size());
-        arena_.insert(arena_.end(), kv.second.begin(), kv.second.end());
-        arena_.push_back('\0');
-        subOffsets.emplace_back(kv.first, off);
+        subOffsets.emplace_back(kv.first, internToArena(kv.second));
     }
+    intern.clear();
+    arena_.shrink_to_fit();
 
     // Populate SyntheticTextEntry table with permanent pointers into frozen arena_.
     entries_.resize(labelOffsets.size());
@@ -1679,13 +1690,28 @@ bool TextPack::formatSubtitleMatch(std::string_view rawSubtitle, char* dst, size
         return directLen > 0u;
     }
 
-    // 2. Speaker-prefixed dialogue line: "~HC_0x...~Speaker:~s~ Line"
+    // 2. Speaker-prefixed dialogue line: "~HC_0x...~Speaker:~s~ Line" (or ":~S~")
+    //    Limits aligned with reorderAlreadyArabicSpeakerLine: closeTag <= 48, speaker <= 128 bytes.
     if (rawSubtitle[0] == '~') {
         const size_t closeTag = rawSubtitle.find('~', 1);
-        if (closeTag != std::string_view::npos && closeTag <= 32) {
-            const size_t colon = rawSubtitle.find(":~s~", closeTag + 1);
-            if (colon != std::string_view::npos && colon > closeTag + 1 && (colon - closeTag - 1) <= 64) {
-                size_t linePos = colon + 4;
+        if (closeTag != std::string_view::npos && closeTag >= 2u && closeTag <= 48u) {
+            const size_t spkStart = closeTag + 1u;
+            const size_t spkMaxEnd = (std::min)(rawSubtitle.size(), spkStart + 132u);  // up to 128B speaker + 4B ":~s~"
+            size_t colon = std::string_view::npos;
+            for (size_t k = spkStart; k + 4u <= spkMaxEnd; ++k) {
+                if (rawSubtitle[k] == '\n' || rawSubtitle[k] == '\r') break;
+                if (rawSubtitle[k] == '~' && k + 2u < rawSubtitle.size() &&
+                    (rawSubtitle[k + 1u] == 'n' || rawSubtitle[k + 1u] == 'N') && rawSubtitle[k + 2u] == '~') {
+                    break;
+                }
+                if (rawSubtitle[k] == ':' && rawSubtitle[k + 1u] == '~' &&
+                    (rawSubtitle[k + 2u] == 's' || rawSubtitle[k + 2u] == 'S') && rawSubtitle[k + 3u] == '~') {
+                    colon = k;
+                    break;
+                }
+            }
+            if (colon != std::string_view::npos && colon > spkStart && (colon - spkStart) <= 128u) {
+                size_t linePos = colon + 4u;
                 if (linePos < rawSubtitle.size() && rawSubtitle[linePos] == ' ') ++linePos;
                 const std::string_view linePart = rawSubtitle.substr(linePos);
                 if (linePart.empty()) return false;
@@ -1697,9 +1723,9 @@ bool TextPack::formatSubtitleMatch(std::string_view rawSubtitle, char* dst, size
                     return false;
                 }
 
-                const std::string_view colorTag = rawSubtitle.substr(0, closeTag + 1);
-                const std::string_view speakerEng = trimView(rawSubtitle.substr(closeTag + 1, colon - closeTag - 1));
-                char spkBuf[128]{};
+                const std::string_view colorTag = rawSubtitle.substr(0, closeTag + 1u);
+                const std::string_view speakerEng = trimView(rawSubtitle.substr(spkStart, colon - spkStart));
+                char spkBuf[256]{};
                 size_t spkLen = 0u;
                 const bool hasSpeakerAr = copyLabelText(joaatLower(speakerEng), spkBuf, sizeof(spkBuf), spkLen);
 

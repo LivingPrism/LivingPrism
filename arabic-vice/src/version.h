@@ -4,9 +4,9 @@
 
 namespace av {
 
-inline constexpr const char* kVersion      = "0.5.0";
+inline constexpr const char* kVersion      = "0.5.1";
 inline constexpr const char* kProductName  = "ArabicVice";
-inline constexpr const char* kProductTitle = "ArabicVice v0.5.0 (GTA VI 1.0.2.1 Native Arabic Engine)";
+inline constexpr const char* kProductTitle = "ArabicVice v0.5.1 (GTA VI 1.0.2.1 Native Arabic Engine)";
 
 // Verified GTA VI 1.0.2.1 (Xbox Series / Larp) PE identity
 inline constexpr uint32_t kExpectedImageSize = 0x0B06D000u;
@@ -14,6 +14,7 @@ inline constexpr uint32_t kExpectedTimeStamp = 0x6AF783D4u;  // 1794606036
 
 // Verified binary RVAs on game_scarlett_master.exe (1.0.2.1)
 inline constexpr uint64_t kRvaFindEntry               = 0x037580D0ull;  // CTextDatabase::FindEntry (16B PIC)
+inline constexpr uint64_t kRvaTableHandleRelease      = 0x009B31B0ull;  // TableHandleRelease(uint64_t* handlePtr)
 inline constexpr uint64_t kRvaResolveSubstitution     = 0x037582F0ull;  // TextDB_ResolveSubstitution(uint32_t* out, uint32_t hash, const uint32_t* condMask)
 inline constexpr uint64_t kRvaSubMapNumGroups         = 0x0AB444E8ull;  // platform:/data/substitutions.zmt SwissTable numGroups (.data)
 inline constexpr uint64_t kRvaSubMapGroups            = 0x0AB444F0ull;  // platform:/data/substitutions.zmt SwissTable groups (stride 0x190, .data)
@@ -27,7 +28,9 @@ inline constexpr uint64_t kRvaSfUnregisterFontCache   = 0x05A11BD0ull;  // Scale
 inline constexpr uint64_t kRvaTextMetaDataStore       = 0x0AB44380ull;  // RAGE 9 g_TextMetaDataStore (.data)
 inline constexpr uint64_t kRvaTextStoreBaseIndex      = 0x0AB44388ull;  // RAGE 9 g_TextMetaDataStore streaming baseIndex (.data)
 inline constexpr uint64_t kRvaTextMetaDataStoreVtable = 0x061CF6B0ull;  // RAGE 9 TextMetaDataStore vtable (.rdata)
+inline constexpr uint64_t kRvaMountedTextPacksCount   = 0x0AB4446Cull;  // RAGE 9 g_MountedTextPacks.count (.data)
 inline constexpr uint64_t kRvaTableNameMapGroups      = 0x0AB44488ull;  // RAGE 9 g_TableNameMap.numGroups (.data)
+inline constexpr uint64_t kRvaTableNameMapCount       = 0x0AB4448Cull;  // RAGE 9 g_TableNameMap.count (.data)
 inline constexpr uint64_t kRvaTableNameMapPtr         = 0x0AB44490ull;  // RAGE 9 g_TableNameMap.groups (stride 0xD0, .data)
 inline constexpr uint64_t kRvaResolveStrIndex         = 0x03758580ull;  // CTextDB_ResolveStrIndex(uint32_t* out, uint32_t assetHash)
 inline constexpr uint64_t kRvaStrRequestRequest       = 0x04FEFC40ull;  // strRequest::Request(uint32_t* req, uint32_t strIdx, uint32_t flags)

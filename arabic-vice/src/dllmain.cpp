@@ -30,7 +30,20 @@ TextPack                 g_pack;
 font::ArabicGlyphTable   g_glyphs;
 sf::ArabicFontBankCache  g_fontBankCache;
 AsyncHarvester           g_harvester;
-std::atomic<bool>     g_shuttingDown{false};
+std::atomic<bool>        g_shuttingDown{false};
+std::atomic<HANDLE>      g_readyEvent{nullptr};
+
+void signalReadyEvent() noexcept {
+    if (HANDLE ev = g_readyEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
+    }
+}
+
+struct ReadySignalGuard {
+    ~ReadySignalGuard() noexcept {
+        signalReadyEvent();
+    }
+};
 
 std::wstring moduleDirDynamic(HMODULE mod) {
     std::wstring buf(260, L'\0');
@@ -100,6 +113,9 @@ bool fileExists(const std::wstring& p) {
 }
 
 DWORD WINAPI bootWatcherThread(LPVOID) {
+    // Guaranteed to signal g_readyEvent on EVERY exit path (disabled, timed out, shutting down, or hooked).
+    ReadySignalGuard readyGuard;
+
     g_modDir  = moduleDirDynamic(g_self);
     g_dataDir = g_modDir + L"ArabicVice\\";
     CreateDirectoryW(g_dataDir.c_str(), nullptr);
@@ -245,22 +261,39 @@ DWORD WINAPI bootWatcherThread(LPVOID) {
 }  // namespace
 }  // namespace av
 
+extern "C" __declspec(dllexport) BOOL WINAPI ArabicVice_WaitReady(DWORD timeoutMs) {
+    HANDLE ev = av::g_readyEvent.load(std::memory_order_acquire);
+    if (!ev) return TRUE;
+    return (WaitForSingleObject(ev, timeoutMs) == WAIT_OBJECT_0) ? TRUE : FALSE;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         av::g_self = hModule;
+        // Create manual-reset readiness event BEFORE spawning bootWatcherThread so ArabicVice_WaitReady
+        // deterministically synchronizes host startup with zero async boot race.
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        av::g_readyEvent.store(ev, std::memory_order_release);
+
         // Pin ArabicVice.dll permanently BEFORE spawning bootWatcherThread (fail-closed: if pinning
         // fails, do not spawn any background thread or install hooks).
+        bool spawned = false;
         HMODULE pinned = nullptr;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                                reinterpret_cast<LPCWSTR>(&DllMain), &pinned) && pinned) {
             if (HANDLE th = CreateThread(nullptr, 0, av::bootWatcherThread, nullptr, 0, nullptr)) {
                 CloseHandle(th);
+                spawned = true;
             }
+        }
+        if (!spawned) {
+            av::signalReadyEvent();
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         if (reserved != nullptr) return TRUE;  // Process exit: never touch locks/threads
         av::g_shuttingDown.store(true, std::memory_order_release);
+        av::signalReadyEvent();
         av::hooks::shutdownAll(true);
         av::g_harvester.stop(true);
     }

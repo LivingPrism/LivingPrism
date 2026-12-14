@@ -17,13 +17,27 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
+/// `(mod_name, HMODULE as usize)` for every mod DLL/ASI loaded by [`load_mods`],
+/// checked by [`wait_mods_ready`] after the game image is mapped and before title execution.
+static LOADED_MODS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+fn record_loaded_mod(name: String, handle: usize) {
+    if handle == 0 {
+        return;
+    }
+    let mut list = LOADED_MODS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|(_, h)| *h == handle) {
+        list.push((name, handle));
+    }
+}
+
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+fn load_library_handle(path: &Path) -> Result<usize, u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
@@ -34,14 +48,112 @@ fn load_library(path: &Path) -> Result<(), u32> {
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
-        Ok(())
+        Ok(handle as usize)
     }
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
+fn load_library_handle(_path: &Path) -> Result<usize, u32> {
     Err(0)
 }
+
+fn load_library(path: &Path) -> Result<(), u32> {
+    load_library_handle(path).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitReadyOutcome {
+    Absent,
+    Ready,
+    TimedOut,
+}
+
+type ModWaitReadyFn = unsafe extern "system" fn(u32) -> i32;
+
+/// Invokes a resolved `ArabicVice_WaitReady(DWORD timeoutMs) -> BOOL` export if
+/// present on `handle`, skipping silently when the handle is null or does not
+/// export the readiness barrier.
+fn wait_ready_on_handle(
+    handle: usize,
+    timeout_ms: u32,
+    resolve: impl FnOnce(usize) -> Option<ModWaitReadyFn>,
+) -> WaitReadyOutcome {
+    if handle == 0 {
+        return WaitReadyOutcome::Absent;
+    }
+    let Some(wait_fn) = resolve(handle) else {
+        return WaitReadyOutcome::Absent;
+    };
+    // SAFETY: `ArabicVice_WaitReady` has verified Win64 ABI `BOOL WINAPI (DWORD)`.
+    let ok = unsafe { wait_fn(timeout_ms) };
+    if ok != 0 {
+        WaitReadyOutcome::Ready
+    } else {
+        WaitReadyOutcome::TimedOut
+    }
+}
+
+/// Deterministic post-map / pre-entrypoint readiness barrier for pre-boot mod
+/// DLLs exporting `ArabicVice_WaitReady(DWORD timeoutMs) -> BOOL` (e.g.,
+/// `ArabicVice.dll`).
+///
+/// MUST be called AFTER `game_scarlett_master.exe` is mapped into process
+/// memory (so `ArabicVice`'s `bootWatcherThread` can locate & hook the image
+/// without deadlocking) and BEFORE GTA VI's title entrypoint executes.
+/// Silently no-ops if no loaded mod exports `ArabicVice_WaitReady`.
+#[cfg(windows)]
+pub fn wait_mods_ready(timeout_ms: u32) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    let mut targets: Vec<(String, usize)> = {
+        LOADED_MODS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    };
+    // Also probe `ArabicVice.dll` and `ArabicVice.asi` directly in case an external host (e.g. ViceHook) loaded it.
+    for probe in ["ArabicVice.dll\0", "ArabicVice.asi\0"] {
+        let av_wide: Vec<u16> = probe.encode_utf16().collect();
+        // SAFETY: NUL-terminated UTF-16 module name; handle is borrowed, not freed.
+        let av_mod = unsafe { GetModuleHandleW(av_wide.as_ptr()) } as usize;
+        if av_mod != 0 && !targets.iter().any(|(_, h)| *h == av_mod) {
+            targets.push((probe.trim_end_matches('\0').to_owned(), av_mod));
+        }
+    }
+
+    for (name, handle) in targets {
+        let started = std::time::Instant::now();
+        let outcome = wait_ready_on_handle(handle, timeout_ms, |h| {
+            // SAFETY: `h` is a live loaded HMODULE and symbol is NUL-terminated ASCII.
+            let proc = unsafe {
+                GetProcAddress(h as *mut core::ffi::c_void, c"ArabicVice_WaitReady".as_ptr().cast())
+            }?;
+            // SAFETY: exported `BOOL WINAPI ArabicVice_WaitReady(DWORD timeoutMs)`.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ModWaitReadyFn>(proc)
+            })
+        });
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            WaitReadyOutcome::Absent => {}
+            WaitReadyOutcome::Ready => {
+                tracing::info!(
+                    mod_name = %name,
+                    elapsed_ms,
+                    "mod readiness barrier passed (ArabicVice_WaitReady)"
+                );
+            }
+            WaitReadyOutcome::TimedOut => {
+                tracing::warn!(
+                    mod_name = %name,
+                    timeout_ms,
+                    elapsed_ms,
+                    "mod readiness barrier timed out (ArabicVice_WaitReady); continuing title boot"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wait_mods_ready(_timeout_ms: u32) {}
 
 /// Whether an external MFG Unlocker DLL was loaded.
 #[allow(dead_code)]
@@ -465,7 +577,14 @@ pub fn load_mods() {
         })
         .collect();
 
-    load_folders(folders, load_library, |event| match event {
+    load_folders(
+        folders,
+        |path| {
+            let handle = load_library_handle(path)?;
+            record_loaded_mod(file_stem(path), handle);
+            Ok(())
+        },
+        |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
@@ -866,5 +985,85 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_ready_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static OBSERVED_TIMEOUT: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn fake_wait_ready_ok(timeout_ms: u32) -> i32 {
+        OBSERVED_TIMEOUT.store(timeout_ms, Ordering::SeqCst);
+        1
+    }
+
+    unsafe extern "system" fn fake_wait_ready_timeout(timeout_ms: u32) -> i32 {
+        OBSERVED_TIMEOUT.store(timeout_ms, Ordering::SeqCst);
+        0
+    }
+
+    #[test]
+    fn null_handle_is_skipped_without_resolving() {
+        let mut called = false;
+        let outcome = wait_ready_on_handle(0, 5000, |_| {
+            called = true;
+            Some(fake_wait_ready_ok)
+        });
+        assert_eq!(outcome, WaitReadyOutcome::Absent);
+        assert!(!called);
+    }
+
+    #[test]
+    fn absent_export_skips_silently() {
+        let outcome = wait_ready_on_handle(0x1000, 5000, |_| None);
+        assert_eq!(outcome, WaitReadyOutcome::Absent);
+    }
+
+    #[test]
+    fn ready_export_receives_timeout_and_reports_ready() {
+        OBSERVED_TIMEOUT.store(0, Ordering::SeqCst);
+        let outcome = wait_ready_on_handle(0x1000, 4321, |_| Some(fake_wait_ready_ok));
+        assert_eq!(outcome, WaitReadyOutcome::Ready);
+        assert_eq!(OBSERVED_TIMEOUT.load(Ordering::SeqCst), 4321);
+    }
+
+    #[test]
+    fn zero_return_reports_timed_out() {
+        OBSERVED_TIMEOUT.store(0, Ordering::SeqCst);
+        let outcome = wait_ready_on_handle(0x1000, 2500, |_| Some(fake_wait_ready_timeout));
+        assert_eq!(outcome, WaitReadyOutcome::TimedOut);
+        assert_eq!(OBSERVED_TIMEOUT.load(Ordering::SeqCst), 2500);
+    }
+
+    #[test]
+    fn wait_mods_ready_noops_when_arabic_vice_absent() {
+        // Must complete immediately with zero error when no mod exports ArabicVice_WaitReady.
+        wait_mods_ready(10);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn get_proc_address_on_system_dll_without_export_returns_absent() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+        let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated UTF-16 module name for always-loaded kernel32.dll.
+        let handle = unsafe { GetModuleHandleW(k32.as_ptr()) } as usize;
+        assert_ne!(handle, 0);
+
+        let outcome = wait_ready_on_handle(handle, 100, |h| {
+            // SAFETY: live kernel32 HMODULE + NUL-terminated ASCII symbol name.
+            let proc = unsafe {
+                GetProcAddress(h as *mut core::ffi::c_void, c"ArabicVice_WaitReady".as_ptr().cast())
+            }?;
+            // SAFETY: never reached for kernel32, matches ModWaitReadyFn ABI.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ModWaitReadyFn>(proc)
+            })
+        });
+        assert_eq!(outcome, WaitReadyOutcome::Absent);
     }
 }

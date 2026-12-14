@@ -30,19 +30,38 @@ namespace {
 constexpr uint32_t kMinStride        = 0x10u;
 constexpr uint32_t kMaxStride        = 0x200u;
 constexpr uint32_t kMaxPoolCapacity  = 65536u;
+constexpr uint32_t kMaxHashNodes     = 131072u;
 constexpr uint32_t kMaxSwissGroups   = 0x100000u;
 constexpr size_t   kSwissGroupBytes  = 0x110u;   // 16 ctrl bytes + 16 * 16B {hash32, pad32, ptr64}
 constexpr size_t   kTableGroupBytes  = 0xD0u;    // 16 ctrl bytes + 16 * 12B {tableHash, assetHash, activeIdx}
+constexpr size_t   kHashNodeBytes    = 0x0Cu;    // 12B {uint32_t assetHash, uint32_t slotIdx, int32_t nextIdx}
 constexpr size_t   kMaxExtractedText = 8192u;
 
 using GetRecordFn = uint8_t (__fastcall*)(void* entry, uint32_t idx, RAGE9TextResult* resOut);
 
 // ---- Pure-POD SEH Leaf Helpers (strictly /EHsc safe: ZERO C++ destructors inside __try!) ------
 struct StoreHeaderPOD {
-    const uint8_t* poolBase      = nullptr;
-    const uint8_t* allocatedBits = nullptr;
-    uint32_t       slotStride    = 0u;
-    uint32_t       poolCapacity  = 0u;
+    const uint8_t* poolBase       = nullptr;
+    const uint8_t* allocatedBits  = nullptr;
+    uint32_t       slotStride     = 0u;
+    uint32_t       poolCapacity   = 0u;
+    uint32_t       allocatedCount = 0u;
+};
+
+struct StoreHashTablePOD {
+    const uint8_t* hashNodes     = nullptr;  // +0x80
+    uint32_t       hashNodeCount = 0u;       // +0x88 (node-array scan cap)
+    uint32_t       liveHashCount = 0u;       // +0xA0 (live active hash entries when readable)
+};
+
+struct HashNodePOD {
+    uint32_t assetHash = 0u;
+    uint32_t slotIdx   = 0u;
+};
+
+struct AllocatedSlotMetaPOD {
+    uint32_t fileNameHash = 0u;
+    bool     isResident   = false;
 };
 
 struct SlotMapPOD {
@@ -87,10 +106,11 @@ bool readStoreHeaderSEH(const void* storePtr, const void* expectedVtable, StoreH
         if (expectedVtable != nullptr && vtbl != expectedVtable) {
             return false;  // Fail-closed: unexpected store vtable!
         }
-        const uint8_t* poolBase      = *reinterpret_cast<const uint8_t* const*>(base + 0x38);
-        const uint32_t slotStride    = *reinterpret_cast<const uint32_t*>(base + 0x40);
-        const uint32_t poolCapacity  = *reinterpret_cast<const uint32_t*>(base + 0x44);
-        const uint8_t* allocatedBits = *reinterpret_cast<const uint8_t* const*>(base + 0x60);
+        const uint8_t* poolBase       = *reinterpret_cast<const uint8_t* const*>(base + 0x38);
+        const uint32_t slotStride     = *reinterpret_cast<const uint32_t*>(base + 0x40);
+        const uint32_t poolCapacity   = *reinterpret_cast<const uint32_t*>(base + 0x44);
+        const uint32_t allocatedCount = *reinterpret_cast<const uint32_t*>(base + 0x48);
+        const uint8_t* allocatedBits  = *reinterpret_cast<const uint8_t* const*>(base + 0x60);
 
         if (reinterpret_cast<uintptr_t>(poolBase) < 0x10000u ||
             reinterpret_cast<uintptr_t>(allocatedBits) < 0x10000u) {
@@ -99,13 +119,97 @@ bool readStoreHeaderSEH(const void* storePtr, const void* expectedVtable, StoreH
         if (slotStride < kMinStride || slotStride > kMaxStride) return false;
         if (poolCapacity == 0u || poolCapacity > kMaxPoolCapacity) return false;
 
-        out->poolBase      = poolBase;
-        out->allocatedBits = allocatedBits;
-        out->slotStride    = slotStride;
-        out->poolCapacity  = poolCapacity;
+        out->poolBase       = poolBase;
+        out->allocatedBits  = allocatedBits;
+        out->slotStride     = slotStride;
+        out->poolCapacity   = poolCapacity;
+        out->allocatedCount = allocatedCount;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out = StoreHeaderPOD{};
+        return false;
+    }
+}
+
+__declspec(noinline)
+bool readStoreHashTableSEH(const void* storePtr, bool hasLiveCount, StoreHashTablePOD* out) noexcept {
+    if (!storePtr || !out || reinterpret_cast<uintptr_t>(storePtr) < 0x10000u) return false;
+    *out = StoreHashTablePOD{};
+    __try {
+        const auto* base = static_cast<const uint8_t*>(storePtr);
+        const uint8_t* hashNodes     = *reinterpret_cast<const uint8_t* const*>(base + 0x80);
+        const uint32_t hashNodeCount = *reinterpret_cast<const uint32_t*>(base + 0x88);
+        const uint32_t liveHashCount = hasLiveCount
+                                           ? *reinterpret_cast<const uint32_t*>(base + 0xA0)
+                                           : hashNodeCount;
+        if (hashNodeCount == 0u) {
+            out->hashNodes     = hashNodes;
+            out->hashNodeCount = 0u;
+            out->liveHashCount = liveHashCount;
+            return true;
+        }
+        if (reinterpret_cast<uintptr_t>(hashNodes) < 0x10000u || hashNodeCount > kMaxHashNodes) {
+            return false;
+        }
+        out->hashNodes     = hashNodes;
+        out->hashNodeCount = hashNodeCount;
+        out->liveHashCount = liveHashCount;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = StoreHashTablePOD{};
+        return false;
+    }
+}
+
+__declspec(noinline)
+bool readStoreHashNodeSEH(const uint8_t* hashNodes, uint32_t idx, HashNodePOD* out) noexcept {
+    if (!hashNodes || !out) return false;
+    *out = HashNodePOD{};
+    __try {
+        const uint8_t* node = hashNodes + static_cast<size_t>(idx) * kHashNodeBytes;
+        const uint32_t assetHash = *reinterpret_cast<const uint32_t*>(node + 0x00);
+        const uint32_t rawSlot   = *reinterpret_cast<const uint32_t*>(node + 0x04);
+        if (assetHash == 0u || rawSlot == 0xFFFFFFFFu) return false;
+        const uint32_t slotIdx = rawSlot & 0x3FFFFFu;
+        if (slotIdx == 0x3FFFFFu) return false;
+        out->assetHash = assetHash;
+        out->slotIdx   = slotIdx;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = HashNodePOD{};
+        return false;
+    }
+}
+
+__declspec(noinline)
+bool readAllocatedSlotMetaSEH(const StoreHeaderPOD* hdr, uint32_t slotIdx, AllocatedSlotMetaPOD* out) noexcept {
+    if (!hdr || !out || slotIdx >= hdr->poolCapacity) return false;
+    *out = AllocatedSlotMetaPOD{};
+    __try {
+        const uint8_t bitByte = hdr->allocatedBits[slotIdx >> 3];
+        if ((bitByte & static_cast<uint8_t>(1u << (slotIdx & 7u))) == 0u) return false;
+
+        const uint8_t* slot = hdr->poolBase + static_cast<size_t>(slotIdx) * static_cast<size_t>(hdr->slotStride);
+        const uint8_t* pDef = *reinterpret_cast<const uint8_t* const*>(slot + 0x00);
+        const uint32_t fileNameHash = *reinterpret_cast<const uint32_t*>(slot + 0x08);
+        out->fileNameHash = fileNameHash;
+        out->isResident   = (reinterpret_cast<uintptr_t>(pDef) >= 0x10000u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = AllocatedSlotMetaPOD{};
+        return false;
+    }
+}
+
+__declspec(noinline)
+bool readU32SEH(const uint32_t* ptr, uint32_t* out) noexcept {
+    if (!ptr || !out || reinterpret_cast<uintptr_t>(ptr) < 0x10000u) return false;
+    *out = 0u;
+    __try {
+        *out = *ptr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = 0u;
         return false;
     }
 }
@@ -590,16 +694,36 @@ bool resolveStreamingRuntime1021(const uint8_t* gameBase, StreamingRuntimeFns& o
         return false;
     }
 
-    const uint8_t* pStore   = gameBase + kRvaTextMetaDataStore;
-    const uint8_t* pStoreVt = gameBase + kRvaTextMetaDataStoreVtable;
+    const uint8_t* pStore      = gameBase + kRvaTextMetaDataStore;
+    const uint8_t* pStoreVt    = gameBase + kRvaTextMetaDataStoreVtable;
+    const uint8_t* pMountedCnt = gameBase + kRvaMountedTextPacksCount;
+    const uint8_t* pMapCount   = gameBase + kRvaTableNameMapCount;
 
     outRt.storeBaseIndexPtr       = reinterpret_cast<const uint32_t*>(pBaseIdx);
     outRt.storePoolCapPtr         = reinterpret_cast<const uint32_t*>(pPoolCap);
     outRt.tableMapNumGroupsPtr    = reinterpret_cast<const uint32_t*>(pMapCnt);
     outRt.tableMapGroupsPtr       = reinterpret_cast<const uint8_t* const*>(pMapPtr);
-    if (hooks::readablePtr(pStore, 0x68u) && hooks::readablePtr(pStoreVt, sizeof(void*))) {
-        outRt.textMetaDataStorePtr    = pStore;
-        outRt.textMetaDataStoreVtable = pStoreVt;
+    if (hooks::readablePtr(pStore, 0xA4u) && hooks::readablePtr(pStoreVt, sizeof(void*))) {
+        outRt.textMetaDataStorePtr           = pStore;
+        outRt.textMetaDataStoreVtable        = pStoreVt;
+        outRt.textMetaDataStoreHasHashes     = true;
+        outRt.textMetaDataStoreHasLiveHashes = true;
+    } else if (hooks::readablePtr(pStore, 0x90u) && hooks::readablePtr(pStoreVt, sizeof(void*))) {
+        outRt.textMetaDataStorePtr           = pStore;
+        outRt.textMetaDataStoreVtable        = pStoreVt;
+        outRt.textMetaDataStoreHasHashes     = true;
+        outRt.textMetaDataStoreHasLiveHashes = false;
+    } else if (hooks::readablePtr(pStore, 0x68u) && hooks::readablePtr(pStoreVt, sizeof(void*))) {
+        outRt.textMetaDataStorePtr           = pStore;
+        outRt.textMetaDataStoreVtable        = pStoreVt;
+        outRt.textMetaDataStoreHasHashes     = false;
+        outRt.textMetaDataStoreHasLiveHashes = false;
+    }
+    if (hooks::readablePtr(pMountedCnt, sizeof(uint32_t))) {
+        outRt.mountedPacksCountPtr = reinterpret_cast<const uint32_t*>(pMountedCnt);
+    }
+    if (hooks::readablePtr(pMapCount, sizeof(uint32_t))) {
+        outRt.tableMapCountPtr = reinterpret_cast<const uint32_t*>(pMapCount);
     }
     outRt.resolveStrIndex         = reinterpret_cast<StreamingRuntimeFns::ResolveStrIndexFn>(const_cast<uint8_t*>(pRes));
     outRt.request                 = reinterpret_cast<StreamingRuntimeFns::StrRequestFn>(const_cast<uint8_t*>(pReq));
@@ -625,30 +749,42 @@ bool FullGameTableDumper::init(const StreamingRuntimeFns& rt,
         state_.store(State::Failed, std::memory_order_release);
         return false;
     }
-    rt_                = rt;
-    outPath_           = outTsvPath;
-    tmpPath_           = outTsvPath + L".tmp";
-    logFn_             = logFn;
-    minBootDelayMs_    = minBootDelayMs;
-    minTickIntervalMs_ = minTickIntervalMs;
-    maxRetries_        = maxRetries;
-    metaStoreScanned_  = false;
-    initMs_            = GetTickCount64();
-    lastTickMs_        = 0ull;
-    baseIndex_         = 0u;
-    poolCap_           = 0u;
-    cursor_            = 0u;
-    waveCount_         = 0u;
-    waveTicks_         = 0u;
-    stats_             = FullDumpStats{};
+    rt_                  = rt;
+    outPath_             = outTsvPath;
+    tmpPath_             = outTsvPath + L".tmp";
+    logFn_               = logFn;
+    minBootDelayMs_      = minBootDelayMs;
+    minTickIntervalMs_   = minTickIntervalMs;
+    deltaPollIntervalMs_ = (minTickIntervalMs == 0ull) ? 0ull : kDefaultDeltaPollMs;
+    maxRetries_          = maxRetries;
+    metaStoreScanned_    = false;
+    preloadedOnce_       = false;
+    initMs_              = GetTickCount64();
+    lastTickMs_          = 0ull;
+    lastDeltaCheckMs_.store(0ull, std::memory_order_relaxed);
+    baseIndex_           = 0u;
+    poolCap_             = 0u;
+    lastAllocatedCount_  = 0u;
+    lastHashNodeCount_   = 0u;
+    lastLiveHashCount_   = 0u;
+    lastMountedPacks_    = 0u;
+    lastTableMapCount_   = 0u;
+    cursor_              = 0u;
+    waveCount_           = 0u;
+    waveTicks_           = 0u;
+    stats_               = FullDumpStats{};
     queue_.clear();
     uniqueLabels_.clear();
-    dumpedSlots_.clear();
+    dumpedSlotFileHash_.clear();
+    dumpedTableAssets_.clear();
+    dumpedAssetHashes_.clear();
     writeBuf_.clear();
     state_.store(State::WaitingBoot, std::memory_order_release);
     if (logFn_) {
-        logFn_("[FullGameDump] Armed (waiting %llums post-world-load before enumerating g_TableNameMap + g_TextMetaDataStore, maxRetries=%u)",
-               static_cast<unsigned long long>(minBootDelayMs_), static_cast<unsigned>(maxRetries_));
+        logFn_("[FullGameDump] Armed (waiting %llums post-world-load before enumerating g_TableNameMap + g_TextMetaDataStore + hashNodes, deltaPoll=%llums, maxRetries=%u)",
+               static_cast<unsigned long long>(minBootDelayMs_),
+               static_cast<unsigned long long>(deltaPollIntervalMs_),
+               static_cast<unsigned>(maxRetries_));
     }
     return true;
 }
@@ -718,6 +854,116 @@ size_t FullGameTableDumper::dumpTextMapToStream(uint32_t tableNameHash, uint32_t
     return dumpSwissGroupsToStream(tableNameHash, assetHash, hdr.numGroups, hdr.groups);
 }
 
+FullGameTableDumper::DiagCounts FullGameTableDumper::readDiagCounts() const noexcept {
+    DiagCounts c{};
+    if (rt_.textMetaDataStorePtr) {
+        StoreHeaderPOD hdr{};
+        if (readStoreHeaderSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreVtable, &hdr)) {
+            c.allocatedCount = hdr.allocatedCount;
+        }
+        if (rt_.textMetaDataStoreHasHashes) {
+            StoreHashTablePOD ht{};
+            if (readStoreHashTableSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreHasLiveHashes, &ht)) {
+                c.hashNodeCount = ht.hashNodeCount;
+                c.liveHashCount = ht.liveHashCount;
+            }
+        }
+    }
+    if (rt_.mountedPacksCountPtr) {
+        (void)readU32SEH(rt_.mountedPacksCountPtr, &c.mountedPacksCount);
+    }
+    if (rt_.tableMapCountPtr) {
+        (void)readU32SEH(rt_.tableMapCountPtr, &c.tableNameMapCount);
+    }
+    return c;
+}
+
+void FullGameTableDumper::preloadExistingCompleteTsv() {
+    if (preloadedOnce_) return;
+    preloadedOnce_ = true;
+    std::ifstream in(outPath_, std::ios::binary);
+    if (!in) return;
+
+    size_t rows = 0u;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line.front() == '#') continue;
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        const size_t t3 = line.find('\t', t2 + 1);
+        if (t3 == std::string::npos) continue;
+
+        uint32_t tableH = 0u, assetH = 0u, labelH = 0u;
+        if (!parseHex32(std::string_view(line).substr(0, t1), tableH)) continue;
+        if (!parseHex32(std::string_view(line).substr(t1 + 1, t2 - t1 - 1), assetH)) continue;
+        if (!parseHex32(std::string_view(line).substr(t2 + 1, t3 - t2 - 1), labelH)) continue;
+
+        dumpedTableAssets_.insert(makePairKey(tableH, assetH));
+        if (tableH != 0u) dumpedAssetHashes_.insert(tableH);
+        if (assetH != 0u) dumpedAssetHashes_.insert(assetH);
+        uniqueLabels_.insert(labelH);
+        ++rows;
+    }
+    stats_.preloadedRows = rows;
+}
+
+bool FullGameTableDumper::openTmpWithExistingPrefix() {
+    if (outFile_.is_open()) outFile_.close();
+    outFile_.open(tmpPath_, std::ios::binary | std::ios::trunc);
+    if (!outFile_) return false;
+
+    const DWORD attrs = GetFileAttributesW(outPath_.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        std::ifstream prev(outPath_, std::ios::binary);
+        if (prev) {
+            char copyBuf[65536];
+            char lastChar = '\n';
+            bool anyBytes = false;
+            while (prev) {
+                prev.read(copyBuf, sizeof(copyBuf));
+                const std::streamsize got = prev.gcount();
+                if (got > 0) {
+                    outFile_.write(copyBuf, got);
+                    lastChar = copyBuf[got - 1];
+                    anyBytes = true;
+                }
+            }
+            if (anyBytes && lastChar != '\n') {
+                outFile_.put('\n');
+            }
+            if (!outFile_.good()) {
+                outFile_.close();
+                DeleteFileW(tmpPath_.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void FullGameTableDumper::recordDumpedSlot(uint32_t slotIdx, uint32_t tableNameHash, uint32_t assetHash) {
+    uint32_t recordedHash = assetHash;
+    if (rt_.textMetaDataStorePtr) {
+        StoreHeaderPOD hdr{};
+        AllocatedSlotMetaPOD meta{};
+        if (readStoreHeaderSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreVtable, &hdr) &&
+            readAllocatedSlotMetaSEH(&hdr, slotIdx, &meta) &&
+            meta.fileNameHash != 0u) {
+            recordedHash = meta.fileNameHash;
+        }
+    }
+    dumpedSlotFileHash_[slotIdx] = recordedHash;
+    if (tableNameHash != 0u || assetHash != 0u) {
+        dumpedTableAssets_.insert(makePairKey(tableNameHash, assetHash));
+    }
+    if (tableNameHash != 0u) dumpedAssetHashes_.insert(tableNameHash);
+    if (assetHash != 0u)     dumpedAssetHashes_.insert(assetHash);
+    if (recordedHash != 0u)  dumpedAssetHashes_.insert(recordedHash);
+}
+
 bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
     uint32_t numGroups = 0u;
     const uint8_t* groups = nullptr;
@@ -728,6 +974,20 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
                                    &numGroups, &groups, &baseIdx, &poolCap)) {
         return false;  // Not ready yet
     }
+
+    preloadExistingCompleteTsv();
+
+    const DiagCounts diag = readDiagCounts();
+    lastAllocatedCount_      = diag.allocatedCount;
+    lastHashNodeCount_       = diag.hashNodeCount;
+    lastLiveHashCount_       = diag.liveHashCount;
+    lastMountedPacks_        = diag.mountedPacksCount;
+    lastTableMapCount_       = diag.tableNameMapCount;
+    stats_.allocatedCount    = diag.allocatedCount;
+    stats_.hashNodeCount     = diag.hashNodeCount;
+    stats_.liveHashCount     = diag.liveHashCount;
+    stats_.mountedPacksCount = diag.mountedPacksCount;
+    stats_.tableNameMapCount = diag.tableNameMapCount;
 
     baseIndex_ = baseIdx;
     poolCap_   = poolCap;
@@ -741,6 +1001,7 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
         if (!readTableNameGroupSEH(groups, g, &grp)) break;
         for (uint32_t k = 0u; k < grp.count; ++k) {
             const uint64_t key = makePairKey(grp.entries[k].tableNameHash, grp.entries[k].assetHash);
+            if (dumpedTableAssets_.find(key) != dumpedTableAssets_.end()) continue;
             if (seenTables.insert(key).second) {
                 queue_.push_back(TableDesc{grp.entries[k].tableNameHash, grp.entries[k].assetHash});
             }
@@ -748,9 +1009,26 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
     }
 
     if (queue_.empty()) {
-        // Fallback: if g_TableNameMap is empty but g_TextMetaDataStore already has resident slots,
-        // wait only if neither source has entries yet (never latch metaStoreScanned_ on empty early-boot probe!).
-        if (!enqueueExtraMetaStoreSlots(false)) return false;
+        // Fallback: if g_TableNameMap yielded no new tables, check g_TextMetaDataStore + hashNodes.
+        // Never latch metaStoreScanned_ on an empty early-boot probe!
+        if (!enqueueExtraMetaStoreSlots(false)) {
+            if (stats_.preloadedRows > 0u) {
+                // Restart where all currently mounted tables are already on disk: mark Done and watch for deltas!
+                stats_.uniqueHashes = uniqueLabels_.size();
+                stats_.elapsedMs    = 0ull;
+                stats_.finished     = true;
+                stats_.ok           = true;
+                lastDeltaCheckMs_.store(nowMs, std::memory_order_release);
+                state_.store(State::Done, std::memory_order_release);
+                if (logFn_) {
+                    logFn_("[FullGameDump] Preloaded %zu existing rows (%zu unique hashes); 0 new tables on boot (allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u); watching for deltas",
+                           stats_.preloadedRows, stats_.uniqueHashes,
+                           diag.allocatedCount, diag.hashNodeCount,
+                           diag.mountedPacksCount, diag.tableNameMapCount);
+                }
+            }
+            return false;
+        }
     } else {
         std::sort(queue_.begin(), queue_.end(), [](const TableDesc& a, const TableDesc& b) {
             if (a.tableNameHash != b.tableNameHash) return a.tableNameHash < b.tableNameHash;
@@ -758,25 +1036,129 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
         });
     }
 
-    outFile_.open(tmpPath_, std::ios::binary | std::ios::trunc);
-    if (!outFile_) {
+    if (!openTmpWithExistingPrefix()) {
         if (logFn_) logFn_("[FullGameDump] ERROR: failed to open temp output file");
         state_.store(State::Failed, std::memory_order_release);
         return false;
     }
     writeBuf_.reserve(65536u);
     uniqueLabels_.reserve(65536u);
-    dumpedSlots_.reserve(2048u);
+    dumpedSlotFileHash_.reserve(2048u);
     stats_.tablesFound = queue_.size();
     cursor_ = 0u;
     waveCount_ = 0u;
 
     if (logFn_) {
-        logFn_("[FullGameDump] Starting enumeration on TID=%lu (%zu initial tables, numGroups=%u, baseIndex=%u, poolCap=%u, metaStore=%d)",
+        logFn_("[FullGameDump] Starting enumeration on TID=%lu (%zu initial tables, preloaded=%zu, numGroups=%u, baseIndex=%u, poolCap=%u, allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u)",
                static_cast<unsigned long>(GetCurrentThreadId()),
-               queue_.size(), numGroups, baseIndex_, poolCap_,
-               rt_.textMetaDataStorePtr ? 1 : 0);
+               queue_.size(), stats_.preloadedRows, numGroups, baseIndex_, poolCap_,
+               diag.allocatedCount, diag.hashNodeCount, diag.mountedPacksCount, diag.tableNameMapCount);
     }
+    return true;
+}
+
+bool FullGameTableDumper::tryBeginDeltaPass(uint64_t nowMs) {
+    const DiagCounts cur = readDiagCounts();
+    const bool anyChanged = (cur.allocatedCount != lastAllocatedCount_) ||
+                            (cur.hashNodeCount != lastHashNodeCount_) ||
+                            (cur.liveHashCount != lastLiveHashCount_) ||
+                            (cur.mountedPacksCount != lastMountedPacks_) ||
+                            (cur.tableNameMapCount != lastTableMapCount_);
+    if (!anyChanged) return false;
+
+    const bool anyGrew = (cur.allocatedCount > lastAllocatedCount_) ||
+                         (cur.hashNodeCount > lastHashNodeCount_) ||
+                         (cur.liveHashCount > lastLiveHashCount_) ||
+                         (cur.mountedPacksCount > lastMountedPacks_) ||
+                         (cur.tableNameMapCount > lastTableMapCount_);
+    const bool liveHashChanged = rt_.textMetaDataStoreHasLiveHashes && (cur.liveHashCount != lastLiveHashCount_);
+    const bool packsChanged    = (cur.mountedPacksCount != lastMountedPacks_);
+
+    // Always track actual last-observed counts (never monotonic max!), so an unmount
+    // lowers the baseline and any subsequent smaller mount triggers immediately!
+    lastAllocatedCount_      = cur.allocatedCount;
+    lastHashNodeCount_       = cur.hashNodeCount;
+    lastLiveHashCount_       = cur.liveHashCount;
+    lastMountedPacks_        = cur.mountedPacksCount;
+    lastTableMapCount_       = cur.tableNameMapCount;
+    stats_.allocatedCount    = cur.allocatedCount;
+    stats_.hashNodeCount     = cur.hashNodeCount;
+    stats_.liveHashCount     = cur.liveHashCount;
+    stats_.mountedPacksCount = cur.mountedPacksCount;
+    stats_.tableNameMapCount = cur.tableNameMapCount;
+
+    // Pure decrease (unmount) without a pack/live-hash change: baseline lowered, wait for next mount.
+    // If mountedPacksCount or liveHashCount changed (e.g. swap unmount+mount in one tick), run the cheap in-memory diff.
+    if (!anyGrew && !packsChanged && !liveHashChanged) return false;
+
+    uint32_t numGroups = 0u;
+    const uint8_t* groups = nullptr;
+    uint32_t baseIdx = baseIndex_;
+    uint32_t poolCap = poolCap_;
+    const bool mapOk = readTableNameMapHeaderSEH(rt_.tableMapNumGroupsPtr, rt_.tableMapGroupsPtr,
+                                                 rt_.storeBaseIndexPtr, rt_.storePoolCapPtr,
+                                                 &numGroups, &groups, &baseIdx, &poolCap);
+    if (mapOk) {
+        baseIndex_ = baseIdx;
+        poolCap_   = poolCap;
+    }
+
+    queue_.clear();
+    metaStoreScanned_ = false;
+    std::unordered_set<uint64_t> seenTables;
+    if (mapOk) {
+        TableNameGroupPOD grp{};
+        for (uint32_t g = 0u; g < numGroups; ++g) {
+            if (!readTableNameGroupSEH(groups, g, &grp)) break;
+            for (uint32_t k = 0u; k < grp.count; ++k) {
+                const uint64_t key = makePairKey(grp.entries[k].tableNameHash, grp.entries[k].assetHash);
+                if (dumpedTableAssets_.find(key) != dumpedTableAssets_.end()) continue;
+                if (seenTables.insert(key).second) {
+                    queue_.push_back(TableDesc{grp.entries[k].tableNameHash, grp.entries[k].assetHash});
+                }
+            }
+        }
+    }
+
+    const size_t newFromMap = queue_.size();
+    if (newFromMap > 0u) {
+        std::sort(queue_.begin(), queue_.end(), [](const TableDesc& a, const TableDesc& b) {
+            if (a.tableNameHash != b.tableNameHash) return a.tableNameHash < b.tableNameHash;
+            return a.assetHash < b.assetHash;
+        });
+        stats_.tablesFound += newFromMap;
+    } else {
+        // No new g_TableNameMap entries -> immediately scan g_TextMetaDataStore + hashNodes for delta slots!
+        (void)enqueueExtraMetaStoreSlots(true);
+    }
+
+    if (queue_.empty()) {
+        if (logFn_) {
+            logFn_("[FullGameDump] Delta check: counters grew (allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u) -> 0 new tables",
+                   cur.allocatedCount, cur.hashNodeCount, cur.mountedPacksCount, cur.tableNameMapCount);
+        }
+        return false;
+    }
+
+    if (!openTmpWithExistingPrefix()) {
+        if (logFn_) logFn_("[FullGameDump] ERROR: delta pass failed to open temp output file");
+        return false;
+    }
+
+    ++stats_.deltaPasses;
+    stats_.finished = false;
+    cursor_         = 0u;
+    waveCount_      = 0u;
+    waveTicks_      = 0u;
+    startEnumMs_    = nowMs;
+    state_.store(State::StreamingWave, std::memory_order_release);
+
+    if (logFn_) {
+        logFn_("[FullGameDump] Delta pass #%u starting: %zu new table(s) (allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u)",
+               stats_.deltaPasses, queue_.size(),
+               cur.allocatedCount, cur.hashNodeCount, cur.mountedPacksCount, cur.tableNameMapCount);
+    }
+    startNextWave(nowMs);
     return true;
 }
 
@@ -787,32 +1169,125 @@ bool FullGameTableDumper::enqueueExtraMetaStoreSlots(bool latchOnEmpty) {
     if (!readStoreHeaderSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreVtable, &hdr)) {
         return false;
     }
+    if (hdr.poolCapacity > 0u) {
+        poolCap_ = hdr.poolCapacity;
+    }
+    stats_.allocatedCount = hdr.allocatedCount;
 
-    size_t added = 0u;
+    // 1. Collect all valid hashNodes (+0x80/+0x88 array scan cap, masking slotIdx & 0x3FFFFF) if store covers hash table.
+    std::unordered_map<uint32_t, uint32_t> hashNodeBySlot;
+    if (rt_.textMetaDataStoreHasHashes) {
+        StoreHashTablePOD ht{};
+        if (readStoreHashTableSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreHasLiveHashes, &ht)) {
+            stats_.hashNodeCount = ht.hashNodeCount;
+            stats_.liveHashCount = ht.liveHashCount;
+            if (ht.hashNodes && ht.hashNodeCount > 0u) {
+                hashNodeBySlot.reserve(ht.hashNodeCount);
+                for (uint32_t i = 0u; i < ht.hashNodeCount; ++i) {
+                    HashNodePOD node{};
+                    if (readStoreHashNodeSEH(ht.hashNodes, i, &node) &&
+                        node.slotIdx < hdr.poolCapacity && node.slotIdx < kMaxPoolCapacity) {
+                        hashNodeBySlot.emplace(node.slotIdx, node.assetHash);
+                    }
+                }
+            }
+        }
+    }
+
+    std::unordered_set<uint32_t> queuedSlots;
+    for (size_t q = cursor_; q < queue_.size(); ++q) {
+        if (queue_[q].fromMetaStore) queuedSlots.insert(queue_[q].directSlotIdx);
+    }
+
+    size_t addedAlloc = 0u;
+    size_t addedHash  = 0u;
+
+    // 2. Enumerate ALL allocated slots (0..poolCapacity-1 via allocatedBits + slot+0x08),
+    //    queuing BOTH resident (pDef != nullptr) AND unloaded (pDef == nullptr) allocated slots!
     for (uint32_t slotIdx = 0u; slotIdx < hdr.poolCapacity; ++slotIdx) {
-        if (dumpedSlots_.find(slotIdx) != dumpedSlots_.end()) continue;
-        SlotMapPOD sm{};
-        if (!readSlotMapSEH(&hdr, slotIdx, &sm)) continue;
+        AllocatedSlotMetaPOD meta{};
+        if (!readAllocatedSlotMetaSEH(&hdr, slotIdx, &meta)) continue;
+
+        uint32_t fileHash = meta.fileNameHash;
+        bool resolvedFromHashNode = false;
+        if (fileHash == 0u) {
+            const auto hnIt = hashNodeBySlot.find(slotIdx);
+            if (hnIt != hashNodeBySlot.end()) {
+                fileHash = hnIt->second;
+                resolvedFromHashNode = true;
+            }
+        }
+        if (!meta.isResident && fileHash == 0u) continue;
+
+        const auto dumpedIt = dumpedSlotFileHash_.find(slotIdx);
+        if (dumpedIt != dumpedSlotFileHash_.end() && dumpedIt->second == fileHash) {
+            continue;
+        }
+        if (fileHash != 0u &&
+            (dumpedAssetHashes_.find(fileHash) != dumpedAssetHashes_.end() ||
+             dumpedTableAssets_.find(makePairKey(fileHash, fileHash)) != dumpedTableAssets_.end())) {
+            dumpedSlotFileHash_[slotIdx] = fileHash;
+            continue;
+        }
+        if (!queuedSlots.insert(slotIdx).second) continue;
+
         TableDesc desc{};
-        desc.tableNameHash = sm.fileNameHash;
-        desc.assetHash     = sm.fileNameHash;
+        desc.tableNameHash = fileHash;
+        desc.assetHash     = fileHash;
         desc.directSlotIdx = slotIdx;
         desc.retryCount    = 0u;
         desc.fromMetaStore = true;
         queue_.push_back(desc);
-        ++added;
+        if (resolvedFromHashNode) ++addedHash;
+        else ++addedAlloc;
     }
 
-    if (added > 0u || latchOnEmpty) {
+    // 3. Also check any remaining hashNodes slots, STRICTLY requiring the slot to be allocated
+    //    (GetSlot @ 0x0003B530 returns NULL if allocatedBits[slotIdx] == 0 -> streaming crash!)
+    //    and non-recycled (fileNameHash == 0 or == assetHash).
+    if (!hashNodeBySlot.empty()) {
+        std::vector<std::pair<uint32_t, uint32_t>> extraNodes(hashNodeBySlot.begin(), hashNodeBySlot.end());
+        std::sort(extraNodes.begin(), extraNodes.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [slotIdx, assetHash] : extraNodes) {
+            AllocatedSlotMetaPOD meta{};
+            if (!readAllocatedSlotMetaSEH(&hdr, slotIdx, &meta)) continue;
+            if (meta.fileNameHash != 0u && meta.fileNameHash != assetHash) continue;
+
+            const auto dumpedIt = dumpedSlotFileHash_.find(slotIdx);
+            if (dumpedIt != dumpedSlotFileHash_.end() && dumpedIt->second == assetHash) {
+                continue;
+            }
+            if (dumpedAssetHashes_.find(assetHash) != dumpedAssetHashes_.end() ||
+                dumpedTableAssets_.find(makePairKey(assetHash, assetHash)) != dumpedTableAssets_.end()) {
+                dumpedSlotFileHash_[slotIdx] = assetHash;
+                continue;
+            }
+            if (!queuedSlots.insert(slotIdx).second) continue;
+
+            TableDesc desc{};
+            desc.tableNameHash = assetHash;
+            desc.assetHash     = assetHash;
+            desc.directSlotIdx = slotIdx;
+            desc.retryCount    = 0u;
+            desc.fromMetaStore = true;
+            queue_.push_back(desc);
+            ++addedHash;
+        }
+    }
+
+    const size_t totalAdded = addedAlloc + addedHash;
+    if (totalAdded > 0u || latchOnEmpty) {
         metaStoreScanned_ = true;
     }
 
-    if (added > 0u) {
-        stats_.metaStoreTablesAdded += added;
-        stats_.tablesFound += added;
+    if (totalAdded > 0u) {
+        stats_.metaStoreTablesAdded += totalAdded;
+        stats_.hashNodeTablesAdded  += addedHash;
+        stats_.tablesFound          += totalAdded;
         if (logFn_) {
-            logFn_("[FullGameDump] Queued %zu additional resident g_TextMetaDataStore slot(s) not covered by g_TableNameMap",
-                   added);
+            logFn_("[FullGameDump] Queued %zu additional g_TextMetaDataStore slot(s) (alloc=%zu, hashNodes=%zu; allocatedCount=%u, hashNodeCount=%u)",
+                   totalAdded, addedAlloc, addedHash, stats_.allocatedCount, stats_.hashNodeCount);
         }
         return true;
     }
@@ -832,19 +1307,66 @@ void FullGameTableDumper::startNextWave(uint64_t nowMs) {
     while (cursor_ < queue_.size() && wavePlaced < kWaveSize && residentDumped < kMaxResidentPerTick) {
         const TableDesc desc = queue_[cursor_++];
         if (desc.fromMetaStore) {
-            if (dumpedSlots_.find(desc.directSlotIdx) != dumpedSlots_.end()) continue;
+            const auto dumpedIt = dumpedSlotFileHash_.find(desc.directSlotIdx);
+            if (dumpedIt != dumpedSlotFileHash_.end() && dumpedIt->second == desc.assetHash) {
+                continue;
+            }
+            // P1 Safety Guard: re-verify slot is STILL allocated & non-recycled before touching
+            // GetSlotObject or strRequest::Request (GetSlot @ 0x0003B530 returns NULL if freed -> crash!).
             StoreHeaderPOD hdr{};
+            AllocatedSlotMetaPOD meta{};
+            if (!readStoreHeaderSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreVtable, &hdr) ||
+                desc.directSlotIdx >= hdr.poolCapacity ||
+                desc.directSlotIdx >= kMaxPoolCapacity ||
+                !readAllocatedSlotMetaSEH(&hdr, desc.directSlotIdx, &meta)) {
+                ++stats_.tablesSkipped;
+                continue;
+            }
+            if (desc.assetHash != 0u && meta.fileNameHash != 0u && meta.fileNameHash != desc.assetHash) {
+                ++stats_.tablesSkipped;
+                continue;
+            }
             SlotMapPOD sm{};
-            if (readStoreHeaderSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreVtable, &hdr) &&
-                readSlotMapSEH(&hdr, desc.directSlotIdx, &sm)) {
-                const size_t rows = dumpSwissGroupsToStream(desc.tableNameHash, desc.assetHash, sm.numGroups, sm.groups);
+            if (readSlotMapSEH(&hdr, desc.directSlotIdx, &sm)) {
+                const uint32_t th = (desc.tableNameHash != 0u) ? desc.tableNameHash : sm.fileNameHash;
+                const uint32_t ah = (desc.assetHash != 0u) ? desc.assetHash : sm.fileNameHash;
+                const size_t rows = dumpSwissGroupsToStream(th, ah, sm.numGroups, sm.groups);
                 stats_.totalRows += rows;
                 ++stats_.tablesDumped;
-                dumpedSlots_.insert(desc.directSlotIdx);
+                recordDumpedSlot(desc.directSlotIdx, th, ah);
                 ++residentDumped;
-            } else {
-                ++stats_.tablesSkipped;
+                continue;
             }
+            if (desc.directSlotIdx < poolCap_) {
+                if (const void* alreadyMap = callGetSlotObjectSEH(rt_.getSlotObject, desc.directSlotIdx)) {
+                    const size_t rows = dumpTextMapToStream(desc.tableNameHash, desc.assetHash, alreadyMap);
+                    stats_.totalRows += rows;
+                    ++stats_.tablesDumped;
+                    recordDumpedSlot(desc.directSlotIdx, desc.tableNameHash, desc.assetHash);
+                    ++residentDumped;
+                    continue;
+                }
+                // Verified allocated & non-recycled unloaded slot: stream via strIndex = (baseIndex_ + slotIdx) & 0x0FFFFFFF!
+                const uint32_t strIdx = (baseIndex_ + desc.directSlotIdx) & kInvalidStrIndex;
+                if (strIdx != kInvalidStrIndex) {
+                    WaveSlot& ws = wave_[wavePlaced++];
+                    ws.desc     = desc;
+                    ws.req      = kInvalidStrIndex;
+                    ws.strIndex = strIdx;
+                    ws.slotIdx  = desc.directSlotIdx;
+                    ws.active   = true;
+                    if (callStrRequestSEH(rt_.request, &ws.req, strIdx)) {
+                        ws.requested = true;
+                        ++pendingStreamCount;
+                        if (desc.retryCount == 0u) ++stats_.unloadedSlotsQueued;
+                    } else {
+                        ws.active = false;
+                        ++stats_.tablesSkipped;
+                    }
+                    continue;
+                }
+            }
+            ++stats_.tablesSkipped;
             continue;
         }
 
@@ -871,7 +1393,7 @@ void FullGameTableDumper::startNextWave(uint64_t nowMs) {
             const size_t rows = dumpTextMapToStream(desc.tableNameHash, desc.assetHash, alreadyMap);
             stats_.totalRows += rows;
             ++stats_.tablesDumped;
-            dumpedSlots_.insert(slotIdx);
+            recordDumpedSlot(slotIdx, desc.tableNameHash, desc.assetHash);
             ++residentDumped;
             continue;
         }
@@ -896,9 +1418,9 @@ void FullGameTableDumper::startNextWave(uint64_t nowMs) {
     waveStartMs_ = nowMs;
 
     if ((waveCount_ % 10u) == 0u && logFn_) {
-        logFn_("[FullGameDump] progress: %zu/%zu queue (dumped=%zu, retried=%zu, skipped=%zu, rows=%zu, unique=%zu)",
-               cursor_, queue_.size(), stats_.tablesDumped, stats_.tablesRetried, stats_.tablesSkipped,
-               stats_.totalRows, uniqueLabels_.size());
+        logFn_("[FullGameDump] progress: %zu/%zu queue (dumped=%zu, unloaded=%zu, retried=%zu, skipped=%zu, rows=%zu, unique=%zu)",
+               cursor_, queue_.size(), stats_.tablesDumped, stats_.unloadedSlotsQueued,
+               stats_.tablesRetried, stats_.tablesSkipped, stats_.totalRows, uniqueLabels_.size());
     }
 
     if (pendingStreamCount == 0u && cursor_ >= queue_.size()) {
@@ -921,7 +1443,19 @@ void FullGameTableDumper::pollCurrentWave(uint64_t nowMs) {
                 const size_t rows = dumpTextMapToStream(ws.desc.tableNameHash, ws.desc.assetHash, pTextMap);
                 stats_.totalRows += rows;
                 ++stats_.tablesDumped;
-                dumpedSlots_.insert(ws.slotIdx);
+                recordDumpedSlot(ws.slotIdx, ws.desc.tableNameHash, ws.desc.assetHash);
+            } else if (ws.desc.fromMetaStore && rt_.textMetaDataStorePtr) {
+                StoreHeaderPOD hdr{};
+                SlotMapPOD sm{};
+                if (readStoreHeaderSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreVtable, &hdr) &&
+                    readSlotMapSEH(&hdr, ws.slotIdx, &sm)) {
+                    const size_t rows = dumpSwissGroupsToStream(ws.desc.tableNameHash, ws.desc.assetHash, sm.numGroups, sm.groups);
+                    stats_.totalRows += rows;
+                    ++stats_.tablesDumped;
+                    recordDumpedSlot(ws.slotIdx, ws.desc.tableNameHash, ws.desc.assetHash);
+                } else {
+                    ++stats_.tablesSkipped;
+                }
             } else {
                 ++stats_.tablesSkipped;
             }
@@ -990,31 +1524,55 @@ void FullGameTableDumper::finishAndCommit(uint64_t nowMs) {
         if (!ok) DeleteFileW(tmpPath_.c_str());
     }
 
-    stats_.uniqueHashes = uniqueLabels_.size();
-    stats_.elapsedMs    = (nowMs >= startEnumMs_) ? (nowMs - startEnumMs_) : 0ull;
-    stats_.finished     = true;
-    stats_.ok           = ok;
+    const DiagCounts diag = readDiagCounts();
+    lastAllocatedCount_      = diag.allocatedCount;
+    lastHashNodeCount_       = diag.hashNodeCount;
+    lastLiveHashCount_       = diag.liveHashCount;
+    lastMountedPacks_        = diag.mountedPacksCount;
+    lastTableMapCount_       = diag.tableNameMapCount;
+    stats_.allocatedCount    = diag.allocatedCount;
+    stats_.hashNodeCount     = diag.hashNodeCount;
+    stats_.liveHashCount     = diag.liveHashCount;
+    stats_.mountedPacksCount = diag.mountedPacksCount;
+    stats_.tableNameMapCount = diag.tableNameMapCount;
+    stats_.uniqueHashes      = uniqueLabels_.size();
+    stats_.elapsedMs         = (nowMs >= startEnumMs_) ? (nowMs - startEnumMs_) : 0ull;
+    stats_.finished          = true;
+    stats_.ok                = ok;
+    lastDeltaCheckMs_.store(nowMs, std::memory_order_release);
     state_.store(ok ? State::Done : State::Failed, std::memory_order_release);
 
     if (logFn_) {
-        logFn_("[FullGameDump] DONE: ok=%d tables_found=%zu (meta_added=%zu) tables_dumped=%zu tables_retried=%zu tables_skipped=%zu total_rows=%zu unique_hashes=%zu elapsed_ms=%llu",
-               ok ? 1 : 0, stats_.tablesFound, stats_.metaStoreTablesAdded, stats_.tablesDumped,
-               stats_.tablesRetried, stats_.tablesSkipped,
-               stats_.totalRows, stats_.uniqueHashes, static_cast<unsigned long long>(stats_.elapsedMs));
+        logFn_("[FullGameDump] DONE: ok=%d deltaPass=%u tables_found=%zu (meta_added=%zu, hash_added=%zu, unloaded=%zu) tables_dumped=%zu tables_retried=%zu tables_skipped=%zu total_rows=%zu (preloaded=%zu) unique_hashes=%zu allocatedCount=%u hashNodeCount=%u liveHashCount=%u mountedPacks=%u tableNameMapCount=%u elapsed_ms=%llu",
+               ok ? 1 : 0, stats_.deltaPasses, stats_.tablesFound, stats_.metaStoreTablesAdded,
+               stats_.hashNodeTablesAdded, stats_.unloadedSlotsQueued, stats_.tablesDumped,
+               stats_.tablesRetried, stats_.tablesSkipped, stats_.totalRows, stats_.preloadedRows,
+               stats_.uniqueHashes, stats_.allocatedCount, stats_.hashNodeCount, stats_.liveHashCount,
+               stats_.mountedPacksCount, stats_.tableNameMapCount,
+               static_cast<unsigned long long>(stats_.elapsedMs));
     }
 
-    // Release temporary tracking memory once finished.
+    // Release transient wave/buffer memory while retaining dedup sets for continuous delta re-scans!
     queue_.clear();
     queue_.shrink_to_fit();
-    uniqueLabels_.clear();
-    dumpedSlots_.clear();
     writeBuf_.clear();
     writeBuf_.shrink_to_fit();
 }
 
 void FullGameTableDumper::tick(uint64_t nowMs) {
     const State st = state_.load(std::memory_order_acquire);
-    if (st != State::WaitingBoot && st != State::StreamingWave) return;
+    if (st != State::WaitingBoot && st != State::StreamingWave && st != State::Done) return;
+    if (st == State::Done) {
+        if (!shouldPollDelta(nowMs)) return;
+        lastDeltaCheckMs_.store(nowMs, std::memory_order_relaxed);
+        try {
+            (void)tryBeginDeltaPass(nowMs);
+        } catch (...) {
+            abortAndReleaseAll();
+        }
+        return;
+    }
+
     if (minTickIntervalMs_ > 0ull && lastTickMs_ != 0ull && (nowMs - lastTickMs_) < minTickIntervalMs_) {
         return;
     }

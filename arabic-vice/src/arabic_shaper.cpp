@@ -226,13 +226,14 @@ bool isRageHighlightTag(std::string_view body) noexcept {
 
 // Color state tags that color subsequent text until ~s~ or another color tag.
 // (~h~ highlight/bold is tracked separately so ~r~~h~...~s~ preserves both color and highlight.)
+// Note: ~t~ is a RAGE speech metadata tag stripped by SpeechParse (NOT a color tag!).
 bool isRageColorStateTag(std::string_view body) noexcept {
     if (body.size() == 1) {
         const char c = lowerAscii(body[0]);
         switch (c) {
             case 'r': case 'g': case 'b': case 'y': case 'p': case 'q':
             case 'o': case 'c': case 'm': case 'u': case 'w':
-            case 't': case 'd': case 'f': case 'l': case 'v':
+            case 'd': case 'f': case 'l': case 'v':
                 return true;
             default:
                 return false;
@@ -240,6 +241,24 @@ bool isRageColorStateTag(std::string_view body) noexcept {
     }
     return startsWithNoCase(body, "hc_") || startsWithNoCase(body, "hud_colour_") ||
            startsWithNoCase(body, "color_") || startsWithNoCase(body, "colour_");
+}
+
+// Speech chunk split tags processed by GTA VI SpeechParse1/2/3 BEFORE CSubtitleItem::ctor:
+//   ~sl:...~ splits timed dialogue chunks (SpeechParse2 drops anything before the first ~sl:!),
+//   ~rp~ splits/filters repeated dialogue chunks.
+bool isRageSpeechSplitTag(std::string_view body) noexcept {
+    return startsWithNoCase(body, "sl:") || equalsNoCase(body, "rp");
+}
+
+// Hard structural chunk/line boundaries that MUST stay in exact logical position and NEVER
+// participate in VisualRtl reordering or cross-chunk word wrapping:
+//   ~n~ / ~N~ (line break), ~sl:...~ (timed speech split), ~rp~ (speech split),
+//   ~t~ / ~z~ (stripped speech metadata markers).
+bool isRageHardBoundaryTag(std::string_view body) noexcept {
+    return equalsNoCase(body, "n") ||
+           isRageSpeechSplitTag(body) ||
+           equalsNoCase(body, "t") ||
+           equalsNoCase(body, "z");
 }
 
 // ---- Segment & BiDi Core Types ----------------------------------------------------------------
@@ -974,14 +993,19 @@ std::string shapeVisualRtlUtf8(std::string_view utf8, bool stripDiacritics) {
         }
         if (utf8[i] == '~') {
             const size_t tlen = matchRageTildeTag(utf8, i);
-            if (tlen == 3 && (utf8[i + 1] == 'n' || utf8[i + 1] == 'N')) {
-                out += processLineVisual(utf8.substr(lineStart, i - lineStart), stripDiacritics, styleCarry);
-                out.append(utf8.substr(i, tlen));
-                i += tlen;
-                lineStart = i;
-                continue;
-            }
             if (tlen > 0) {
+                const std::string_view body = utf8.substr(i + 1, tlen - 2);
+                if (isRageHardBoundaryTag(body)) {
+                    out += processLineVisual(utf8.substr(lineStart, i - lineStart), stripDiacritics, styleCarry);
+                    if (isRageSpeechSplitTag(body)) {
+                        // Each ~sl:...~ / ~rp~ chunk is parsed into a separate subtitle item; do not bleed styles.
+                        styleCarry = ActiveStyle{};
+                    }
+                    out.append(utf8.substr(i, tlen));
+                    i += tlen;
+                    lineStart = i;
+                    continue;
+                }
                 i += tlen;
                 continue;
             }
@@ -1200,14 +1224,15 @@ std::string wrapRtlLogical(std::string_view utf8, size_t maxVisualCols) {
         }
         if (utf8[i] == '~') {
             const size_t tlen = matchRageTildeTag(utf8, i);
-            if (tlen == 3 && (utf8[i + 1] == 'n' || utf8[i + 1] == 'N')) {
-                out += wrapSingleParagraphLogical(utf8.substr(paraStart, i - paraStart), maxVisualCols);
-                out.append(utf8.substr(i, tlen));
-                i += tlen;
-                paraStart = i;
-                continue;
-            }
             if (tlen > 0) {
+                const std::string_view body = utf8.substr(i + 1, tlen - 2);
+                if (isRageHardBoundaryTag(body)) {
+                    out += wrapSingleParagraphLogical(utf8.substr(paraStart, i - paraStart), maxVisualCols);
+                    out.append(utf8.substr(i, tlen));
+                    i += tlen;
+                    paraStart = i;
+                    continue;
+                }
                 i += tlen;
                 continue;
             }
@@ -1248,7 +1273,7 @@ bool reorderAlreadyArabicSpeakerLine(std::string_view raw, char* dst, size_t dst
     // 2. Find ":~s~" (or ":~S~") delimiter closing the speaker prefix (no line breaks inside speaker)
     size_t colonPos = std::string_view::npos;
     const size_t spkStart = tagLen;
-    const size_t spkMaxEnd = (std::min)(raw.size(), spkStart + 128u);
+    const size_t spkMaxEnd = (std::min)(raw.size(), spkStart + 132u);
     for (size_t k = spkStart; k + 4 <= spkMaxEnd; ++k) {
         if (raw[k] == '\n' || raw[k] == '\r') return false;
         if (raw[k] == '~' && k + 2 < raw.size() && (raw[k + 1] == 'n' || raw[k + 1] == 'N') && raw[k + 2] == '~') {
