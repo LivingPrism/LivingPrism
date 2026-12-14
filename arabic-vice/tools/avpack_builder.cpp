@@ -17,6 +17,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "arabic_shaper.h"
@@ -65,44 +67,19 @@ bool parseHex32(std::string_view sv, uint32_t& out) noexcept {
     return true;
 }
 
-// Per-table logical RTL wrap width policy for --wrap-by-table:
-//   - Subtitles / dialogue tables -> 50 visual cols
-//   - Phone / WhatUp / social tables -> 32 visual cols
-//   - Long help/tutorial boxes inside global (0xDB982272) -> 40 visual cols
-//   - Short UI/Menu/Settings headers -> 0 (unwrapped)
-size_t inferWrapColsForTable(uint32_t tableHash, std::string_view text) noexcept {
-    switch (tableHash) {
-        case 0xB72C255Cu:  // WhatUp / Phone social messages
-            return 32u;
-        case 0x257E5BACu:  // Jason dialogue
-        case 0x2FE5AF54u:  // Lucia dialogue
-        case 0xA2F7181Du:
-        case 0x2264349Cu:
-        case 0x644F26A9u:
-        case 0x7B851649u:
-        case 0x86BE2FADu:
-        case 0xEDB88A5Fu:
-        case 0x06C17671u:
-        case 0x81E2C3B7u:
-        case 0x832CA524u:
-        case 0x6A843FCAu:
-        case 0x1A8E0B6Bu:
-        case 0xE186FDC7u:
-        case 0xA4A6F907u:
-        case 0xF77CB3D5u:
-        case 0xBCF96775u:
-        case 0xB6BFA14Bu:
-        case 0xCDB3AC8Fu:
-            return 50u;
-        case 0xDB982272u:  // global: wrap only help/tutorial paragraphs, keep short menu headers unwrapped
-            if (text.find("~INPUT_") != std::string_view::npos || text.size() >= 110u) {
-                return 40u;
-            }
-            return 0u;
-        default:
-            return 0u;
-    }
-}
+struct ParsedLabelRow {
+    uint32_t    hash            = 0u;
+    std::string text;
+    uint32_t    tableHash       = 0u;
+    size_t      explicitWrap    = 0u;
+    bool        hasExplicitWrap = false;
+};
+
+struct TableHeuristicStats {
+    size_t totalRows    = 0u;
+    size_t speechRows   = 0u;
+    size_t sentenceRows = 0u;
+};
 
 void splitTsvColumns(std::string_view line, std::vector<std::string_view>& cols) {
     cols.clear();
@@ -211,6 +188,9 @@ int main(int argc, char** argv) {
     size_t wrappedCount    = 0;
     std::vector<std::string_view> cols;
 
+    std::vector<ParsedLabelRow> parsedRows;
+    std::unordered_map<uint32_t, TableHeuristicStats> tableStats;
+
     for (const std::string& lf : labelFiles) {
         const std::wstring wpath = utf8ToWide(lf);
         std::ifstream in(wpath, std::ios::binary);
@@ -245,29 +225,83 @@ int main(int argc, char** argv) {
             if (hash == 0u) continue;
 
             // Optional 4th column: explicit wrapCols integer OR 0xTABLEHASH (when --wrap-by-table).
-            size_t rowWrap = defaultWrapCols;
+            // Optional 3rd column fallback: 0xTABLEHASH (when --wrap-by-table).
+            ParsedLabelRow row{};
+            row.hash = hash;
             if (cols.size() >= 4) {
                 const std::string_view col4 = trimSv(cols[3]);
                 size_t explicitCols = 0;
                 uint32_t tblHash = 0;
                 if (parseSizeT(col4, explicitCols)) {
-                    rowWrap = explicitCols;
+                    row.hasExplicitWrap = true;
+                    row.explicitWrap    = explicitCols;
                 } else if (wrapByTable && parseHex32(col4, tblHash)) {
-                    rowWrap = inferWrapColsForTable(tblHash, val);
+                    row.tableHash = tblHash;
+                } else if (wrapByTable && parseHex32(cols[2], tblHash)) {
+                    row.tableHash = tblHash;
                 }
             } else if (wrapByTable && cols.size() >= 3) {
                 uint32_t tblHash = 0;
                 if (parseHex32(cols[2], tblHash)) {
-                    rowWrap = inferWrapColsForTable(tblHash, val);
+                    row.tableHash = tblHash;
                 }
+            }
+
+            if (wrapByTable) {
+                if (row.tableHash != 0u &&
+                    !av::shaper::isExplicitDialogueTable(row.tableHash) &&
+                    !av::shaper::isExcludedNonDialogueTable(row.tableHash)) {
+                    TableHeuristicStats& st = tableStats[row.tableHash];
+                    ++st.totalRows;
+                    if (av::shaper::containsRageSpeechMetaTag(val)) {
+                        ++st.speechRows;
+                    }
+                    if (av::shaper::isDialogueSentenceText(val)) {
+                        ++st.sentenceRows;
+                    }
+                }
+                row.text.assign(val);
+                parsedRows.push_back(std::move(row));
+            } else {
+                const size_t rowWrap = row.hasExplicitWrap ? row.explicitWrap : defaultWrapCols;
+                if (rowWrap > 0 && mode == av::shaper::ShapingMode::VisualRtl) {
+                    ++wrappedCount;
+                }
+                pack.addLabel(hash, val, mode, stripDiacritics, rowWrap);
+                ++loadedLabelRows;
+            }
+        }
+    }
+
+    if (wrapByTable && !parsedRows.empty()) {
+        std::unordered_set<uint32_t> autoDialogueTables;
+        autoDialogueTables.reserve(tableStats.size());
+        for (const auto& [tblHash, st] : tableStats) {
+            if (st.speechRows > 0u || (st.totalRows >= 5u && st.sentenceRows * 2u >= st.totalRows)) {
+                autoDialogueTables.insert(tblHash);
+            }
+        }
+        tableStats.clear();
+
+        for (const ParsedLabelRow& row : parsedRows) {
+            size_t rowWrap = defaultWrapCols;
+            if (row.hasExplicitWrap) {
+                rowWrap = row.explicitWrap;
+            } else if (row.tableHash != 0u) {
+                const bool isDiagTbl = autoDialogueTables.find(row.tableHash) != autoDialogueTables.end();
+                rowWrap = av::shaper::inferWrapColsForTable(row.tableHash, row.text, isDiagTbl);
+            } else if (av::shaper::containsRageSpeechSplitTag(row.text)) {
+                rowWrap = 50u;
             }
 
             if (rowWrap > 0 && mode == av::shaper::ShapingMode::VisualRtl) {
                 ++wrappedCount;
             }
-            pack.addLabel(hash, val, mode, stripDiacritics, rowWrap);
+            pack.addLabel(row.hash, row.text, mode, stripDiacritics, rowWrap);
             ++loadedLabelRows;
         }
+        parsedRows.clear();
+        parsedRows.shrink_to_fit();
     }
 
     for (const std::string& sf : subFiles) {

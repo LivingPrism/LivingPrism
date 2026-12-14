@@ -125,6 +125,11 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
+    /// Whether reported card VRAM usage exceeds the effective budget.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -403,6 +408,20 @@ pub(crate) struct Pressure {
 /// owned-copy slab slack and idle card-heap retention tight on 6–8 GB cards.
 pub(crate) fn tight_budget() -> bool {
     figures().is_some_and(|f| f.budget < (10 << 30))
+}
+
+/// Early VRAM-pressure threshold below [`Figures::target`] on tight (`< 10 GiB`)
+/// cards so burst scratch pools start trimming before paging begins.
+pub(crate) fn compaction_threshold_for(f: Figures, tight: bool) -> u64 {
+    if tight {
+        (f.budget.saturating_mul(85) / 100).min(f.target())
+    } else {
+        f.target()
+    }
+}
+
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    compaction_threshold_for(f, tight_budget())
 }
 
 /// One frame's figures for [`Pressure::step`].

@@ -477,16 +477,29 @@ mod gpu {
     /// What the view heap holds besides the raw view of the buffer at slot
     /// 0: at `slot`, a typed view of `format` of 4 elements, and the host's
     /// table of strides by slot ([`super::super::SLOT_STRIDES`]) its
-    /// `stride` there. An unordered view of the buffer from byte 64 (for
-    /// stores; the translation reads a view the program picks from the heap
-    /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// `stride` there ([`TestView`]).
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
-        read: Option<[u32; 2]>,
+        view: TestView,
+    }
+
+    /// The view at [`Typed::slot`].
+    #[derive(Clone, Copy)]
+    enum TestView {
+        /// An unordered view of 4 elements of the buffer from byte 64 (for
+        /// stores; the translation reads a view the program picks from the heap
+        /// and does not write as a shader resource).
+        Store,
+        /// A shader resource view of 4 elements of other memory whose first
+        /// two dwords are these.
+        Read([u32; 2]),
+        /// A shader resource view of a one-row texture `width` wide at level
+        /// 0, with `levels` levels, whose texel x holds x at every level (so a
+        /// sample tells which texel it read).
+        Texture { width: u32, levels: u16 },
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -546,12 +559,72 @@ mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source: Vec<ID3D12Resource> = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
-                match t.read {
-                    None => {
+                match t.view {
+                    TestView::Texture { width, levels } => {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: levels,
+                            Format: t.format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        for mip in 0..levels {
+                            let width = (width >> mip).max(1);
+                            let pitch = (4 * width).next_multiple_of(256);
+                            let up = buffer(device, u64::from(pitch), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                            let mut q = std::ptr::null_mut();
+                            up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                            for x in 0..width {
+                                q.cast::<f32>().add(x as usize).write(x as f32);
+                            }
+                            up.Unmap(0, None);
+                            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: t.format,
+                                    Width: width,
+                                    Height: 1,
+                                    Depth: 1,
+                                    RowPitch: pitch,
+                                },
+                            };
+                            let src = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: borrowed pointers the copy never releases.
+                                pResource: std::mem::transmute_copy(&up),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                                // SAFETY: as above.
+                                pResource: std::mem::transmute_copy(&tex),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.into() },
+                            };
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                            _source.push(up);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.push(tex);
+                    }
+                    TestView::Store => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -561,7 +634,7 @@ mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
-                    Some(words) => {
+                    TestView::Read(words) => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
@@ -577,7 +650,7 @@ mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -819,7 +892,7 @@ mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, view: read.map_or(TestView::Store, TestView::Read) };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -1984,7 +2057,7 @@ mod gpu {
     }
 
     #[test]
-    fn p3c1_t252_packed_shift_eliminates_t253_and_preserves_safety() {
+    fn p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits() {
         struct ResetLimits(u32, u32);
         impl Drop for ResetLimits {
             fn drop(&mut self) {
@@ -2105,8 +2178,8 @@ mod gpu {
         super::super::set_view_title_limit(0);
         let (pure_nolim, nolim_ops) = lower_program(&pure_native);
         assert!(
-            !pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw shader must not use SLOT_SHIFTS (t253): {:?}",
+            pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw shader must read its shifts from SLOT_SHIFTS (t253): {:?}",
             pure_nolim.root_srvs
         );
         let nolim_umins = nolim_ops.iter().filter(|o| *o == "binary.i32").count();
@@ -2115,8 +2188,8 @@ mod gpu {
         super::super::set_view_title_limit(13);
         let (pure_shader, lim_ops) = lower_program(&pure_native);
         assert!(
-            !pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw shader with VIEW_LIMIT must not declare SLOT_SHIFTS (t253): {:?}",
+            pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw shader with VIEW_LIMIT must read its shifts from SLOT_SHIFTS (t253): {:?}",
             pure_shader.root_srvs
         );
         let lim_umins = lim_ops.iter().filter(|o| *o == "binary.i32").count();
@@ -2640,5 +2713,82 @@ mod gpu {
         let store_cos = store_ops.iter().position(|o| o == "unary.f32").expect("unary.f32");
         assert!(store_counts < store_cos);
         assert_eq!(lower::dxil_ret_count(&store_mesh.dxil), 1);
+    }
+
+    /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
+    /// an override), a point sample through an immediate sampler whose truncation bit is clear
+    /// reads the texel a 1/256 grid of a texel rounds to (ties to even, then truncated): at
+    /// u = n * (1 / w), the corners the title's shadow min/max mips read (the host read n - 1
+    /// there for most n on NVIDIA), and below each edge by 1/1024 and 1/560 of a texel (texel
+    /// n) and by 1/480 and 1/256 (texel n - 1).
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        let listed = Lowering { rounded_points: true, ..Lowering::default() };
+        let _restore = Restore(set_test_lowering(Some(listed)));
+        // A 1D row in a 2D texture. Its mips have widths 80, 40 and 20.
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 80, levels: 3 },
+        };
+        let mut wrong = Vec::new();
+        // (`_lz`, named LOD, bias in 1/256 units, minimum mip, maximum mip, expected mip).
+        for (lz, lod, bias, min_mip, max_mip, mip) in [
+            (false, 0.0f32, 0, 0, 2, 0),
+            (false, 2.0, 0, 0, 2, 2),
+            (false, 0.5, 0, 0, 2, 1),
+            (false, 0.0, 512, 0, 2, 2),
+            (false, 0.0, 0, 2, 2, 2),
+            (false, 2.0, 0, 0, 1, 1),
+            (false, 8.0, 0, 0, 12, 2),
+            (true, 0.0, 0, 0, 2, 0),
+            (true, 0.0, 512, 0, 2, 2),
+            (true, 0.0, 0, 2, 2, 2),
+        ] {
+            // Load the image from the heap, then sample at (v1, v2), level v3 unless `_lz`,
+            // through an immediate clamp sampler with point filters.
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [(20, 0x92), (21, min_mip << 8 | max_mip << 20), (22, 1 << 26 | bias)];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            body.push(s_mov_b32(23, 0x80));
+            let op: u32 = if lz { 0x27 } else { 0x24 };
+            body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+
+            let width = (80 >> mip) as u32;
+            let w = width as f32;
+            let case = |u: f32| [u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32];
+            let below = [1024.0, 560.0, 480.0, 256.0];
+            let cases: Vec<_> = (0..width)
+                .map(|n| case(n as f32 * (1.0 / w)))
+                .chain((1..width).flat_map(|n| below.map(|d| case((n as f32 - 1.0 / d) / w))))
+                .collect();
+            let name = if lz { "_lz" } else { "_l" };
+            run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+                let u = f32::from_bits(u);
+                let scaled = f64::from(u) * f64::from(width);
+                let texel = ((scaled * 256.0).round_ties_even() / 256.0).floor() as f32;
+                if got != texel.to_bits() {
+                    let got = f32::from_bits(got);
+                    wrong.push(format!(
+                        "{backend}: image_sample{name} lod={lod} bias={bias}/256 \
+                         range={min_mip}..{max_mip} mip={mip} u={u}: read {got}, expected {texel}"
+                    ));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

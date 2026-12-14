@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "config.h"
 #include "scaleform_font.h"
@@ -71,6 +72,15 @@ const SyntheticTextEntry* lookupLabelWithSubstitution(
     ResolveSubstitutionFn resolveFn,
     const uint32_t* condMaskPtr,
     uint32_t* outResolvedHash = nullptr) noexcept;
+
+// Strips a leading colored speaker prefix ("~HC_0x...~<speaker>:~s~ <body>" or "~...~<speaker>:~s~ <body>")
+// before subtitle harvester hashing & logging so clean English body lines are captured
+// (zero VisualRtl Arabic speaker pollution in untranslated_subtitles.tsv).
+// Returns a suffix view of raw (preserving NUL-termination when raw is NUL-terminated), or raw unchanged.
+std::string_view stripSubtitleSpeakerPrefix(std::string_view raw) noexcept;
+
+// Strips any colored speaker prefix, skips already-Arabic lines, and pushes clean English body to harvester.
+bool harvestUntranslatedSubtitle(AsyncHarvester& harvester, const char* rawUtf8) noexcept;
 
 // Installs active hooks according to Config against verified gameBase.
 // Returns count of successfully installed hooks.

@@ -1324,76 +1324,123 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+enum LegacyBarrierHost<T, H> {
+    Null,
+    Owned(This, H),
+    Twin(T),
+}
+
+/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
+/// host resource pointers and commits list retention (`hold_owned`)
+/// only if every non-null resource on the barrier resolves. A depth twin UAV
+/// barrier is routed through enhanced barriers via `emit_twin_uav` and returns
+/// `None` so no legacy `ResourceBarrier` names the enhanced-barrier twin.
+fn resolve_legacy_barrier<T, H>(
+    b: &Barrier,
+    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
+    mut emit_twin_uav: impl FnMut(T),
+    mut hold_owned: impl FnMut(H),
+) -> Option<Barrier> {
+    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
+        match resolved {
+            None => fallback,
+            Some(LegacyBarrierHost::Null) => std::ptr::null(),
+            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
+                hold_owned(owned);
+                ptr
+            }
+            Some(LegacyBarrierHost::Twin(_)) => unreachable!("Twin handled before commit"),
+        }
+    };
+    match b.kind {
+        1 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
+            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                second: commit(second, b.second as This) as u64,
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
+            match first {
+                Some(LegacyBarrierHost::Twin(twin)) => {
+                    emit_twin_uav(twin);
+                    None
+                }
+                other => Some(Barrier {
+                    first: commit(other, b.first),
+                    ..*b
+                }),
+            }
+        }
+        _ => None,
+    }
+}
+
+const PREVENT_PIPELINE_FLUSH: u32 = 0x1_0000;
+
+fn skip_same_state_transition(flags: u32, before: u32, after: u32) -> bool {
+    flags & PREVENT_PIPELINE_FLUSH != 0
+        && crate::host::texture_state(before) == crate::host::texture_state(after)
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// queued into `tex_transitions` so a single `ResourceBarrier` call emits one
 /// batched enhanced `Barrier` via `crate::barriers::title_transitions`.
 fn host_barrier(
+    list: &crate::host::HostList,
     b: &Barrier,
     tex_transitions: &mut Vec<(usize, u32, u32, u32)>,
     kept: &mut Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
 ) -> Option<Barrier> {
     use windows::core::Interface;
+    if b.kind == 0 {
+        // A split barrier's first half: its second half transitions.
+        const BEGIN_ONLY: u32 = 1;
+        if b.flags & BEGIN_ONLY != 0 {
+            return None;
+        }
+        if crate::resource::host_side(b.first).is_some() {
+            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            let after = b.last as u32;
+            if skip_same_state_transition(b.flags, before, after) {
+                return None;
+            }
+            tex_transitions.push((b.first as usize, subresource, before, after));
+        }
+        return None;
+    }
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
-    let mut host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
+    let resolve = |r: This, prefer_twin: bool| {
+        let (copy, twin) = crate::resource::host_side(r)?;
+        if prefer_twin
+            && let Some(twin) = twin
+        {
+            return Some(LegacyBarrierHost::Twin(twin));
+        }
         if copy.rest().is_some() {
             let raw = copy.texture.as_raw().cast_const().cast();
-            kept.push(copy.texture.clone());
-            Some(raw)
+            Some(LegacyBarrierHost::Owned(raw, copy.texture.clone()))
         } else {
-            Some(std::ptr::null())
+            Some(LegacyBarrierHost::Null)
         }
     };
-    match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                tex_transitions.push((b.first as usize, subresource, before, b.last as u32));
-            }
-            None
-        }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => {
-                        let raw = twin.as_raw().cast_const().cast();
-                        kept.push(twin);
-                        raw
-                    }
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
-        _ => None,
-    }
+    resolve_legacy_barrier(
+        b,
+        resolve,
+        |twin| {
+            list.holds_twin(&twin);
+            list.noted_barrier();
+            crate::barriers::record_twin_uav(list, &twin);
+        },
+        |tex| kept.push(tex),
+    )
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1414,11 +1461,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if barriers.iter().any(|b| b.kind == 1) {
+            list.twins_aliased();
+        }
         let mut tex_transitions: Vec<(usize, u32, u32, u32)> = Vec::new();
         let mut kept: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(b, &mut tex_transitions, &mut kept))
+            .filter_map(|b| host_barrier(list, b, &mut tex_transitions, &mut kept))
             .collect();
         if !tex_transitions.is_empty() {
             crate::barriers::title_transitions(list, &tex_transitions);
@@ -2830,6 +2880,11 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, mask: Option<u32>) -> Self {
+        Self { address, comparison, reference, mask }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -3741,5 +3796,74 @@ mod pix_table_tests {
         // Kind mapping uses `crate::queues::for_kind` (title DIRECT=0 -> GRAPHICS, COMPUTE=2 -> COMPUTE).
         assert_eq!(queue_bit_for_kind(0), WAITER_GRAPHICS);
         assert_eq!(queue_bit_for_kind(2), WAITER_COMPUTE);
+    }
+
+    #[test]
+    fn uav_barrier_on_depth_twin_retains_twin_and_routes_to_enhanced_uav() {
+        use std::sync::Arc;
+        let twin = Arc::new(10u32);
+        let title_depth = 0x1000usize as This;
+        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
+
+        let mut emitted_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &b,
+            |r, prefer_twin| {
+                assert_eq!(r, title_depth);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Twin(Arc::clone(&twin)))
+            },
+            |t| emitted_twins.push(t),
+            |o| held_owned.push(o),
+        );
+
+        assert!(out.is_none(), "depth twin UAV barrier must use enhanced barriers, not legacy ResourceBarrier");
+        assert_eq!(emitted_twins.len(), 1);
+        assert!(held_owned.is_empty());
+
+        let weak = Arc::downgrade(&twin);
+        drop(twin);
+        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
+        emitted_twins.clear();
+        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
+    }
+
+    #[test]
+    fn prevent_pipeline_flush_skips_only_identical_texture_states() {
+        const RENDER_TARGET: u32 = 0x4;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        const XBOX_META_DCC: u32 = 0x0400_0000;
+        const XBOX_META_FMASK: u32 = 0x4000_0000;
+        const XBOX_BIT31: u32 = 0x8000_0000;
+        const BUFFER_ONLY_VERTEX: u32 = 0x1;
+
+        assert!(skip_same_state_transition(
+            PREVENT_PIPELINE_FLUSH,
+            UNORDERED_ACCESS | XBOX_META_DCC,
+            UNORDERED_ACCESS | XBOX_META_FMASK | XBOX_BIT31,
+        ));
+        assert!(!skip_same_state_transition(
+            0,
+            UNORDERED_ACCESS | XBOX_META_DCC,
+            UNORDERED_ACCESS | XBOX_META_FMASK,
+        ));
+        assert!(!skip_same_state_transition(
+            PREVENT_PIPELINE_FLUSH,
+            RENDER_TARGET,
+            PIXEL_SHADER_RESOURCE,
+        ));
+        assert!(!skip_same_state_transition(
+            PREVENT_PIPELINE_FLUSH,
+            PIXEL_SHADER_RESOURCE,
+            NON_PIXEL_SHADER_RESOURCE,
+        ));
+        assert!(skip_same_state_transition(
+            PREVENT_PIPELINE_FLUSH,
+            UNORDERED_ACCESS | BUFFER_ONLY_VERTEX,
+            UNORDERED_ACCESS,
+        ));
     }
 }

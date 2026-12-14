@@ -75,3 +75,30 @@ fn a_define_is_found_through_quoted_includes_and_nowhere_else() {
     // A system include (<...>) is not one of ours.
     assert!(!shader_sources::mentions("#include <counts.hlsli>\n", dir, needle, &mut read));
 }
+
+#[test]
+fn view_heap_layout_is_found_through_transitive_includes_and_ignores_comments() {
+    use std::path::Path;
+    let dir = Path::new("shaders/replace");
+    let files = [
+        (
+            dir.join("view_heap_layout.hlsli"),
+            "#ifndef LARP_VIEW_HEAP_SIZE\n#define LARP_VIEW_HEAP_SIZE 1000000u\n#endif\n",
+        ),
+        (dir.join("inner.hlsli"), "#include \"view_heap_layout.hlsli\"\n"),
+        (dir.join("outer.hlsli"), "#include \"inner.hlsli\"\n"),
+    ];
+    let mut read = |path: &Path| {
+        files.iter().find(|(p, _)| p == path).map(|(_, text)| (*text).to_owned())
+    };
+    let needle = "LARP_VIEW_HEAP_SIZE";
+    assert!(shader_sources::mentions("#include \"view_heap_layout.hlsli\"\n", dir, needle, &mut read));
+    assert!(shader_sources::mentions("#include \"inner.hlsli\"\n", dir, needle, &mut read));
+    assert!(shader_sources::mentions("#include \"outer.hlsli\"\n", dir, needle, &mut read));
+    assert!(!shader_sources::mentions(
+        "// mentions \"view_heap_layout.hlsli\" in a comment\nvoid main() {}\n",
+        dir,
+        needle,
+        &mut read
+    ));
+}

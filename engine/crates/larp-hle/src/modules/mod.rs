@@ -45,8 +45,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all_with(xmem::report_title_memory())
 }
 
-/// The modules; the title's `VirtualFree` is hooked only when it is told its
-/// own memory (`title_memory`, `LARP_TITLE_MEMORY=title`).
+/// The modules; `xmem::release_module()` serves `VirtualFree` when the title is
+/// told its own memory (`title_memory`, `LARP_TITLE_MEMORY=title`), and
+/// `kernel::release_module()` serves it otherwise so `larp_gpu::regions` prunes
+/// released reservations in both modes.
 pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
     let mut all = vec![
         kernel::module(),
@@ -69,6 +71,8 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
     ];
     if title_memory {
         all.push(xmem::release_module());
+    } else {
+        all.push(kernel::release_module());
     }
     all
 }

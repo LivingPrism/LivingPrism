@@ -260,6 +260,7 @@ private:
     bool                          preloadedOnce_       = false;
     uint32_t                      baseIndex_           = 0u;
     uint32_t                      poolCap_             = 0u;
+    DiagCounts                    scannedDiag_{};
     uint32_t                      lastAllocatedCount_  = 0u;
     uint32_t                      lastHashNodeCount_   = 0u;
     uint32_t                      lastLiveHashCount_   = 0u;

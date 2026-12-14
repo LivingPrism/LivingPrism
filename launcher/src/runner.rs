@@ -658,7 +658,11 @@ pub fn build_direct_larp_launch_plan_with_context(
         upsert_env(&mut env, "LARP_FSR_FG_VERSION", &opt.fsr_fg_version);
     }
     let addons = crate::config::inspect_addons(root);
-    let menu_lang = if addons.arabic_vice_enabled || ctx.launcher_is_ar {
+    // When ArabicVice is installed and explicitly turned OFF, force `LARP_MENU_LANG=en` even if
+    // the launcher UI is Arabic so the player NEVER gets mixed Arabic menus + English game text!
+    let menu_lang = if addons.arabic_vice_enabled
+        || (!addons.arabic_vice_installed && ctx.launcher_is_ar)
+    {
         "ar"
     } else {
         "en"

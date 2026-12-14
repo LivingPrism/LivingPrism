@@ -48,10 +48,20 @@ std::string shapeUtf8(std::string_view utf8, ShapingMode mode, bool stripDiacrit
 // Inserts ~n~ breaks at whitespace word boundaries BEFORE shapeVisualRtlUtf8 so Scaleform
 // renders multi-line Arabic paragraphs top-to-bottom instead of bottom-to-top.
 // - maxVisualCols == 0 returns utf8 unchanged.
-// - Preserves explicit breaks (~n~, \n, <br>, <br/>), never splits inside ~...~ or <...> tags.
+// - Preserves explicit breaks (~n~, \n, <br>, <br/>) and speech boundaries (~sl:, ~lr:, ~rp~, ~t~, ~z~),
+//   never splits inside ~...~ or <...> tags.
 // - Visual widths: ~INPUT_*~/~INPUTGROUP_*~/~BLIP_*~ = 2 cols; color/style/HTML tags = 0 cols;
 //   combining Arabic diacritics (tashkeel) and zero-width marks = 0 cols.
 std::string wrapRtlLogical(std::string_view utf8, size_t maxVisualCols);
+
+// Speech-tag & visual-width inspection helpers (used by avpack_builder --wrap-by-table & tests):
+bool containsRageSpeechSplitTag(std::string_view utf8) noexcept;  // ~sl:...~, ~lr:...~, ~rp~
+bool containsRageSpeechMetaTag(std::string_view utf8) noexcept;   // ~sl:...~, ~lr:...~, ~rp~, ~t~, ~z~
+size_t maxVisualLineWidth(std::string_view utf8) noexcept;
+bool isDialogueSentenceText(std::string_view utf8) noexcept;
+bool isExcludedNonDialogueTable(uint32_t tableHash) noexcept;
+bool isExplicitDialogueTable(uint32_t tableHash) noexcept;
+size_t inferWrapColsForTable(uint32_t tableHash, std::string_view text, bool tableMarkedDialogue = false) noexcept;
 
 // Reorders a SubtitleFormatSpeaker ("~HC_0x...~<spk>:~s~ <body>") line whose <body> ALREADY
 // contains Arabic (e.g. translated earlier via CTextDatabase::FindEntry) so the colored speaker

@@ -480,11 +480,23 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
-    drain_held_with(all, emit_pix_op);
+fn probe_for(all: bool, by: Releaser) -> crate::host::Probe {
+    if all || matches!(by, Releaser::Present) {
+        crate::host::Probe::Settle
+    } else {
+        crate::host::Probe::Look
+    }
 }
 
-fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+fn drain_held(all: bool, probe: crate::host::Probe) {
+    drain_held_with(all, probe, emit_pix_op);
+}
+
+fn drain_held_with(
+    all: bool,
+    probe: crate::host::Probe,
+    mut on_pix: impl FnMut(&Queue, PixOp),
+) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -506,7 +518,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) => match value_met(wait) {
+                    Some(Held::Value(wait)) => match value_met(wait, probe) {
                         None if !all => {
                             at_value = true;
                             break;
@@ -559,7 +571,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                             peek += 1;
                                         }
                                         Held::Value(w) => {
-                                            if let Some(a) = value_met(w) {
+                                            if let Some(a) = value_met(w, probe) {
                                                 wait_after[0] = wait_after[0].max(a[0]);
                                                 wait_after[1] = wait_after[1].max(a[1]);
                                                 peek += 1;
@@ -696,7 +708,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(all, probe_for(all, by));
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -720,9 +732,9 @@ fn release_held_at_present(late: bool) {
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        drain_held(false, crate::host::Probe::Settle);
     }
-    drain_held(true);
+    drain_held(true, crate::host::Probe::Settle);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -794,11 +806,31 @@ pub(crate) fn held_report() -> Vec<String> {
 /// fence value from which the card has run what came before the
 /// bottom-of-pipe write that meets it (0: none), which the part behind the
 /// wait goes behind.
-fn value_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
-    if wait.met() {
+fn value_met_by(
+    memory: impl Fn() -> bool,
+    late: bool,
+    again: bool,
+    line: impl FnOnce() -> Option<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    if memory() {
         return Some([0; 2]);
     }
-    if crate::host::late() { crate::host::late_met(wait) } else { None }
+    if !late {
+        return None;
+    }
+    if let Some(after) = line() {
+        return Some(after);
+    }
+    if again && memory() { Some([0; 2]) } else { None }
+}
+
+fn value_met(wait: &crate::list::ValueWait, probe: crate::host::Probe) -> Option<[u64; 2]> {
+    value_met_by(
+        || wait.met(),
+        crate::host::late(),
+        probe == crate::host::Probe::Settle,
+        || crate::host::late_met(wait, probe),
+    )
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -1991,7 +2023,7 @@ mod tests {
             let _guard = releasing(Releaser::Fence);
 
             // While gate1 is still 0, nothing drains.
-            drain_held_with(false, |_, op| {
+            drain_held_with(false, crate::host::Probe::Look, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert!(drained.is_empty());
@@ -2000,7 +2032,7 @@ mod tests {
             // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
             // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
             crate::fence::set(gate1, 1);
-            drain_held_with(false, |_, op| {
+            drain_held_with(false, crate::host::Probe::Look, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert_eq!(
@@ -2015,7 +2047,7 @@ mod tests {
             // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
             // leaving the queue empty and off WAITING.
             crate::fence::set(gate2, 2);
-            drain_held_with(false, |_, op| {
+            drain_held_with(false, crate::host::Probe::Look, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
         }
@@ -2092,7 +2124,7 @@ mod tests {
         crate::fence::set(gate, 1);
         {
             let _guard = releasing(Releaser::Fence);
-            drain_held_with(false, |_, _| {});
+            drain_held_with(false, crate::host::Probe::Look, |_, _| {});
         }
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
@@ -2107,6 +2139,76 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn probe_for_settles_only_on_present_or_forced_all() {
+        use crate::host::Probe;
+
+        for by in [Releaser::Queue, Releaser::Fence, Releaser::Helper, Releaser::Watcher] {
+            assert_eq!(probe_for(false, by), Probe::Look);
+            assert_eq!(probe_for(true, by), Probe::Settle);
+        }
+        assert_eq!(probe_for(false, Releaser::Present), Probe::Settle);
+        assert_eq!(probe_for(true, Releaser::Present), Probe::Settle);
+    }
+
+    #[test]
+    fn value_met_by_rechecks_memory_only_after_settle_when_line_misses() {
+        use std::cell::Cell;
+
+        let checks = Cell::new(0);
+        assert_eq!(
+            value_met_by(|| { checks.set(checks.get() + 1); true }, true, true, || panic!("line not needed")),
+            Some([0; 2])
+        );
+        assert_eq!(checks.get(), 1);
+
+        let checks = Cell::new(0);
+        assert_eq!(
+            value_met_by(|| { checks.set(checks.get() + 1); false }, false, true, || panic!("not late")),
+            None
+        );
+        assert_eq!(checks.get(), 1);
+
+        let checks = Cell::new(0);
+        assert_eq!(
+            value_met_by(|| { checks.set(checks.get() + 1); false }, true, true, || Some([3, 0])),
+            Some([3, 0])
+        );
+        assert_eq!(checks.get(), 1);
+
+        let checks = Cell::new(0);
+        let flip = Cell::new(false);
+        assert_eq!(
+            value_met_by(
+                || { checks.set(checks.get() + 1); flip.get() },
+                true,
+                false,
+                || {
+                    flip.set(true);
+                    None
+                }
+            ),
+            None
+        );
+        assert_eq!(checks.get(), 1);
+
+        let checks = Cell::new(0);
+        let flip = Cell::new(false);
+        assert_eq!(
+            value_met_by(
+                || { checks.set(checks.get() + 1); flip.get() },
+                true,
+                true,
+                || {
+                    flip.set(true);
+                    None
+                }
+            ),
+            Some([0; 2])
+        );
+        assert_eq!(checks.get(), 2);
     }
 
     /// Suspend returns only once what was sent to the card has landed: with

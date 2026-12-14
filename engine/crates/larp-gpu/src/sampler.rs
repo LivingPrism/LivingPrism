@@ -29,7 +29,8 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        let point_1x = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
+        let aniso = !point_1x && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;

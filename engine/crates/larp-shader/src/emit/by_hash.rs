@@ -396,10 +396,31 @@ pub(super) struct Lowering {
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     lowering_of(hash(c))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`lowering`] gives every program on this thread instead ([`set_test_lowering`]).
+    static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`lowering`] give `l` for every program on this thread (`None`: its own again);
+/// what it gave before.
+#[cfg(test)]
+pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
+    TEST_LOWERING.replace(l)
+}
+
 fn lowering_of(h: u64) -> Lowering {
+    lowering_of_with_uint(h, classifier_uint_enabled())
+}
+
+fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -416,7 +437,7 @@ fn lowering_of(h: u64) -> Lowering {
         // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
         // while AMD builds need it on to render shaded areas and tiles cleanly
         // (larpcity/larp AMD build, iceboerg00/larp-amd 526e909, MiniXS).
-        uint_buffer: (classifier_uint_enabled()
+        uint_buffer: (uint_enabled
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
@@ -919,6 +940,31 @@ mod tests {
             assert!(lowering_of(h).rounded_points, "{h:016x}");
         }
         assert!(!lowering_of(0).rounded_points);
+    }
+
+    /// Only the three shadow/raster classifiers take `uint_buffer`, and only when
+    /// `classifier_uint_enabled` is on (AMD default or `LARP_CLASSIFIER_UINT=1`).
+    #[test]
+    fn classifier_uint_gates_only_the_three_classifiers() {
+        const CLASSIFIERS: [u64; 3] = [
+            0x9991e29feaa26e3e,
+            0x67353810417f6c19,
+            0x4e9b58cc637d9272,
+        ];
+        for h in CLASSIFIERS {
+            assert_eq!(lowering_of_with_uint(h, false).uint_buffer, None, "{h:016x} off");
+            assert_eq!(
+                lowering_of_with_uint(h, true).uint_buffer,
+                Some((4, 480)),
+                "{h:016x} on"
+            );
+        }
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer, None);
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer, None);
+        assert!(
+            crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"),
+            "LARP_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
+        );
     }
 
     #[test]

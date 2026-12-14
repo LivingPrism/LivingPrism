@@ -310,6 +310,15 @@ pub(super) fn current(s: &State, i: usize) -> usize {
             .map(|k| larp_gpu::overlay::perf::Size::parse(&k) as usize)
             .unwrap_or_else(|| default_of(o));
     }
+    if o.key == "display_mode" && fixed(i) {
+        if let Some(raw) = std::env::var_os("LARP_DISPLAY_MODE") {
+            let v = raw.to_string_lossy();
+            let v = v.trim();
+            if let Some(idx) = o.values.iter().position(|(k, _)| k.eq_ignore_ascii_case(v)) {
+                return idx;
+            }
+        }
+    }
     match o.store {
         Store::Menu => menu::value(s, o.key)
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))

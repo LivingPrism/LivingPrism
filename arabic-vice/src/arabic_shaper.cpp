@@ -245,14 +245,17 @@ bool isRageColorStateTag(std::string_view body) noexcept {
 
 // Speech chunk split tags processed by GTA VI SpeechParse1/2/3 BEFORE CSubtitleItem::ctor:
 //   ~sl:...~ splits timed dialogue chunks (SpeechParse2 drops anything before the first ~sl:!),
+//   ~lr:...~ is rewritten by SpeechParse (@ 0x02A91C45) to "~rp~~sl:..." before splitting,
 //   ~rp~ splits/filters repeated dialogue chunks.
 bool isRageSpeechSplitTag(std::string_view body) noexcept {
-    return startsWithNoCase(body, "sl:") || equalsNoCase(body, "rp");
+    return startsWithNoCase(body, "sl:") ||
+           startsWithNoCase(body, "lr:") ||
+           equalsNoCase(body, "rp");
 }
 
 // Hard structural chunk/line boundaries that MUST stay in exact logical position and NEVER
 // participate in VisualRtl reordering or cross-chunk word wrapping:
-//   ~n~ / ~N~ (line break), ~sl:...~ (timed speech split), ~rp~ (speech split),
+//   ~n~ / ~N~ (line break), ~sl:...~ / ~lr:...~ (timed speech split), ~rp~ (speech split),
 //   ~t~ / ~z~ (stripped speech metadata markers).
 bool isRageHardBoundaryTag(std::string_view body) noexcept {
     return equalsNoCase(body, "n") ||
@@ -998,7 +1001,7 @@ std::string shapeVisualRtlUtf8(std::string_view utf8, bool stripDiacritics) {
                 if (isRageHardBoundaryTag(body)) {
                     out += processLineVisual(utf8.substr(lineStart, i - lineStart), stripDiacritics, styleCarry);
                     if (isRageSpeechSplitTag(body)) {
-                        // Each ~sl:...~ / ~rp~ chunk is parsed into a separate subtitle item; do not bleed styles.
+                        // Each ~sl:...~ / ~lr:...~ / ~rp~ chunk is parsed into a separate subtitle item; do not bleed styles.
                         styleCarry = ActiveStyle{};
                     }
                     out.append(utf8.substr(i, tlen));
@@ -1197,7 +1200,287 @@ size_t findFirstLineBreakPos(std::string_view s) noexcept {
     return std::string_view::npos;
 }
 
+size_t measureSingleParagraphVisualWidth(std::string_view para) noexcept {
+    size_t width = 0u;
+    bool prevWasSpace = false;
+    size_t i = 0u;
+    while (i < para.size()) {
+        if (para[i] == '~') {
+            const size_t tlen = matchRageTildeTag(para, i);
+            if (tlen > 0u) {
+                const std::string_view body = para.substr(i + 1u, tlen - 2u);
+                width += rageTagVisualWidth(body);
+                prevWasSpace = false;
+                i += tlen;
+                continue;
+            }
+        } else if (para[i] == '<') {
+            bool isBr = false;
+            const size_t hlen = matchHtmlTag(para, i, isBr);
+            if (hlen > 0u && !isBr) {
+                prevWasSpace = false;
+                i += hlen;
+                continue;
+            }
+        } else if (para[i] == ' ') {
+            if (!prevWasSpace) ++width;
+            prevWasSpace = true;
+            ++i;
+            continue;
+        }
+        const uint32_t cp = decodeOneUtf8(para, i);
+        if (!isZeroWidthCodepoint(cp)) {
+            ++width;
+        }
+        prevWasSpace = false;
+    }
+    return width;
+}
+
+size_t countVisualWords(std::string_view utf8) noexcept {
+    size_t words = 0u;
+    bool inWord = false;
+    size_t i = 0u;
+    while (i < utf8.size()) {
+        const char c = utf8[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            inWord = false;
+            ++i;
+            continue;
+        }
+        if (c == '~') {
+            const size_t tlen = matchRageTildeTag(utf8, i);
+            if (tlen > 0u) {
+                const std::string_view body = utf8.substr(i + 1u, tlen - 2u);
+                if (isRageHardBoundaryTag(body)) {
+                    inWord = false;
+                } else if (rageTagVisualWidth(body) > 0u && !inWord) {
+                    ++words;
+                    inWord = true;
+                }
+                i += tlen;
+                continue;
+            }
+        } else if (c == '<') {
+            bool isBr = false;
+            const size_t hlen = matchHtmlTag(utf8, i, isBr);
+            if (hlen > 0u) {
+                if (isBr) inWord = false;
+                i += hlen;
+                continue;
+            }
+        }
+        const uint32_t cp = decodeOneUtf8(utf8, i);
+        if (!isZeroWidthCodepoint(cp) && !inWord) {
+            ++words;
+            inWord = true;
+        }
+    }
+    return words;
+}
+
 }  // namespace
+
+bool containsRageSpeechSplitTag(std::string_view utf8) noexcept {
+    for (size_t i = 0u; i < utf8.size(); ) {
+        if (utf8[i] == '~') {
+            const size_t tlen = matchRageTildeTag(utf8, i);
+            if (tlen > 0u) {
+                const std::string_view body = utf8.substr(i + 1u, tlen - 2u);
+                if (isRageSpeechSplitTag(body)) return true;
+                i += tlen;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return false;
+}
+
+bool containsRageSpeechMetaTag(std::string_view utf8) noexcept {
+    for (size_t i = 0u; i < utf8.size(); ) {
+        if (utf8[i] == '~') {
+            const size_t tlen = matchRageTildeTag(utf8, i);
+            if (tlen > 0u) {
+                const std::string_view body = utf8.substr(i + 1u, tlen - 2u);
+                if (isRageSpeechSplitTag(body) || equalsNoCase(body, "t") || equalsNoCase(body, "z")) {
+                    return true;
+                }
+                i += tlen;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return false;
+}
+
+size_t maxVisualLineWidth(std::string_view utf8) noexcept {
+    if (utf8.empty()) return 0u;
+    size_t maxW = 0u;
+    size_t paraStart = 0u;
+    size_t i = 0u;
+    while (i < utf8.size()) {
+        if (utf8[i] == '\n') {
+            maxW = (std::max)(maxW, measureSingleParagraphVisualWidth(utf8.substr(paraStart, i - paraStart)));
+            ++i;
+            paraStart = i;
+            continue;
+        }
+        if (utf8[i] == '\r' && i + 1u < utf8.size() && utf8[i + 1u] == '\n') {
+            maxW = (std::max)(maxW, measureSingleParagraphVisualWidth(utf8.substr(paraStart, i - paraStart)));
+            i += 2u;
+            paraStart = i;
+            continue;
+        }
+        if (utf8[i] == '~') {
+            const size_t tlen = matchRageTildeTag(utf8, i);
+            if (tlen > 0u) {
+                const std::string_view body = utf8.substr(i + 1u, tlen - 2u);
+                if (isRageHardBoundaryTag(body)) {
+                    maxW = (std::max)(maxW, measureSingleParagraphVisualWidth(utf8.substr(paraStart, i - paraStart)));
+                    i += tlen;
+                    paraStart = i;
+                    continue;
+                }
+                i += tlen;
+                continue;
+            }
+        }
+        if (utf8[i] == '<') {
+            bool isBr = false;
+            const size_t hlen = matchHtmlTag(utf8, i, isBr);
+            if (hlen > 0u && isBr) {
+                maxW = (std::max)(maxW, measureSingleParagraphVisualWidth(utf8.substr(paraStart, i - paraStart)));
+                i += hlen;
+                paraStart = i;
+                continue;
+            }
+            if (hlen > 0u) {
+                i += hlen;
+                continue;
+            }
+        }
+        ++i;
+    }
+    if (paraStart <= utf8.size()) {
+        maxW = (std::max)(maxW, measureSingleParagraphVisualWidth(utf8.substr(paraStart)));
+    }
+    return maxW;
+}
+
+bool isDialogueSentenceText(std::string_view utf8) noexcept {
+    if (utf8.empty()) return false;
+    bool hasPunct = false;
+    size_t i = 0u;
+    while (i < utf8.size()) {
+        const char c = utf8[i];
+        if (c == '~') {
+            const size_t tlen = matchRageTildeTag(utf8, i);
+            if (tlen > 0u) {
+                i += tlen;
+                continue;
+            }
+        } else if (c == '<') {
+            bool isBr = false;
+            const size_t hlen = matchHtmlTag(utf8, i, isBr);
+            if (hlen > 0u) {
+                i += hlen;
+                continue;
+            }
+        }
+        const uint32_t cp = decodeOneUtf8(utf8, i);
+        if (cp == '.' || cp == '?' || cp == '!' || cp == 0x061Fu) {
+            hasPunct = true;
+            break;
+        }
+    }
+    return hasPunct && countVisualWords(utf8) >= 3u;
+}
+
+bool isExcludedNonDialogueTable(uint32_t tableHash) noexcept {
+    switch (tableHash) {
+        case 0xDB982272u:  // global UI / menus / tutorials
+        case 0xB72C255Cu:  // WhatUp / social media posts
+        case 0x990CAFBCu:  // vehicle liveries / cosmetics
+        case 0x8868DE77u:  // clothing / colors
+        case 0xA6D93246u:  // radio / music track titles
+        case 0xFA0954F4u:  // vehicle / clothing categories
+        case 0xDE34EE24u:  // character/item variants
+        case 0x59CA1380u:  // hairstyles
+        case 0x85B6FB16u:  // vehicle names & shop descriptions
+        case 0xE8232C08u:  // wildlife / hunting quality labels
+        case 0x19992A8Bu:  // weapon names
+        case 0xB0382EFCu:  // drinks / food menu items
+        case 0x12721E70u:  // weapon attachments
+        case 0xB5C5CBEAu:  // mission objective / UI labels
+        case 0xA4FEB6F7u:  // settings / HUD labels
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isExplicitDialogueTable(uint32_t tableHash) noexcept {
+    switch (tableHash) {
+        case 0x257E5BACu:  // Jason dialogue
+        case 0x2FE5AF54u:  // Lucia dialogue
+        case 0x63D0BDFEu:  // Core character/activity dialogue
+        case 0xA2F7181Du:
+        case 0x2264349Cu:
+        case 0x644F26A9u:
+        case 0x7B851649u:
+        case 0x86BE2FADu:
+        case 0xEDB88A5Fu:
+        case 0x06C17671u:
+        case 0x81E2C3B7u:
+        case 0x832CA524u:
+        case 0x6A843FCAu:
+        case 0x1A8E0B6Bu:
+        case 0xE186FDC7u:
+        case 0xA4A6F907u:  // Taxi dialogue
+        case 0xF77CB3D5u:  // Mission dialogue
+        case 0xBCF96775u:  // Phone dialogue
+        case 0xB6BFA14Bu:
+        case 0xCDB3AC8Fu:
+            return true;
+        default:
+            return false;
+    }
+}
+
+size_t inferWrapColsForTable(uint32_t tableHash, std::string_view text, bool tableMarkedDialogue) noexcept {
+    if (tableHash == 0xB72C255Cu) {  // WhatUp / Phone social messages
+        return 32u;
+    }
+    if (tableHash == 0xDB982272u) {  // global UI: wrap only help/tutorial paragraphs, keep short menu headers unwrapped
+        if (text.find("~INPUT_") != std::string_view::npos || text.size() >= 110u) {
+            return 40u;
+        }
+        return 0u;
+    }
+    if (isExplicitDialogueTable(tableHash)) {
+        return 50u;
+    }
+    if (isExcludedNonDialogueTable(tableHash)) {
+        return 0u;
+    }
+    // Any single entry containing timed/repeated speech-split tags (~sl:, ~lr:, ~rp~) is dialogue -> 50 cols.
+    if (containsRageSpeechSplitTag(text)) {
+        return 50u;
+    }
+    // For ALL other tables (ambient/character tables + newly dumped story000 cutscene tables):
+    // wrap at 50 cols if the table is dialogue-like OR this entry is a long multi-word sentence (> 50 visual cols).
+    if (tableHash != 0u) {
+        if (tableMarkedDialogue) {
+            return 50u;
+        }
+        if (maxVisualLineWidth(text) > 50u && countVisualWords(text) >= 3u) {
+            return 50u;
+        }
+    }
+    return 0u;
+}
 
 std::string wrapRtlLogical(std::string_view utf8, size_t maxVisualCols) {
     if (utf8.empty() || maxVisualCols == 0) return std::string(utf8);

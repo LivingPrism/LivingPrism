@@ -4,9 +4,9 @@
 
 namespace av {
 
-inline constexpr const char* kVersion      = "0.5.1";
+inline constexpr const char* kVersion      = "0.5.2";
 inline constexpr const char* kProductName  = "ArabicVice";
-inline constexpr const char* kProductTitle = "ArabicVice v0.5.1 (GTA VI 1.0.2.1 Native Arabic Engine)";
+inline constexpr const char* kProductTitle = "ArabicVice v0.5.2 (GTA VI 1.0.2.1 Native Arabic Engine)";
 
 // Verified GTA VI 1.0.2.1 (Xbox Series / Larp) PE identity
 inline constexpr uint32_t kExpectedImageSize = 0x0B06D000u;

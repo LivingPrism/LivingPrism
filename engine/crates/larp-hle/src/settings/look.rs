@@ -23,6 +23,65 @@ use crate::modules::gameinput::mouse;
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
+/// Selected button in the classic GTA V PC Restart Confirmation Modal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RestartChoice {
+    RestartNow = 0,
+    RestartLater = 1,
+    DiscardChanges = 2,
+}
+
+impl RestartChoice {
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn from_index(i: usize) -> Self {
+        match i % 3 {
+            0 => Self::RestartNow,
+            1 => Self::RestartLater,
+            _ => Self::DiscardChanges,
+        }
+    }
+
+    const fn next(self) -> Self {
+        Self::from_index(self.index() + 1)
+    }
+
+    const fn prev(self) -> Self {
+        Self::from_index(self.index() + 2)
+    }
+}
+
+#[cfg(test)]
+static RESTART_TEST_HOOK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(super) fn set_restart_test_hook(mode: u8) {
+    RESTART_TEST_HOOK.store(mode, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn restart_test_hook_state() -> u8 {
+    RESTART_TEST_HOOK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn trigger_restart() -> bool {
+    #[cfg(test)]
+    match RESTART_TEST_HOOK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => {
+            RESTART_TEST_HOOK.store(2, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        3 => {
+            RESTART_TEST_HOOK.store(4, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        _ => {}
+    }
+    super::extra::restart()
+}
+
 /// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
@@ -36,6 +95,8 @@ pub(super) struct Place {
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
+    /// Active GTA V PC Restart Confirmation Modal button focus.
+    pub(super) restart_confirm: Option<RestartChoice>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
@@ -76,72 +137,107 @@ struct Tab {
     sections: Vec<Section>,
 }
 
-/// Clean AAA PC Graphics single-list sections shown inside GTA VI's native
-/// `Settings -> Graphics` (`الرسوميات`) tab (standard PC graphics options only;
-/// zero duplicate sub-tabs, zero emulator/debug/unread clutter).
-const AAA_GRAPHICS_SECTIONS: &[(&str, &[&str])] = &[
+/// Clean AAA PC 3-tab Rockstar Settings layout matching GTA VI's native
+/// in-game `Pause -> Settings` (`Display`, `Performance`, `Graphics`).
+const AAA_TABS: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            "+display_mode",
-            "resolution",
-            "frame_rate",
-            "sync_interval",
-            "gamma",
-            "exposure",
-            "hdr",
-            "hdr_paper_white",
-            "hdr_peak_nits",
-            "fov_third_on_foot",
-            "fov_third_vehicle",
+            (
+                "Display",
+                &[
+                    "+display_mode",
+                    "resolution",
+                    "frame_rate",
+                    "sync_interval",
+                    "gamma",
+                    "exposure",
+                ],
+            ),
+            (
+                "HDR & Camera",
+                &[
+                    "hdr",
+                    "hdr_paper_white",
+                    "hdr_peak_nits",
+                    "fov_third_on_foot",
+                    "fov_third_vehicle",
+                    "fov_first_on_foot",
+                    "fov_first_vehicle",
+                ],
+            ),
+            (
+                "Screen Effects",
+                &[
+                    "motion_blur",
+                    "film_grain",
+                    "vignette",
+                    "lens_flares",
+                ],
+            ),
         ],
     ),
     (
-        "Upscaling & Performance",
-        &[
-            "upscaler",
-            "upscaler_mode",
-            "upscaler_sharpening",
-            "ray_reconstruction",
-            "frame_generation",
-            "frame_generator",
-            "antilag2",
-            "reflex",
-            "*recommend",
-        ],
+        "Performance",
+        &[(
+            "Upscaling & Performance",
+            &[
+                "upscaler",
+                "upscaler_mode",
+                "upscaler_sharpening",
+                "ray_reconstruction",
+                "frame_generation",
+                "frame_generator",
+                "antilag2",
+                "reflex",
+                "*recommend",
+            ],
+        )],
     ),
     (
-        "Graphics Quality & Ray Tracing",
+        "Graphics",
         &[
-            "texture_detail",
-            "object_detail_distance",
-            "global_illumination_quality",
-            "lighting_quality",
-            "reflection_quality",
-            "mirror_quality",
-            "directional_shadow_quality",
-            "local_shadow_quality",
-            "shadow_soft_shadows",
-            "rt_directional_shadows",
-            "rt_local_shadows",
-            "rt_dynamic_shadows",
-            "bvh_quality",
-            "volumetrics_quality",
-            "volumetrics_lighting_quality",
-            "water_quality",
-            "water_reflection_ssr",
-            "particle_quality",
-            "subsurface_scatter_quality",
-            "tessellation",
-            "fur_display_quality",
-            "hair_simulation_quality",
-            "decal_quality",
-            "tree_quality",
-            "grass_lod",
-            "motion_blur",
-            "film_grain",
-            "vignette",
-            "lens_flares",
+            (
+                "Textures & World",
+                &[
+                    "texture_detail",
+                    "object_detail_distance",
+                    "tessellation",
+                    "tree_quality",
+                    "grass_lod",
+                    "decal_quality",
+                    "fur_display_quality",
+                    "hair_simulation_quality",
+                ],
+            ),
+            (
+                "Lighting, Shadows & Ray Tracing",
+                &[
+                    "global_illumination_quality",
+                    "lighting_quality",
+                    "reflection_quality",
+                    "mirror_quality",
+                    "directional_shadow_quality",
+                    "local_shadow_quality",
+                    "shadow_soft_shadows",
+                    "rt_directional_shadows",
+                    "rt_local_shadows",
+                    "rt_dynamic_shadows",
+                    "bvh_quality",
+                ],
+            ),
+            (
+                "Atmosphere, Water & Effects",
+                &[
+                    "volumetrics_quality",
+                    "volumetrics_lighting_quality",
+                    "water_quality",
+                    "water_reflection_ssr",
+                    "particle_quality",
+                    "subsurface_scatter_quality",
+                    "vrs_enabled",
+                ],
+            ),
         ],
     ),
 ];
@@ -322,13 +418,36 @@ pub(super) fn is_arabic_menu() -> bool {
     *ARABIC_VICE.get_or_init(arabic_vice_present)
 }
 
+fn aaa_tab_title(key: &'static str, arabic: bool) -> &'static str {
+    if arabic {
+        match key {
+            "Display" => "الشاشة",
+            "Performance" => "الأداء",
+            "Graphics" => "الرسوميات",
+            other => other,
+        }
+    } else {
+        match key {
+            "Display" => "DISPLAY",
+            "Performance" => "PERFORMANCE",
+            "Graphics" => "GRAPHICS",
+            other => other,
+        }
+    }
+}
+
 fn aaa_section_title(key: &'static str, arabic: bool) -> &'static str {
     if !arabic {
         return key;
     }
     match key {
         "Display" => "الشاشة والعرض",
+        "HDR & Camera" => "المدى الديناميكي والكاميرا",
+        "Screen Effects" => "تأثيرات الشاشة",
         "Upscaling & Performance" => "تحسين الدقة والأداء",
+        "Textures & World" => "الخامات والعالم",
+        "Lighting, Shadows & Ray Tracing" => "الإضاءة والظلال وتتبع الأشعة",
+        "Atmosphere, Water & Effects" => "الأجواء والمياه والتأثيرات",
         "Graphics Quality & Ray Tracing" => "جودة الرسوميات وتتبع الأشعة",
         other => other,
     }
@@ -358,6 +477,10 @@ fn aaa_option_copy(key: &str, arabic: bool) -> Option<(&'static str, &'static st
         ("fov_third_on_foot", false) => ("Field of View (On Foot)", "Horizontal camera field of view while on foot."),
         ("fov_third_vehicle", true) => ("مجال الرؤية (المركبة)", "ضبط زاوية الكاميرا الأفقية أثناء قيادة المركبات."),
         ("fov_third_vehicle", false) => ("Field of View (Vehicle)", "Horizontal camera field of view while driving."),
+        ("fov_first_on_foot", true) => ("مجال الرؤية (منظور أول - سيراً)", "ضبط زاوية الكاميرا الأفقية في المنظور الأول أثناء المشي."),
+        ("fov_first_on_foot", false) => ("Field of View (First Person)", "Horizontal camera field of view in first person while on foot."),
+        ("fov_first_vehicle", true) => ("مجال الرؤية (منظور أول - مركبة)", "ضبط زاوية الكاميرا الأفقية في المنظور الأول داخل المركبات."),
+        ("fov_first_vehicle", false) => ("Field of View (First Person Vehicle)", "Horizontal camera field of view in first person while driving."),
         ("upscaler", true) => ("محسّن الدقة", "تقنية رفع الدقة المستخدمة لزيادة الأداء مع الحفاظ على حدة الصورة."),
         ("upscaler", false) => ("Upscaler", "Super-resolution upscaling technology used to improve frame rate and image clarity."),
         ("upscaler_mode", true) => ("وضع تحسين الدقة", "تحديد دقة التصيير الداخلية مقارنةً بدقة الشاشة النهائية."),
@@ -434,6 +557,8 @@ fn aaa_option_copy(key: &str, arabic: bool) -> Option<(&'static str, &'static st
         ("vignette", false) => ("Vignette", "Toggle subtle edge darkening around the frame."),
         ("lens_flares", true) => ("توهّج العدسة", "تأثيرات انعكاس الأضواء الساطعة والشمس على العدسة."),
         ("lens_flares", false) => ("Lens Flares", "Toggle optical lens flare effects from bright lights and the sun."),
+        ("vrs_enabled", true) => ("التظليل متغير المعدل (VRS)", "تفعيل التظليل متغير المعدل لتحسين الأداء في المناطق منخفضة التباين."),
+        ("vrs_enabled", false) => ("Variable Rate Shading (VRS)", "Enable hardware variable rate shading to boost GPU performance."),
         _ => return None,
     })
 }
@@ -712,32 +837,39 @@ fn tabs(s: &State) -> Vec<Tab> {
 fn tabs_for(s: &State, f10_debug: bool, vendor: larp_gpu::hwinfo::Vendor) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     if !f10_debug {
-        let mut sections: Vec<Section> = AAA_GRAPHICS_SECTIONS
+        let mut tabs: Vec<Tab> = AAA_TABS
             .iter()
-            .map(|(title, keys)| Section {
-                title,
-                items: keys
+            .map(|(tab_name, tab_sections)| {
+                let mut sections: Vec<Section> = tab_sections
                     .iter()
-                    .filter_map(|&k| {
-                        if k == "antilag2" && vendor != larp_gpu::hwinfo::Vendor::Amd {
-                            return None;
-                        }
-                        if k == "reflex" && vendor != larp_gpu::hwinfo::Vendor::Nvidia {
-                            return None;
-                        }
-                        if k == "*recommend" {
-                            return Some(Item::Recommend);
-                        }
-                        if let Some(key) = k.strip_prefix('+') {
-                            return super::extra::start(key).map(Item::Start);
-                        }
-                        find(k).map(Item::Opt)
+                    .map(|(title, keys)| Section {
+                        title,
+                        items: keys
+                            .iter()
+                            .filter_map(|&k| {
+                                if k == "antilag2" && vendor != larp_gpu::hwinfo::Vendor::Amd {
+                                    return None;
+                                }
+                                if k == "reflex" && vendor != larp_gpu::hwinfo::Vendor::Nvidia {
+                                    return None;
+                                }
+                                if k == "*recommend" {
+                                    return Some(Item::Recommend);
+                                }
+                                if let Some(key) = k.strip_prefix('+') {
+                                    return super::extra::start(key).map(Item::Start);
+                                }
+                                find(k).map(Item::Opt)
+                            })
+                            .collect(),
                     })
-                    .collect(),
+                    .collect();
+                sections.retain(|sec| !sec.items.is_empty());
+                Tab { name: tab_name, sections }
             })
             .collect();
-        sections.retain(|sec| !sec.items.is_empty());
-        return vec![Tab { name: "Graphics", sections }];
+        tabs.retain(|t| !t.sections.is_empty());
+        return tabs;
     }
 
     let mut placed = vec![false; s.opts.len()];
@@ -883,7 +1015,59 @@ fn set_to(s: &mut State, item: Item, to: usize) {
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
+    // Classic GTA V PC Restart Confirmation Modal: takes every press while shown.
+    if let Some(choice) = s.menu.look.restart_confirm {
+        let arabic = (s.menu.restart_modal_only || is_aaa_mode(s)) && is_arabic_menu();
+        let move_next = if arabic { act & (LEFT | DOWN) != 0 } else { act & (RIGHT | DOWN) != 0 };
+        let move_prev = if arabic { act & (RIGHT | UP) != 0 } else { act & (LEFT | UP) != 0 };
+        if move_prev {
+            s.menu.note = None;
+            s.menu.look.restart_confirm = Some(choice.prev());
+        } else if move_next {
+            s.menu.note = None;
+            s.menu.look.restart_confirm = Some(choice.next());
+        } else if act & CONFIRM != 0 {
+            match choice {
+                RestartChoice::RestartNow => {
+                    menu::flush_settings_file(s);
+                    if trigger_restart() {
+                        s.menu.restart_snapshot = None;
+                        menu::close(s);
+                    } else {
+                        s.menu.note = Some(if arabic {
+                            "تعذّر إعادة التشغيل تلقائياً. يُرجى إعادة التشغيل يدوياً.".to_owned()
+                        } else {
+                            "Automatic restart failed. Please restart the game manually.".to_owned()
+                        });
+                    }
+                }
+                RestartChoice::RestartLater => {
+                    s.menu.restart_snapshot = None;
+                    menu::close(s);
+                }
+                RestartChoice::DiscardChanges => {
+                    menu::discard_pending_restart_changes(s);
+                    menu::close(s);
+                }
+            }
+        } else if act & BACK != 0 {
+            // Back/Esc safely preserves saved changes ("Restart Later") and closes cleanly.
+            s.menu.restart_snapshot = None;
+            menu::close(s);
+        }
+        return;
+    }
+    if s.menu.restart_modal_only {
+        menu::close(s);
+        return;
+    }
     let tabs = tabs(s);
+    if tabs.is_empty() {
+        if act & BACK != 0 {
+            menu::close(s);
+        }
+        return;
+    }
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
@@ -927,9 +1111,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         return;
     }
     if act & UP != 0 {
-        s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        if !list.is_empty() {
+            s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        }
     } else if act & DOWN != 0 {
-        s.menu.look.row[tab] = (at + 1) % list.len();
+        if !list.is_empty() {
+            s.menu.look.row[tab] = (at + 1) % list.len();
+        }
     } else if act & PREV_PAGE != 0 {
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
@@ -1067,7 +1255,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        if menu::has_pending_restart_changes_in(s) {
+            s.menu.look.restart_confirm = Some(RestartChoice::RestartNow);
+        } else {
+            s.menu.restart_snapshot = None;
+            menu::close(s);
+        }
     }
 }
 
@@ -1141,6 +1334,8 @@ struct View {
     arabic: bool,
     aaa_theme: bool,
     in_tab: bool,
+    restart_modal_only: bool,
+    restart_confirm: Option<RestartChoice>,
     title: String,
     tabs: Vec<String>,
     tab: usize,
@@ -1162,6 +1357,15 @@ struct View {
     words: Words,
 }
 
+#[derive(Clone)]
+struct RestartModalWords {
+    title: String,
+    body: String,
+    buttons: [String; 3],
+    hint_confirm: String,
+    hint_cancel: String,
+}
+
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
@@ -1171,6 +1375,79 @@ struct Words {
     reset_text: String,
     yes: String,
     no: String,
+    restart_modal: RestartModalWords,
+}
+
+fn restart_modal_words(arabic: bool) -> RestartModalWords {
+    if arabic {
+        RestartModalWords {
+            title: "يلزم إعادة التشغيل".to_owned(),
+            body: "ستُطبَّق التغييرات بعد إعادة تشغيل اللعبة. هل تريد إعادة التشغيل الآن؟".to_owned(),
+            buttons: [
+                "إعادة التشغيل الآن".to_owned(),
+                "لاحقاً".to_owned(),
+                "تجاهل التغييرات".to_owned(),
+            ],
+            hint_confirm: "تأكيد".to_owned(),
+            hint_cancel: "لاحقاً".to_owned(),
+        }
+    } else {
+        RestartModalWords {
+            title: "RESTART REQUIRED".to_owned(),
+            body: "Changes will take effect after restarting the game. Restart now?".to_owned(),
+            buttons: [
+                "Restart Now".to_owned(),
+                "Restart Later".to_owned(),
+                "Discard Changes".to_owned(),
+            ],
+            hint_confirm: "CONFIRM".to_owned(),
+            hint_cancel: "RESTART LATER".to_owned(),
+        }
+    }
+}
+
+fn restart_only_view(s: &State) -> View {
+    let arabic = is_arabic_menu();
+    let chinese = !arabic && larp_core::i18n::language().starts_with("zh");
+    View {
+        chinese,
+        arabic,
+        aaa_theme: true,
+        in_tab: false,
+        restart_modal_only: true,
+        restart_confirm: s.menu.look.restart_confirm.or(Some(RestartChoice::RestartNow)),
+        title: String::new(),
+        tabs: Vec::new(),
+        tab: 0,
+        lines: Vec::new(),
+        layout: ListLayout { bounds: Vec::new(), scroll: 0.0 },
+        picked: 0,
+        help_title: String::new(),
+        help_text: String::new(),
+        options: Vec::new(),
+        choosing: None,
+        notes: Vec::new(),
+        foot_note: s.menu.note.clone(),
+        pad: s.menu.look.pad,
+        ask_reset: false,
+        see: 0,
+        text: text_size(s).2,
+        words: Words {
+            options: String::new(),
+            buttons: [
+                (String::new(), 'Y'),
+                (String::new(), 'X'),
+                (String::new(), 'T'),
+                (String::new(), 'A'),
+                (String::new(), 'B'),
+            ],
+            reset_title: String::new(),
+            reset_text: String::new(),
+            yes: String::new(),
+            no: String::new(),
+            restart_modal: restart_modal_words(arabic),
+        },
+    }
 }
 
 fn upper(text: &str, chinese: bool) -> String {
@@ -1208,6 +1485,9 @@ fn console_name(series_s: bool) -> &'static str {
 }
 
 fn view(s: &mut State) -> View {
+    if s.menu.restart_modal_only {
+        return restart_only_view(s);
+    }
     let aaa_mode = is_aaa_mode(s);
     let arabic = aaa_mode && is_arabic_menu();
     let chinese = !arabic && larp_core::i18n::language().starts_with("zh");
@@ -1337,7 +1617,11 @@ fn view(s: &mut State) -> View {
                     Line::Row {
                         label,
                         value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        control: if !aaa_mode && off_on {
+                            Control::Switch(o.values[at].0 == "1")
+                        } else {
+                            Control::Choice
+                        },
                         values,
                         dim: fixed,
                         pending: false,
@@ -1400,9 +1684,13 @@ fn view(s: &mut State) -> View {
                                     .collect()
                             };
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
-                                _ => Control::Choice,
+                            let control = if aaa_mode {
+                                Control::Choice
+                            } else {
+                                match opt.wanted {
+                                    Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
+                                    _ => Control::Choice,
+                                }
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
@@ -1657,58 +1945,71 @@ fn view(s: &mut State) -> View {
     if !aaa_mode && tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
-    let foot_note = match &s.menu.note {
-        Some(note) => Some(note.clone()),
-        None if pending_any => Some(if aaa_mode && arabic {
-            "بعض التغييرات تتطلب إعادة تشغيل اللعبة".to_owned()
-        } else if aaa_mode {
-            "Some changes require restarting the game".to_owned()
-        } else {
-            t("look.pending_restart").to_owned()
-        }),
-        None => None,
+    let foot_note = if s.menu.look.restart_confirm.is_some() {
+        s.menu.note.clone()
+    } else {
+        match &s.menu.note {
+            Some(note) => Some(note.clone()),
+            None if pending_any => Some(if aaa_mode && arabic {
+                "بعض التغييرات تتطلب إعادة تشغيل اللعبة".to_owned()
+            } else if aaa_mode {
+                "Some changes require restarting the game".to_owned()
+            } else {
+                t("look.pending_restart").to_owned()
+            }),
+            None => None,
+        }
     };
     s.menu.look.scroll.resize(tabs.len(), 0.0);
-    let layout = if aaa_mode {
+    let layout = if s.menu.in_tab {
         ListLayout::new_with(&lines, picked, s.menu.look.scroll[tab], IN_TAB_LIST_TOP, IN_TAB_LIST_BOTTOM, 60.0, 22.0)
+    } else if aaa_mode {
+        ListLayout::new_with(&lines, picked, s.menu.look.scroll[tab], LIST_TOP, LIST_BOTTOM, 64.0, 24.0)
     } else {
         ListLayout::new(&lines, picked, s.menu.look.scroll[tab])
     };
     s.menu.look.scroll[tab] = layout.scroll;
     let title = if aaa_mode {
-        if arabic { "الرسوميات".to_owned() } else { "GRAPHICS".to_owned() }
+        if arabic { "الإعدادات".to_owned() } else { "SETTINGS".to_owned() }
     } else {
         t("look.title").to_owned()
+    };
+    let tab_labels: Vec<String> = if aaa_mode {
+        tabs.iter().map(|t_| aaa_tab_title(t_.name, arabic).to_owned()).collect()
+    } else {
+        tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect()
     };
     let words = if aaa_mode && arabic {
         Words {
             options: "الخيارات".to_owned(),
             buttons: [
                 ("استعادة الكل".to_owned(), 'Y'),
-                ("استعادة".to_owned(), 'X'),
+                ("استعادة الافتراضي".to_owned(), 'X'),
                 ("تبديل التبويب".to_owned(), 'T'),
                 ("اختيار".to_owned(), 'A'),
                 ("رجوع".to_owned(), 'B'),
             ],
             reset_title: "استعادة الإعدادات الافتراضية؟".to_owned(),
-            reset_text: "سيتم إعادة جميع إعدادات الرسوميات إلى قيمها الافتراضية.".to_owned(),
+            reset_text: "سيتم إعادة جميع إعدادات هذا القسم إلى قيمها الافتراضية.".to_owned(),
             yes: "نعم".to_owned(),
             no: "لا".to_owned(),
+            restart_modal: restart_modal_words(true),
         }
     } else if aaa_mode {
         Words {
             options: "Options".to_owned(),
             buttons: [
-                ("RESET ALL".to_owned(), 'Y'),
-                ("RESET".to_owned(), 'X'),
+                ("RESTORE ALL".to_owned(), 'Y'),
+                ("RESTORE DEFAULT".to_owned(), 'X'),
                 ("SWITCH TAB".to_owned(), 'T'),
                 ("SELECT".to_owned(), 'A'),
                 ("BACK".to_owned(), 'B'),
             ],
             reset_title: "RESTORE DEFAULTS?".to_owned(),
-            reset_text: "All Graphics settings will be restored to their default values.".to_owned(),
+            reset_text: "All settings in this tab will be restored to their default values.".to_owned(),
             yes: "YES".to_owned(),
             no: "NO".to_owned(),
+            restart_modal: restart_modal_words(false),
         }
     } else {
         Words {
@@ -1724,15 +2025,18 @@ fn view(s: &mut State) -> View {
             reset_text: t("look.reset.text").to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
+            restart_modal: restart_modal_words(false),
         }
     };
     View {
         chinese,
         arabic,
         aaa_theme: aaa_mode,
-        in_tab: aaa_mode,
+        in_tab: s.menu.in_tab,
+        restart_modal_only: false,
+        restart_confirm: s.menu.look.restart_confirm,
         title,
-        tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
+        tabs: tab_labels,
         tab,
         lines,
         layout,
@@ -1745,7 +2049,7 @@ fn view(s: &mut State) -> View {
         foot_note,
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
-        see: if aaa_mode { 0 } else { menu::see(s) },
+        see: if s.menu.in_tab { 0 } else if aaa_mode { 8 } else { menu::see(s) },
         text: text_size(s).2,
         words,
     }
@@ -1829,7 +2133,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
 pub(super) fn show(s: &mut State) -> bool {
-    if s.opts.is_empty() {
+    if s.opts.is_empty() && !s.menu.restart_modal_only {
         return false;
     }
     let v = view(s);
@@ -1865,24 +2169,26 @@ struct Theme {
     divider_alpha: f32,
 }
 
-/// Native AAA PC editorial theme: Matte Charcoal (#101114 / #16181D) + Warm Gold (#E5A93C).
+/// Native Rockstar GTA VI editorial theme: Deep Obsidian-Indigo (#12141F -> #0D0F18),
+/// solid crisp White active tab pill (#F4F6FA), silky white-to-slate selected row
+/// gradient (#F6F7FA -> #4A4E5E), and Warm Gold hairline accent (#D9A441).
 const AAA_THEME: Theme = Theme {
-    bg_tl: (0x10, 0x11, 0x14),
-    bg_bl: (0x0C, 0x0D, 0x10),
-    bg_tr: (0x18, 0x1B, 0x22),
-    bg_br: (0x12, 0x14, 0x19),
-    accent: (0xE5, 0xA9, 0x3C),
-    row_hi: (0xE5, 0xA9, 0x3C),
-    row_lo: (0xC4, 0x8B, 0x26),
-    text: (0xF2, 0xF4, 0xF8),
-    bright: (0xFF, 0xFB, 0xF0),
-    dim: (0x8C, 0x93, 0xA0),
-    ink: (0x10, 0x11, 0x14),
-    tab_active: (0xE5, 0xA9, 0x3C),
-    switch_off_picked: (0x5C, 0x45, 0x1B),
-    switch_off: (0x3A, 0x3F, 0x4B),
-    reset_bg: (0x12, 0x14, 0x19),
-    divider_alpha: 0.10,
+    bg_tl: (0x12, 0x14, 0x1F),
+    bg_bl: (0x0D, 0x0F, 0x18),
+    bg_tr: (0x17, 0x1A, 0x28),
+    bg_br: (0x0F, 0x11, 0x1B),
+    accent: (0xD9, 0xA4, 0x41),
+    row_hi: (0xF6, 0xF7, 0xFA),
+    row_lo: (0x4A, 0x4E, 0x5E),
+    text: (0xEC, 0xEF, 0xF5),
+    bright: (0xF4, 0xF6, 0xFA),
+    dim: (0x84, 0x8B, 0x9E),
+    ink: (0x11, 0x13, 0x1E),
+    tab_active: (0xF4, 0xF6, 0xFA),
+    switch_off_picked: (0x6B, 0x70, 0x82),
+    switch_off: (0x3A, 0x3F, 0x4D),
+    reset_bg: (0x0D, 0x0F, 0x18),
+    divider_alpha: 0.08,
 };
 
 /// Legacy debug theme (`LARP_F10_DEBUG=1`): plum gradient + pink accents.
@@ -1908,6 +2214,7 @@ const DEBUG_THEME: Theme = Theme {
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Verdana";
+const AAA_BODY_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 const ARABIC_FACE: &str = "Segoe UI";
 
@@ -2299,6 +2606,65 @@ impl Canvas {
             for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
                 let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
                 Self::put(px, w, h, x, y, c, cx * cy, true);
+            }
+        }
+    }
+
+    /// GTA VI Rockstar selected-row highlight: silky pure bright white across
+    /// the label half fading smoothly into cool slate at the stepper end
+    /// (mirrored right-to-left when `rtl` is true).
+    #[allow(clippy::too_many_arguments)]
+    fn rockstar_row_gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, hi: Rgb, lo: Rgb, rtl: bool) {
+        let (w, h) = (self.w, self.h);
+        let px = self.px();
+        let span = (x1 - x0).max(1.0);
+        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let mut t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+            if rtl {
+                t = 1.0 - t;
+            }
+            let u = ((t - 0.48) / 0.52).clamp(0.0, 1.0);
+            let blend = u * u;
+            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+            let c = mix_rgb(hi, lo, blend);
+            for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                Self::put(px, w, h, x, y, c, cx * cy, true);
+            }
+        }
+    }
+
+    /// Horizontal accent hairline with smooth linear alpha fade from `a_left` to `a_right`.
+    #[allow(clippy::too_many_arguments)]
+    fn hairline_fade(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a_left: f32, a_right: f32) {
+        let (w, h) = (self.w, self.h);
+        let px = self.px();
+        let span = (x1 - x0).max(1.0);
+        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+            let a = (a_left + (a_right - a_left) * t).clamp(0.0, 1.0);
+            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+            for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                Self::put(px, w, h, x, y, rgb, a * cx * cy, true);
+            }
+        }
+    }
+
+    /// Horizontal accent hairline strongest in the center and fading softly toward both edges.
+    #[allow(clippy::too_many_arguments)]
+    fn hairline_center_fade(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a_edge: f32, a_center: f32) {
+        let (w, h) = (self.w, self.h);
+        let px = self.px();
+        let span = (x1 - x0).max(1.0);
+        for x in (x0.floor() as i32).max(0)..(x1.ceil() as i32).min(w) {
+            let t = ((x as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+            let bell = 1.0 - (2.0 * t - 1.0).abs();
+            let a = (a_edge + (a_center - a_edge) * bell).clamp(0.0, 1.0);
+            let cx = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+            for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
+                let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
+                Self::put(px, w, h, x, y, rgb, a * cx * cy, true);
             }
         }
     }
@@ -2707,7 +3073,15 @@ fn paint_in_tab(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let ink = if picked { theme.ink } else if *dim { theme.dim } else { theme.text };
                 let row_font = if picked { label_bold } else { label_font };
                 if picked {
-                    c.gradient(geo.x(list_x0), geo.y(y0 + 2.0), geo.x(list_x1), geo.y(y1 - 2.0), theme.row_hi, theme.row_lo);
+                    c.rockstar_row_gradient(
+                        geo.x(list_x0),
+                        geo.y(y0 + 2.0),
+                        geo.x(list_x1),
+                        geo.y(y1 - 2.0),
+                        theme.row_hi,
+                        theme.row_lo,
+                        v.arabic,
+                    );
                 } else {
                     c.rect(geo.x(list_x0), geo.y(y1) - line_t, geo.x(list_x1), geo.y(y1), theme.text, 0.08, true);
                 }
@@ -2931,8 +3305,702 @@ fn paint_in_tab(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         rgt -= geo.s(32.0);
         foot_button_in_tab(&mut c, geo, theme, rgt, foot_mid, &v.words.yes, 'A', v.pad, v.arabic);
     }
+    if v.restart_confirm.is_some() {
+        c.rect(0.0, cutout_y as f32, w as f32, h as f32, (0x06, 0x07, 0x0C), 0.72, true);
+        draw_restart_modal(&mut c, geo, theme, v);
+    }
 
     Some((w, h, c.finish_with_cutout(cutout_y)))
+}
+
+/// Renders one clean GTA VI Rockstar bottom-bar prompt (word + icon badge),
+/// growing leftward from `right` and returning the left edge.
+#[allow(clippy::too_many_arguments)]
+fn foot_button_rockstar(
+    c: &mut Canvas,
+    geo: Geo,
+    theme: Theme,
+    right: f32,
+    mid: f32,
+    word: &str,
+    key: char,
+    pad: bool,
+    arabic: bool,
+) -> f32 {
+    let r = geo.s(14.5) * geo.text;
+    let gap = geo.s(10.0) * geo.text;
+    let key_font = (HEAD_FACE, geo.px(17.5), 700);
+    let label_font = if arabic {
+        (ARABIC_FACE, geo.px(20.5), 600)
+    } else {
+        (HEAD_FACE, geo.px(22.5), 600)
+    };
+    let badge_text = if key == 'T' {
+        if pad { "L1 / R1" } else { "Q / E" }
+    } else if pad {
+        match key {
+            'A' => "A",
+            'X' => "X",
+            'Y' => "Y",
+            _ => "B",
+        }
+    } else {
+        match key {
+            'A' => "ENTER",
+            'X' => "SPACE",
+            'Y' => "F",
+            _ => "ESC",
+        }
+    };
+    let word_w = c.width(word, label_font);
+    let is_round = pad && key != 'T';
+    let key_w = if is_round {
+        2.0 * r
+    } else {
+        c.width(badge_text, key_font) + geo.s(18.0)
+    };
+    let bx1 = right;
+    let bx0 = bx1 - key_w;
+    if is_round {
+        let cx = (bx0 + bx1) / 2.0;
+        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.0).max(1.2), theme.bright);
+        c.text_centered_ltr(bx0, bx1, mid, badge_text, (HEAD_FACE, geo.px(18.5), 700), theme.bright);
+    } else if pad {
+        // Solid crisp white bumper badge matching GTA VI's native L1/R1 style.
+        let bh = geo.s(22.0) * geo.text;
+        c.rect(bx0, mid - bh / 2.0, bx1, mid + bh / 2.0, theme.bright, 1.0, true);
+        c.text_centered_ltr(bx0, bx1, mid, badge_text, key_font, theme.ink);
+    } else {
+        c.outline(bx0, mid - r, bx1, mid + r, geo.s(1.6).max(1.0), theme.bright, 0.90);
+        c.text_centered_ltr(bx0, bx1, mid, badge_text, key_font, theme.bright);
+    }
+    let wx1 = bx0 - gap;
+    let wx0 = wx1 - word_w;
+    c.text_in_box(
+        wx0 - geo.s(4.0),
+        wx1 + geo.s(4.0),
+        mid,
+        word,
+        label_font,
+        theme.bright,
+        if arabic { DT_RIGHT } else { DT_LEFT },
+    );
+    wx0
+}
+
+/// Draws the classic GTA V PC Restart Confirmation Modal centered in the
+/// 1920 x 1080 reference frame (shared by Landing `[Y] Settings` and the
+/// standalone overlay shown after closing native in-game `Pause -> Settings`).
+fn draw_restart_modal(c: &mut Canvas, geo: Geo, theme: Theme, v: &View) {
+    let active = v.restart_confirm.unwrap_or(RestartChoice::RestartNow);
+    let line_t = geo.s(1.5).max(1.0);
+    let (dx0, dy0, dx1, dy1) = (510.0f32, 350.0f32, 1410.0f32, 730.0f32);
+
+    // Subtle dark outer shadow + deep obsidian-indigo modal panel.
+    c.outline(
+        geo.x(dx0 - 2.0),
+        geo.y(dy0 - 2.0),
+        geo.x(dx1 + 2.0),
+        geo.y(dy1 + 2.0),
+        geo.s(2.0).max(1.0),
+        (0x04, 0x05, 0x08),
+        0.92,
+    );
+    c.rect(geo.x(dx0), geo.y(dy0), geo.x(dx1), geo.y(dy1), (0x12, 0x14, 0x1F), 0.98, true);
+    c.outline(geo.x(dx0), geo.y(dy0), geo.x(dx1), geo.y(dy1), line_t, (0xFF, 0xFF, 0xFF), 0.14);
+    // Signature Rockstar / LivingPrism warm gold-amber top hairline accent.
+    c.rect(geo.x(dx0), geo.y(dy0), geo.x(dx1), geo.y(dy0 + 3.0), theme.accent, 0.95, true);
+
+    let title_font = if v.arabic {
+        (ARABIC_FACE, geo.px(34.0), 700)
+    } else {
+        (TITLE_FACE, geo.px(38.0), 700)
+    };
+    let body_font = if v.arabic {
+        (ARABIC_FACE, geo.px(22.0), 400)
+    } else {
+        (AAA_BODY_FACE, geo.px(22.0), 400)
+    };
+    let btn_font_sel = if v.arabic {
+        (ARABIC_FACE, geo.px(20.5), 700)
+    } else {
+        (AAA_BODY_FACE, geo.px(20.5), 700)
+    };
+    let btn_font = if v.arabic {
+        (ARABIC_FACE, geo.px(20.0), 600)
+    } else {
+        (AAA_BODY_FACE, geo.px(20.0), 600)
+    };
+
+    let (ix0, ix1) = (geo.x(dx0 + 52.0), geo.x(dx1 - 52.0));
+    let inner_room = ix1 - ix0;
+
+    // Title
+    c.text_in_box(ix0, ix1, geo.y(414.0), &v.words.restart_modal.title, title_font, theme.bright, DT_CENTER);
+    // Warm gold center-fading divider
+    c.hairline_center_fade(
+        geo.x(dx0 + 60.0),
+        geo.y(452.0),
+        geo.x(dx1 - 60.0),
+        geo.y(452.0) + geo.s(2.0).max(1.0),
+        theme.accent,
+        0.10,
+        0.92,
+    );
+
+    // Body text (centered, wrapped cleanly)
+    let mut by = 498.0f32;
+    for line in c.wrap(&v.words.restart_modal.body, body_font, inner_room) {
+        if by > 560.0 {
+            break;
+        }
+        c.text_in_box(ix0, ix1, geo.y(by), &line, body_font, (0xD4, 0xD8, 0xE3), DT_CENTER);
+        by += 34.0;
+    }
+
+    // Optional error note (e.g. if automatic restart spawn fails)
+    if let Some(note) = &v.foot_note {
+        let nf = if v.arabic {
+            (ARABIC_FACE, geo.px(19.0), 600)
+        } else {
+            (AAA_BODY_FACE, geo.px(19.0), 600)
+        };
+        let fitted = c.fitted(note, nf, inner_room);
+        c.text_in_box(ix0, ix1, geo.y(572.0), &fitted, nf, theme.accent, DT_CENTER);
+    }
+
+    // 3 Horizontal Selectable Buttons: Restart Now · Restart Later · Discard Changes
+    let (btn_y0, btn_y1) = (602.0f32, 658.0f32);
+    let btn_mid = geo.y((btn_y0 + btn_y1) / 2.0);
+    let gap = 16.0f32;
+    let total_w = (dx1 - 52.0) - (dx0 + 52.0);
+    let btn_w = (total_w - 2.0 * gap) / 3.0;
+    for slot in 0..3usize {
+        let choice_idx = if v.arabic { 2 - slot } else { slot };
+        let bx0 = (dx0 + 52.0) + slot as f32 * (btn_w + gap);
+        let bx1 = bx0 + btn_w;
+        let selected = active.index() == choice_idx;
+        let label = &v.words.restart_modal.buttons[choice_idx];
+        let font = if selected { btn_font_sel } else { btn_font };
+        let fitted = c.fitted(label, font, geo.s(btn_w - 18.0));
+        if selected {
+            c.rect(geo.x(bx0), geo.y(btn_y0), geo.x(bx1), geo.y(btn_y1), theme.tab_active, 1.0, true);
+            c.rect(geo.x(bx0), geo.y(btn_y1 - 3.0), geo.x(bx1), geo.y(btn_y1), theme.accent, 1.0, true);
+            c.text_in_box(geo.x(bx0 + 6.0), geo.x(bx1 - 6.0), btn_mid, &fitted, font, theme.ink, DT_CENTER);
+        } else {
+            c.rect(geo.x(bx0), geo.y(btn_y0), geo.x(bx1), geo.y(btn_y1), (0x1D, 0x20, 0x2D), 1.0, true);
+            c.outline(geo.x(bx0), geo.y(btn_y0), geo.x(bx1), geo.y(btn_y1), line_t, (0xFF, 0xFF, 0xFF), 0.18);
+            c.text_in_box(geo.x(bx0 + 6.0), geo.x(bx1 - 6.0), btn_mid, &fitted, font, (0xDC, 0xE0, 0xEA), DT_CENTER);
+        }
+    }
+
+    // Compact bottom-right modal hints inside the card
+    let hint_mid = geo.y(698.0);
+    let mut hr = geo.x(dx1 - 52.0);
+    hr = foot_button_rockstar(c, geo, theme, hr, hint_mid, &v.words.restart_modal.hint_cancel, 'B', v.pad, v.arabic);
+    hr -= geo.s(28.0);
+    foot_button_rockstar(c, geo, theme, hr, hint_mid, &v.words.restart_modal.hint_confirm, 'A', v.pad, v.arabic);
+}
+
+/// Paints ONLY the sleek translucent GTA V Restart Confirmation Modal directly
+/// over the live game frame (used after closing native `CSettingsScreen`).
+fn paint_restart_modal_standalone(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    let theme = AAA_THEME;
+    let mut c = Canvas::new(w, h, v.chinese, v.arabic)?;
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    // Translucent dark obsidian dim veil over the live game frame (BGRA: RGB #080A10, alpha 165).
+    {
+        let px = c.px();
+        for p in px.chunks_exact_mut(4) {
+            p.copy_from_slice(&[0x10, 0x0A, 0x08, 165]);
+        }
+    }
+    draw_restart_modal(&mut c, geo, theme, v);
+    Some((w, h, c.finish()))
+}
+
+/// Renders the standalone full-viewport 3-tab Rockstar GTA VI Settings screen
+/// (used by Landing Screen `[Y] Settings`), matching GTA VI's native
+/// `Pause -> Settings` aesthetic 1:1 in both English LTR and Arabic RTL:
+/// - Full `w x h` deep obsidian-indigo backdrop (zero top cutout, zero black letterbox bars).
+/// - Crisp `SETTINGS` / `الإعدادات` header + horizontal 3-tab strip (`DISPLAY | PERFORMANCE | GRAPHICS`)
+///   with solid crisp WHITE active pill (`#F4F6FA`) + dark charcoal ink (`#11131E`).
+/// - Silky white-to-slate selected row gradient (`#F6F7FA -> #4A4E5E`) with unified `< Value  i/N  < >` steppers.
+/// - Borderless description panel with uppercase option title + fading warm gold-amber hairline (`#D9A441`).
+/// - Clean bottom footer key hints and integrated GTA V Restart Confirmation Modal.
+fn paint_aaa_standalone(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    let theme = AAA_THEME;
+    let mut c = Canvas::new(w, h, v.chinese, v.arabic)?;
+    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+
+    // Full-viewport deep matte obsidian-indigo gradient backdrop (zero black bars, zero cutout).
+    {
+        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round().clamp(1.0, 255.0) as u8;
+        let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
+        let px = c.px();
+        for y in 0..h as usize {
+            let t = y as f32 / fh;
+            let (l, r) = (mix_rgb(theme.bg_tl, theme.bg_bl, t), mix_rgb(theme.bg_tr, theme.bg_br, t));
+            for x in 0..w as usize {
+                let col = mix_rgb(l, r, x as f32 / fw);
+                let i = (y * w as usize + x) * 4;
+                px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
+            }
+        }
+    }
+
+    let line_t = geo.s(1.5).max(1.0);
+    let title_font = if v.arabic {
+        (ARABIC_FACE, geo.px(34.0), 700)
+    } else {
+        (TITLE_FACE, geo.px(36.0), 700)
+    };
+    let tab_font = if v.arabic {
+        (ARABIC_FACE, geo.px(22.5), 700)
+    } else {
+        (TITLE_FACE, geo.px(26.0), 600)
+    };
+    let heading_font = if v.arabic {
+        (ARABIC_FACE, geo.px(26.0), 700)
+    } else {
+        (HEAD_FACE, geo.px(30.0), 700)
+    };
+    let label_font = if v.arabic {
+        (ARABIC_FACE, geo.px(22.0), 400)
+    } else {
+        (AAA_BODY_FACE, geo.px(22.0), 400)
+    };
+    let label_bold = if v.arabic {
+        (ARABIC_FACE, geo.px(22.5), 600)
+    } else {
+        (AAA_BODY_FACE, geo.px(22.5), 600)
+    };
+    let val_font = if v.arabic {
+        (ARABIC_FACE, geo.px(21.0), 600)
+    } else {
+        (AAA_BODY_FACE, geo.px(21.0), 600)
+    };
+    let count_font = (AAA_BODY_FACE, geo.px(19.5), 500);
+    let desc_title_font = if v.arabic {
+        (ARABIC_FACE, geo.px(29.0), 700)
+    } else {
+        (HEAD_FACE, geo.px(32.0), 700)
+    };
+    let help_font = if v.arabic {
+        (ARABIC_FACE, geo.px(22.0), 400)
+    } else {
+        (AAA_BODY_FACE, geo.px(22.0), 400)
+    };
+    let help_strong = if v.arabic {
+        (ARABIC_FACE, geo.px(22.0), 600)
+    } else {
+        (AAA_BODY_FACE, geo.px(22.0), 600)
+    };
+
+    // Header title: SETTINGS / الإعدادات
+    if v.arabic {
+        c.text_in_box(geo.x(1280.0), geo.x(1886.0), geo.y(44.0), &v.title, title_font, theme.bright, DT_RIGHT);
+    } else {
+        c.text_in_box(geo.x(34.0), geo.x(640.0), geo.y(44.0), &v.title, title_font, theme.bright, DT_LEFT);
+    }
+
+    // Horizontal 3-tab Rockstar strip: [L1]  DISPLAY   PERFORMANCE   GRAPHICS  [R1]
+    if !v.tabs.is_empty() {
+        let active_tab = v.tab.min(v.tabs.len() - 1);
+        let (ty0, ty1) = (geo.y(78.0), geo.y(112.0));
+        let tmid = (ty0 + ty1) / 2.0;
+        let (key_l, key_r) = if v.pad { ("L1", "R1") } else { ("Q", "E") };
+        let (pad_x, gap, slant) = (geo.s(18.0), geo.s(10.0), geo.s(6.0));
+        let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
+        let mut starts = Vec::with_capacity(widths.len());
+        let mut acc = 0.0f32;
+        for wd in &widths {
+            starts.push(acc);
+            acc += wd + gap;
+        }
+        let row_len = (acc - gap).max(0.0);
+
+        let (room0, room1, shift, left_key_x, right_key_x) = if v.arabic {
+            let r1 = geo.x(1838.0);
+            let r0 = (r1 - row_len).max(geo.x(960.0));
+            let room = (r1 - r0).max(1.0);
+            let shown_end = starts[active_tab] + widths[active_tab];
+            let sh = (shown_end - room).max(0.0).min((row_len - room).max(0.0));
+            (r0, r1, sh, r0 - geo.s(30.0), r1 + geo.s(30.0))
+        } else {
+            let r0 = geo.x(76.0);
+            let r1 = geo.x(1020.0);
+            let room = (r1 - r0).max(1.0);
+            let fade = geo.s(48.0);
+            let shown_end = starts[active_tab] + widths[active_tab] + if active_tab + 1 < widths.len() { fade } else { 0.0 };
+            let sh = (shown_end - room).max(0.0).min((row_len - room).max(0.0));
+            let rk = (r0 + row_len.min(room) + geo.s(32.0)).min(r1 + geo.s(32.0));
+            (r0, r1, sh, geo.x(49.0), rk)
+        };
+
+        for (i, name) in v.tabs.iter().enumerate() {
+            let x0 = room0 + starts[i] - shift;
+            let x1 = x0 + widths[i];
+            if x1 <= room0 - slant || x0 >= room1 + slant {
+                continue;
+            }
+            let active = i == active_tab;
+            let hh = ty1 - ty0;
+            if active {
+                c.shape((x0 - slant, ty0, x1 + slant, ty1), theme.tab_active, 1.0, true, |px, py| {
+                    let off = slant * ((py - ty0) / hh - 0.5);
+                    (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
+                });
+            }
+            c.text_in_box(
+                x0,
+                x1,
+                tmid,
+                name,
+                tab_font,
+                if active { theme.ink } else { (0xC8, 0xCD, 0xD8) },
+                DT_CENTER,
+            );
+        }
+
+        let kf = (HEAD_FACE, geo.px(18.5), 700);
+        for (kname, kx) in [(key_l, left_key_x), (key_r, right_key_x)] {
+            let kw = c.width(kname, kf);
+            let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
+            c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, theme.bright, 1.0, true);
+            c.text_centered_ltr(kx - bw / 2.0, kx + bw / 2.0, tmid, kname, kf, theme.ink);
+        }
+    }
+
+    // Two-column Rockstar layout (mirrored cleanly for Arabic RTL vs English LTR).
+    let (lx0, lx1, scroll_x0, scroll_x1, hx0, hx1): (f32, f32, f32, f32, f32, f32) = if v.arabic {
+        (952.0, 1886.0, 936.0, 942.0, 56.0, 784.0)
+    } else {
+        (34.0, 968.0, 978.0, 984.0, 1136.0, 1864.0)
+    };
+
+    let (top, bottom) = (LIST_TOP, LIST_BOTTOM);
+    let ys = &v.layout.bounds;
+    let scroll = v.layout.scroll;
+    let content_end = ys.last().map_or(top, |&(_, end)| end);
+    let yes_no = if v.arabic { ("تشغيل", "إيقاف") } else { ("On", "Off") };
+
+    let mut counter = (0usize, 0usize);
+    for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
+        if matches!(l, Line::Row { .. }) {
+            counter.1 += 1;
+            if i == v.picked {
+                counter.0 = counter.1;
+            }
+        }
+        let (y0, y1) = (y0 - scroll, y1 - scroll);
+        if y0 < top - 0.5 || y1 > bottom + 0.5 {
+            continue;
+        }
+        if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
+            continue;
+        }
+        let mid = geo.y((y0 + y1) / 2.0);
+        match l {
+            Line::Heading(title) => {
+                if v.arabic {
+                    c.text_in_box(geo.x(lx0), geo.x(lx1 - 4.0), geo.y(y0 + 34.0), title, heading_font, theme.bright, DT_RIGHT);
+                } else {
+                    c.text_in_box(geo.x(lx0 + 2.0), geo.x(lx1), geo.y(y0 + 34.0), title, heading_font, theme.bright, DT_LEFT);
+                }
+            }
+            Line::Row { label, value, values, control, dim, pending } => {
+                let picked = i == v.picked;
+                let row_font = if picked { label_bold } else { label_font };
+                let label_ink = if picked { theme.ink } else if *dim { theme.dim } else { theme.text };
+                let val_ink = if picked { theme.ink } else if *dim { theme.dim } else { (0xD4, 0xD9, 0xE4) };
+                let ratio_ink = if picked { (0x1E, 0x21, 0x2E) } else { (0x98, 0xA0, 0xB4) };
+                let chev_ink = if picked { (0xEA, 0xEE, 0xF5) } else if *dim { theme.dim } else { (0xB8, 0xC0, 0xD0) };
+                let dot_ink = if picked { (0xC4, 0x8A, 0x22) } else { theme.accent };
+
+                if picked {
+                    c.rockstar_row_gradient(
+                        geo.x(lx0),
+                        geo.y(y0 + 2.0),
+                        geo.x(lx1),
+                        geo.y(y1 - 2.0),
+                        theme.row_hi,
+                        theme.row_lo,
+                        v.arabic,
+                    );
+                    c.outline(
+                        geo.x(lx0),
+                        geo.y(y0 + 2.0),
+                        geo.x(lx1),
+                        geo.y(y1 - 2.0),
+                        geo.s(1.2).max(1.0),
+                        (0xFF, 0xFF, 0xFF),
+                        0.28,
+                    );
+                } else {
+                    c.rect(
+                        geo.x(lx0),
+                        geo.y(y1) - line_t,
+                        geo.x(lx1),
+                        geo.y(y1),
+                        (0xFF, 0xFF, 0xFF),
+                        theme.divider_alpha,
+                        false,
+                    );
+                }
+
+                let chevron_h = geo.s(14.0);
+                if v.arabic {
+                    // RTL row: label on right, value + ratio + chevrons on left.
+                    if *pending {
+                        c.disc(geo.x(lx1 - 10.0), mid, geo.s(3.5), dot_ink);
+                    }
+                    let lbl = c.fitted(label, row_font, geo.s(492.0));
+                    c.text_in_box(geo.x(1364.0), geo.x(lx1 - 20.0), mid, &lbl, row_font, label_ink, DT_RIGHT);
+                    match *control {
+                        Control::Switch(on) => {
+                            let (sx, wd, ht) = (geo.x(lx0 + 20.0), geo.s(54.0), geo.s(26.0));
+                            let track = if on {
+                                if picked { theme.ink } else { theme.accent }
+                            } else if picked {
+                                theme.switch_off_picked
+                            } else {
+                                theme.switch_off
+                            };
+                            c.capsule(sx, mid - ht / 2.0, wd, ht, track);
+                            let r = ht / 2.0 - geo.s(3.0);
+                            let cx = if on { sx + wd - ht / 2.0 } else { sx + ht / 2.0 };
+                            c.disc(cx, mid, r, theme.bright);
+                            c.text_in_box(sx + wd + geo.s(14.0), geo.x(1354.0), mid, if on { yes_no.0 } else { yes_no.1 }, val_font, val_ink, DT_LEFT);
+                        }
+                        Control::Choice => {
+                            let has_many = values.len() > 1;
+                            if has_many {
+                                c.chevron(geo.x(lx0 + 24.0), mid, chevron_h, false, chev_ink);
+                                c.chevron(geo.x(lx0 + 60.0), mid, chevron_h, true, chev_ink);
+                            }
+                            if let (Some(idx), true) = (values.iter().position(|x| x == value), has_many) {
+                                let ratio = format!("{} / {}", idx + 1, values.len());
+                                c.text_centered_ltr(geo.x(lx0 + 80.0), geo.x(lx0 + 162.0), mid, &ratio, count_font, ratio_ink);
+                                let shown = c.fitted(value, val_font, geo.s(1356.0 - (lx0 + 170.0)));
+                                c.text_in_box(geo.x(lx0 + 170.0), geo.x(1356.0), mid, &shown, val_font, val_ink, DT_LEFT);
+                            } else {
+                                let shown = c.fitted(value, val_font, geo.s(1356.0 - (lx0 + 24.0)));
+                                c.text_in_box(geo.x(lx0 + 24.0), geo.x(1356.0), mid, &shown, val_font, val_ink, DT_LEFT);
+                            }
+                        }
+                    }
+                } else {
+                    // LTR row: label on left, value + index `3 / 7` + `< >` on right (matching GTA VI 1:1).
+                    if *pending {
+                        c.disc(geo.x(lx0 + 10.0), mid, geo.s(3.5), dot_ink);
+                    }
+                    let lbl = c.fitted(label, row_font, geo.s(492.0));
+                    c.text_in_box(geo.x(lx0 + 20.0), geo.x(556.0), mid, &lbl, row_font, label_ink, DT_LEFT);
+                    match *control {
+                        Control::Switch(on) => {
+                            let (wd, ht) = (geo.s(54.0), geo.s(26.0));
+                            let sx = geo.x(lx1 - 20.0) - wd;
+                            let track = if on {
+                                if picked { theme.ink } else { theme.accent }
+                            } else if picked {
+                                theme.switch_off_picked
+                            } else {
+                                theme.switch_off
+                            };
+                            c.capsule(sx, mid - ht / 2.0, wd, ht, track);
+                            let r = ht / 2.0 - geo.s(3.0);
+                            let cx = if on { sx + wd - ht / 2.0 } else { sx + ht / 2.0 };
+                            c.disc(cx, mid, r, theme.bright);
+                            c.text_in_box(geo.x(564.0), sx - geo.s(14.0), mid, if on { yes_no.0 } else { yes_no.1 }, val_font, val_ink, DT_RIGHT);
+                        }
+                        Control::Choice => {
+                            let has_many = values.len() > 1;
+                            if has_many {
+                                c.chevron(geo.x(lx1 - 60.0), mid, chevron_h, false, chev_ink);
+                                c.chevron(geo.x(lx1 - 24.0), mid, chevron_h, true, chev_ink);
+                            }
+                            if let (Some(idx), true) = (values.iter().position(|x| x == value), has_many) {
+                                let ratio = format!("{} / {}", idx + 1, values.len());
+                                c.text_centered_ltr(geo.x(lx1 - 162.0), geo.x(lx1 - 80.0), mid, &ratio, count_font, ratio_ink);
+                                let shown = c.fitted(value, val_font, geo.s((lx1 - 170.0) - 560.0));
+                                c.text_in_box(geo.x(560.0), geo.x(lx1 - 170.0), mid, &shown, val_font, val_ink, DT_RIGHT);
+                            } else {
+                                let shown = c.fitted(value, val_font, geo.s((lx1 - 24.0) - 560.0));
+                                c.text_in_box(geo.x(560.0), geo.x(lx1 - 24.0), mid, &shown, val_font, val_ink, DT_RIGHT);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle row index counter neatly under the list
+    if counter.0 > 0 {
+        let cf = (AAA_BODY_FACE, geo.px(20.0), 600);
+        let count_text = format!("{} / {}", counter.0, counter.1);
+        let cw = c.width(&count_text, cf) + geo.s(10.0);
+        let cy = geo.y(886.0);
+        if v.arabic {
+            c.text_centered_ltr(geo.x(lx1) - cw, geo.x(lx1), cy, &count_text, cf, theme.dim);
+        } else {
+            c.text_centered_ltr(geo.x(lx0), geo.x(lx0) + cw, cy, &count_text, cf, theme.dim);
+        }
+    }
+
+    // Clean scrollbar alongside list when overflowing
+    let total = content_end - top;
+    if total > bottom - top + 0.5 {
+        c.rect(geo.x(scroll_x0), geo.y(top), geo.x(scroll_x1), geo.y(bottom), (0xFF, 0xFF, 0xFF), 0.08, true);
+        let shown = (bottom - top) / total;
+        let t0 = top + (bottom - top) * (scroll / total);
+        let t1 = (t0 + (bottom - top) * shown).min(bottom);
+        c.rect(geo.x(scroll_x0), geo.y(t0), geo.x(scroll_x1), geo.y(t1), theme.bright, 0.55, true);
+    }
+
+    // Borderless Rockstar Description Panel (ZERO boxed rectangle!)
+    let align = if v.arabic { DT_RIGHT } else { DT_LEFT };
+    let desc_room = geo.s(hx1 - hx0);
+    let mut hy = top + 34.0;
+    c.text_in_box(geo.x(hx0), geo.x(hx1), geo.y(hy), &v.help_title, desc_title_font, theme.bright, align);
+    let gold_y = top + 66.0;
+    if v.arabic {
+        c.hairline_fade(geo.x(hx0), geo.y(gold_y), geo.x(hx1), geo.y(gold_y) + geo.s(2.0).max(1.0), theme.accent, 0.08, 0.92);
+    } else {
+        c.hairline_fade(geo.x(hx0), geo.y(gold_y), geo.x(hx1), geo.y(gold_y) + geo.s(2.0).max(1.0), theme.accent, 0.92, 0.08);
+    }
+    hy = top + 104.0;
+    let step = 36.0f32;
+    for l in c.wrap(&v.help_text, help_font, desc_room) {
+        if hy > 860.0 {
+            break;
+        }
+        c.text_in_box(geo.x(hx0), geo.x(hx1), geo.y(hy), &l, help_font, (0xD4, 0xD8, 0xE3), align);
+        hy += step;
+    }
+
+    // Show inline dropdown choices ONLY while actively choosing with Enter/A so normal
+    // browsing stays clean and uncluttered like GTA VI's native right-hand description pane.
+    if v.choosing.is_some() && v.options.len() > 1 && hy < 820.0 {
+        hy += 18.0;
+        c.text_in_box(geo.x(hx0), geo.x(hx1), geo.y(hy), &v.words.options, help_strong, theme.accent, align);
+        hy += 38.0;
+        for (n, (o, current)) in v.options.iter().enumerate() {
+            if hy > 860.0 {
+                break;
+            }
+            if v.choosing == Some(n) {
+                c.rect(geo.x(hx0), geo.y(hy - 18.0), geo.x(hx1), geo.y(hy + 18.0), (0xFF, 0xFF, 0xFF), 0.14, true);
+                if v.arabic {
+                    c.rect(geo.x(hx1 - 4.0), geo.y(hy - 18.0), geo.x(hx1), geo.y(hy + 18.0), theme.accent, 1.0, true);
+                } else {
+                    c.rect(geo.x(hx0), geo.y(hy - 18.0), geo.x(hx0 + 4.0), geo.y(hy + 18.0), theme.accent, 1.0, true);
+                }
+            }
+            let (ox0, ox1) = if v.arabic { (hx0, hx1 - 16.0) } else { (hx0 + 16.0, hx1) };
+            let text_line = if *current { format!("•  {o}") } else { o.clone() };
+            c.text_in_box(
+                geo.x(ox0),
+                geo.x(ox1),
+                geo.y(hy),
+                &text_line,
+                if *current { help_strong } else { help_font },
+                if *current { theme.accent } else { theme.text },
+                align,
+            );
+            hy += 36.0;
+        }
+    }
+
+    // Subtle restart / immediate apply status badge below description
+    if !v.notes.is_empty() && hy < 890.0 {
+        hy += 18.0;
+        let note_font = if v.arabic {
+            (ARABIC_FACE, geo.px(20.0), 600)
+        } else {
+            (AAA_BODY_FACE, geo.px(19.5), 600)
+        };
+        for note in &v.notes {
+            let clean = note.replace('\t', "  ").trim().to_owned();
+            let is_live_note = clean == "Applies immediately" || clean == "يُطبَّق فوراً";
+            let ink = if is_live_note { (0x8E, 0xAC, 0x9E) } else { theme.accent };
+            for l in c.wrap(&clean, note_font, desc_room) {
+                if hy > 910.0 {
+                    break;
+                }
+                c.text_in_box(geo.x(hx0), geo.x(hx1), geo.y(hy), &l, note_font, ink, align);
+                hy += 30.0;
+            }
+        }
+    }
+
+    // Clean bottom Rockstar footer bar
+    c.rect(geo.x(34.0), geo.y(956.0), geo.x(1886.0), geo.y(956.0) + line_t, (0xFF, 0xFF, 0xFF), 0.08, false);
+    let foot_mid = geo.y(1018.0);
+    let mut right = geo.x(1886.0);
+    for (word, key) in v.words.buttons.iter().rev() {
+        // Keep the bottom bar clean and uncluttered: show Select only while choosing.
+        if *key == 'A' && v.choosing.is_none() {
+            continue;
+        }
+        right = foot_button_rockstar(&mut c, geo, theme, right, foot_mid, word, *key, v.pad, v.arabic);
+        right -= geo.s(30.0);
+    }
+    if let Some(note) = &v.foot_note {
+        let nf = if v.arabic {
+            (ARABIC_FACE, geo.px(20.0), 600)
+        } else {
+            (AAA_BODY_FACE, geo.px(20.0), 600)
+        };
+        let room = (right - geo.x(34.0)).max(geo.s(200.0));
+        let fitted = c.fitted(note, nf, room);
+        c.text_in_box(geo.x(34.0), right, foot_mid, &fitted, nf, theme.accent, if v.arabic { DT_RIGHT } else { DT_LEFT });
+    }
+
+    // Tab reset confirmation modal
+    if v.ask_reset {
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x06, 0x07, 0x0C), 0.78, true);
+        let (dx0, dy0, dx1, dy1) = (530.0f32, 370.0f32, 1390.0f32, 690.0f32);
+        c.rect(geo.x(dx0), geo.y(dy0), geo.x(dx1), geo.y(dy1), (0x12, 0x14, 0x1F), 0.98, true);
+        c.outline(geo.x(dx0), geo.y(dy0), geo.x(dx1), geo.y(dy1), line_t, (0xFF, 0xFF, 0xFF), 0.14);
+        c.rect(geo.x(dx0), geo.y(dy0), geo.x(dx1), geo.y(dy0 + 3.0), theme.accent, 0.95, true);
+        let (mx0, mx1) = (geo.x(dx0 + 52.0), geo.x(dx1 - 52.0));
+        let modal_title = if v.arabic {
+            (ARABIC_FACE, geo.px(32.0), 700)
+        } else {
+            (TITLE_FACE, geo.px(36.0), 700)
+        };
+        c.text_in_box(mx0, mx1, geo.y(432.0), &v.words.reset_title, modal_title, theme.bright, DT_CENTER);
+        c.hairline_center_fade(
+            geo.x(dx0 + 64.0),
+            geo.y(468.0),
+            geo.x(dx1 - 64.0),
+            geo.y(468.0) + geo.s(2.0).max(1.0),
+            theme.accent,
+            0.10,
+            0.90,
+        );
+        let mut ty = 516.0f32;
+        for l in c.wrap(&v.words.reset_text, help_font, mx1 - mx0) {
+            c.text_in_box(mx0, mx1, geo.y(ty), &l, help_font, (0xD4, 0xD8, 0xE3), DT_CENTER);
+            ty += 34.0;
+        }
+        let mut rgt = geo.x(dx1 - 52.0);
+        rgt = foot_button_rockstar(&mut c, geo, theme, rgt, geo.y(644.0), &v.words.no, 'B', v.pad, v.arabic);
+        rgt -= geo.s(30.0);
+        foot_button_rockstar(&mut c, geo, theme, rgt, geo.y(644.0), &v.words.yes, 'A', v.pad, v.arabic);
+    }
+
+    // Classic GTA V PC Restart Confirmation Modal dimmed cleanly over the settings panel
+    if v.restart_confirm.is_some() {
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x06, 0x07, 0x0C), 0.72, true);
+        draw_restart_modal(&mut c, geo, theme, v);
+    }
+
+    Some((w, h, c.finish()))
 }
 
 /// The picture of `v` for an output `w` x `h`.
@@ -2940,10 +4008,16 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
+    if v.restart_modal_only {
+        return paint_restart_modal_standalone(v, w, h);
+    }
     if v.in_tab {
         return paint_in_tab(v, w, h);
     }
-    let theme = if v.aaa_theme { AAA_THEME } else { DEBUG_THEME };
+    if v.aaa_theme {
+        return paint_aaa_standalone(v, w, h);
+    }
+    let theme = DEBUG_THEME;
     let mut c = Canvas::new(w, h, v.chinese, v.arabic)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
@@ -2970,7 +4044,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), if v.aaa_theme { theme.accent } else { theme.text });
+    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), theme.text);
     // Tab bar: each tab a slanted pill, active tab solid with dark ink.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
@@ -3075,7 +4149,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, if v.aaa_theme { theme.accent } else { theme.text }),
+            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, theme.text),
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
                 let ink = if picked { theme.ink } else if *dim { theme.dim } else { theme.text };
@@ -3197,6 +4271,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         right -= geo.s(36.0);
         foot_button(&mut c, geo, theme, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
     }
+    if v.restart_confirm.is_some() {
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x06, 0x07, 0x0C), 0.72, true);
+        draw_restart_modal(&mut c, geo, AAA_THEME, v);
+    }
     Some((w, h, c.finish()))
 }
 
@@ -3274,7 +4352,9 @@ mod tests {
             arabic: false,
             aaa_theme: true,
             in_tab: false,
-            title: "GRAPHICS".into(),
+            restart_modal_only: false,
+            restart_confirm: None,
+            title: "SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines,
@@ -3296,6 +4376,7 @@ mod tests {
                 reset_text: "text".into(),
                 yes: "YES".into(),
                 no: "NO".into(),
+                restart_modal: restart_modal_words(false),
             },
         }
     }
@@ -3383,8 +4464,8 @@ mod tests {
         let mut v = sample(false);
         (v.tab, v.see) = (0, 80);
         let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
-        // Inside the first tab, left of its name: solid Warm Gold (#E5A93C) on AAA theme.
-        assert_eq!(px[(80 * w + 84) as usize], [0xE5, 0xA9, 0x3C, 255]);
+        // Inside the first tab, left of its name: solid Rockstar White pill (#F4F6FA) on AAA theme.
+        assert_eq!(px[(80 * w + 84) as usize], [0xF4, 0xF6, 0xFA, 255]);
     }
 
     #[test]
@@ -3405,8 +4486,9 @@ mod tests {
         };
 
         let amd_tabs = tabs_for(&state, false, Vendor::Amd);
-        assert_eq!(amd_tabs.len(), 1, "AAA Graphics menu is one Rockstar-style scrollable list (no duplicate sub-tabs)");
-        assert_eq!(amd_tabs[0].sections.len(), 3, "AAA Graphics list has 3 clean inline sections");
+        assert_eq!(amd_tabs.len(), 3, "AAA mode has 3 native Rockstar tabs: Display, Performance, Graphics");
+        let amd_tab_names: Vec<&str> = amd_tabs.iter().map(|t| t.name).collect();
+        assert_eq!(amd_tab_names, vec!["Display", "Performance", "Graphics"]);
         let collect_keys = |tabs: &[Tab]| -> Vec<&'static str> {
             tabs.iter()
                 .flat_map(|t| t.sections.iter())
@@ -3433,9 +4515,10 @@ mod tests {
         assert!(amd_keys.contains(&"ray_reconstruction"));
         assert!(amd_keys.contains(&"display_mode"));
         assert!(amd_keys.contains(&"*recommend"));
+        assert!(amd_keys.contains(&"vrs_enabled"));
 
         let nv_tabs = tabs_for(&state, false, Vendor::Nvidia);
-        assert_eq!(nv_tabs.len(), 1);
+        assert_eq!(nv_tabs.len(), 3);
         let nv_keys = collect_keys(&nv_tabs);
         assert!(nv_keys.contains(&"reflex"), "NVIDIA shows Reflex");
         assert!(!nv_keys.contains(&"antilag2"), "NVIDIA hides AMD Anti-Lag 2");
@@ -3463,20 +4546,24 @@ mod tests {
             assert!(!amd_keys.contains(&forbidden), "AAA menu leaked forbidden item: {forbidden}");
             assert!(!nv_keys.contains(&forbidden), "AAA menu leaked forbidden item: {forbidden}");
         }
-        // Every AAA key listed must resolve cleanly AND have explicit Arabic + English copy.
-        for (sec, keys) in AAA_GRAPHICS_SECTIONS {
-            assert_ne!(aaa_section_title(sec, true), *sec, "missing Arabic heading for {sec}");
-            for &k in *keys {
-                let copy_key = k.strip_prefix('+').unwrap_or(k);
-                assert!(aaa_option_copy(copy_key, true).is_some(), "missing Arabic copy for {copy_key}");
-                assert!(aaa_option_copy(copy_key, false).is_some(), "missing English copy for {copy_key}");
-                if k == "*recommend" || k == "+display_mode" {
-                    continue;
+        // Every AAA tab, section, and key listed must resolve cleanly AND have explicit Arabic + English copy.
+        for (tab_name, sections) in AAA_TABS {
+            assert_ne!(aaa_tab_title(tab_name, true), *tab_name, "missing Arabic tab title for {tab_name}");
+            assert_ne!(aaa_tab_title(tab_name, false), *tab_name, "missing uppercase English tab title for {tab_name}");
+            for (sec, keys) in *sections {
+                assert_ne!(aaa_section_title(sec, true), *sec, "missing Arabic heading for {sec}");
+                for &k in *keys {
+                    let copy_key = k.strip_prefix('+').unwrap_or(k);
+                    assert!(aaa_option_copy(copy_key, true).is_some(), "missing Arabic copy for {copy_key}");
+                    assert!(aaa_option_copy(copy_key, false).is_some(), "missing English copy for {copy_key}");
+                    if k == "*recommend" || k == "+display_mode" {
+                        continue;
+                    }
+                    assert!(
+                        SETTINGS.iter().any(|s| s.key == k),
+                        "AAA_TABS key {k} missing from SETTINGS"
+                    );
                 }
-                assert!(
-                    SETTINGS.iter().any(|s| s.key == k),
-                    "AAA_GRAPHICS_SECTIONS key {k} missing from SETTINGS"
-                );
             }
         }
     }
@@ -3529,6 +4616,7 @@ mod tests {
     #[test]
     fn arabic_in_tab_menu_has_zero_jargon_transparent_top_and_opaque_body() {
         use crate::settings::{Opt, SETTINGS, file};
+        let _held = crate::settings::test_globals();
         struct ResetLang;
         impl Drop for ResetLang {
             fn drop(&mut self) {
@@ -3559,14 +4647,15 @@ mod tests {
         };
         state.menu.in_tab = true;
         state.menu.look.pad = true;
-        // Pick "وضع تحسين الدقة" or "إعادة بناء الأشعة" so the preview showcases rich Arabic options.
-        // Move cursor to row 12 (upscaler_mode) for a rich multi-choice preview!
-        state.menu.look.row = vec![12];
+        // Pick Tab 1 ("الأداء") row 1 (`upscaler_mode`) for a rich multi-choice Arabic preview.
+        state.menu.look.tab = 1;
+        state.menu.look.row = vec![0, 1, 0];
 
         let v = view(&mut state);
         assert!(v.in_tab);
         assert!(v.arabic);
-        assert_eq!(v.tabs.len(), 1);
+        assert_eq!(v.tabs.len(), 3);
+        assert_eq!(v.tabs, vec!["الشاشة", "الأداء", "الرسوميات"]);
 
         // Verify ZERO emulator jargon anywhere in labels, values, choices, or notes.
         let check_clean = |s: &str| {
@@ -3617,6 +4706,7 @@ mod tests {
     #[test]
     fn arabic_aaa_env_locked_option_note_never_leaks_env_var_or_english() {
         use crate::settings::{Opt, SETTINGS, file};
+        let _held = crate::settings::test_globals();
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -3724,6 +4814,303 @@ mod tests {
         std::fs::write(&ini, "[General]\nEnabled = 1\n").unwrap();
         assert!(arabic_vice_dll_active(&dll), "Enabled = 1 in ArabicVice.ini must keep Arabic active");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn aaa_standalone_has_three_rockstar_tabs_and_switches_cleanly() {
+        use crate::settings::{Opt, SETTINGS, file};
+        let _held = crate::settings::test_globals();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_arabic_override_for_test(None);
+                menu::set_f10_debug_override_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        menu::set_f10_debug_override_for_test(Some(false));
+        set_arabic_override_for_test(Some(false));
+
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        state.menu.open = true;
+        state.menu.in_tab = false;
+
+        let v0 = view(&mut state);
+        assert!(!v0.in_tab, "Landing Settings must NOT use in-tab cutout mode");
+        assert!(v0.aaa_theme);
+        assert_eq!(v0.see, 8);
+        assert_eq!(v0.title, "SETTINGS");
+        assert_eq!(v0.tabs, vec!["DISPLAY", "PERFORMANCE", "GRAPHICS"]);
+        assert_eq!(v0.tab, 0);
+
+        act_on(&mut state, NEXT_PAGE);
+        assert_eq!(view(&mut state).tab, 1);
+        act_on(&mut state, NEXT_PAGE);
+        assert_eq!(view(&mut state).tab, 2);
+        act_on(&mut state, NEXT_PAGE);
+        assert_eq!(view(&mut state).tab, 0);
+        act_on(&mut state, PREV_PAGE);
+        assert_eq!(view(&mut state).tab, 2);
+
+        set_arabic_override_for_test(Some(true));
+        let ar = view(&mut state);
+        assert!(ar.arabic);
+        assert_eq!(ar.title, "الإعدادات");
+        assert_eq!(ar.tabs, vec!["الشاشة", "الأداء", "الرسوميات"]);
+    }
+
+    #[test]
+    fn aaa_standalone_paints_full_viewport_without_top_cutout_in_en_ar_and_ultrawide() {
+        use crate::settings::{Opt, SETTINGS, file};
+        let _held = crate::settings::test_globals();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_arabic_override_for_test(None);
+                menu::set_f10_debug_override_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        menu::set_f10_debug_override_for_test(Some(false));
+
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        state.menu.open = true;
+        state.menu.in_tab = false;
+        state.menu.look.pad = true;
+
+        for (ar, w_req, h_req) in [(false, 1920u32, 1080u32), (true, 1920, 1080), (false, 3440, 1440)] {
+            set_arabic_override_for_test(Some(ar));
+            let v = view(&mut state);
+            assert!(!v.in_tab);
+            let (w, h, px) = paint(&v, w_req, h_req).expect("painted standalone Rockstar AAA view");
+            assert_eq!((w, h), (w_req, h_req));
+            // Top bar area MUST be painted (alpha >= 235, zero transparent top cutout).
+            assert!(px[(12 * w + 12) as usize][3] >= 235, "top-left corner must not be transparent");
+            assert!(px[(12 * w + w - 12) as usize][3] >= 235, "top-right corner must not be transparent");
+            // Active tab pill renders solid crisp Rockstar white (#F4F6FA).
+            assert!(px.contains(&[0xF4, 0xF6, 0xFA, 255]), "missing crisp white active tab pill");
+        }
+    }
+
+    #[test]
+    fn standalone_restart_modal_paints_translucent_veil_and_localized_buttons_in_en_and_ar() {
+        use crate::settings::file;
+        let _held = crate::settings::test_globals();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_arabic_override_for_test(None);
+                menu::set_f10_debug_override_for_test(None);
+            }
+        }
+        let _reset = Reset;
+        menu::set_f10_debug_override_for_test(Some(false));
+
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Default::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+        state.menu.open = true;
+        state.menu.restart_modal_only = true;
+        state.menu.look.restart_confirm = Some(RestartChoice::RestartNow);
+
+        // English strings + translucent veil around centered solid dialog card.
+        set_arabic_override_for_test(Some(false));
+        let v_en = view(&mut state);
+        assert!(v_en.restart_modal_only);
+        assert_eq!(v_en.words.restart_modal.title, "RESTART REQUIRED");
+        assert_eq!(
+            v_en.words.restart_modal.body,
+            "Changes will take effect after restarting the game. Restart now?"
+        );
+        assert_eq!(
+            v_en.words.restart_modal.buttons,
+            ["Restart Now", "Restart Later", "Discard Changes"]
+        );
+        let (w, h, px) = paint(&v_en, 1920, 1080).expect("painted standalone EN restart modal");
+        assert_eq!(px[(10 * w + 10) as usize], [0x08, 0x0A, 0x10, 165]);
+        assert!(px[((h / 2) * w + (w / 2)) as usize][3] >= 250, "modal card center must be solid");
+
+        // Arabic RTL strings + painting verification.
+        set_arabic_override_for_test(Some(true));
+        let v_ar = view(&mut state);
+        assert!(v_ar.arabic);
+        assert_eq!(v_ar.words.restart_modal.title, "يلزم إعادة التشغيل");
+        assert_eq!(
+            v_ar.words.restart_modal.body,
+            "ستُطبَّق التغييرات بعد إعادة تشغيل اللعبة. هل تريد إعادة التشغيل الآن؟"
+        );
+        assert_eq!(
+            v_ar.words.restart_modal.buttons,
+            ["إعادة التشغيل الآن", "لاحقاً", "تجاهل التغييرات"]
+        );
+        let (w_ar, h_ar, px_ar) = paint(&v_ar, 1920, 1080).expect("painted standalone AR restart modal");
+        assert_eq!(px_ar[(10 * w_ar + 10) as usize], [0x08, 0x0A, 0x10, 165]);
+        assert!(px_ar[((h_ar / 2) * w_ar + (w_ar / 2)) as usize][3] >= 250);
+    }
+
+    #[test]
+    fn restart_modal_triggers_only_for_modified_start_settings_and_handles_all_three_actions() {
+        use crate::settings::{Opt, SETTINGS, file};
+        let _held = crate::settings::test_globals();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_arabic_override_for_test(None);
+                menu::set_f10_debug_override_for_test(None);
+                set_restart_test_hook(0);
+            }
+        }
+        let _reset = Reset;
+        menu::set_f10_debug_override_for_test(Some(false));
+        set_arabic_override_for_test(Some(false));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "larp_restart_modal_look_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let ini_path = temp_dir.join("settings.ini");
+        std::fs::write(&ini_path, "resolution = 1920x1080\ngamma = 15\n").unwrap();
+
+        let make_state = |ini: &std::path::Path| -> (State, usize, usize) {
+            let text = std::fs::read_to_string(ini).unwrap_or_default();
+            let parsed = file::File::parse(&text);
+            let mut opts: Vec<Opt> = SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect();
+            let res_idx = opts.iter().position(|o| o.def.key == "resolution").unwrap();
+            let gamma_idx = opts.iter().position(|o| o.def.key == "gamma").unwrap();
+            let p1080 = opts[res_idx].def.choices.iter().position(|c| c.text == "1920x1080");
+            let g15 = opts[gamma_idx].def.choices.iter().position(|c| c.text == "15");
+            opts[res_idx].wanted = p1080;
+            opts[res_idx].running = p1080;
+            opts[gamma_idx].wanted = g15;
+            opts[gamma_idx].running = g15;
+            let mut s = State {
+                path: ini.to_path_buf(),
+                file: parsed,
+                opts,
+                menu: Default::default(),
+                manager: None,
+                live: true,
+                applied: true,
+            };
+            s.menu.open = true;
+            menu::snapshot_restart_settings(&mut s);
+            (s, res_idx, gamma_idx)
+        };
+
+        // 1. Modifying ONLY a `When::Now` option (`gamma`) does NOT trigger the restart modal.
+        let (mut s, _, gamma_idx) = make_state(&ini_path);
+        let g20 = s.opts[gamma_idx].def.choices.iter().position(|c| c.text == "20");
+        menu::change(&mut s, gamma_idx, g20);
+        assert!(!menu::has_pending_restart_changes_in(&s));
+        act_on(&mut s, BACK);
+        assert!(s.menu.look.restart_confirm.is_none());
+        assert!(!s.menu.open);
+
+        // 2. Modifying a `When::Start` option (`resolution`) and reverting it back does NOT trigger modal.
+        std::fs::write(&ini_path, "resolution = 1920x1080\ngamma = 15\n").unwrap();
+        let (mut s, res_idx, _) = make_state(&ini_path);
+        let orig_res = s.opts[res_idx].wanted;
+        let p4k = s.opts[res_idx].def.choices.iter().position(|c| c.text == "3840x2160");
+        menu::change(&mut s, res_idx, p4k);
+        assert!(menu::has_pending_restart_changes_in(&s));
+        menu::change(&mut s, res_idx, orig_res);
+        assert!(!menu::has_pending_restart_changes_in(&s));
+        act_on(&mut s, BACK);
+        assert!(s.menu.look.restart_confirm.is_none());
+        assert!(!s.menu.open);
+
+        // 3. Modifying `resolution` + `gamma`, then choosing `Discard Changes` reverts ONLY `resolution`!
+        std::fs::write(&ini_path, "resolution = 1920x1080\ngamma = 15\n").unwrap();
+        let (mut s, res_idx, gamma_idx) = make_state(&ini_path);
+        let orig_res = s.opts[res_idx].wanted;
+        let p4k = s.opts[res_idx].def.choices.iter().position(|c| c.text == "3840x2160");
+        let g20 = s.opts[gamma_idx].def.choices.iter().position(|c| c.text == "20");
+        menu::change(&mut s, res_idx, p4k);
+        menu::change(&mut s, gamma_idx, g20);
+        act_on(&mut s, BACK);
+        assert_eq!(s.menu.look.restart_confirm, Some(RestartChoice::RestartNow));
+        assert!(s.menu.open);
+        // Navigate LTR: RestartNow -> RestartLater -> DiscardChanges
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.look.restart_confirm, Some(RestartChoice::RestartLater));
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.look.restart_confirm, Some(RestartChoice::DiscardChanges));
+        act_on(&mut s, CONFIRM);
+        assert!(!s.menu.open);
+        assert!(s.menu.look.restart_confirm.is_none());
+        assert_eq!(s.opts[res_idx].wanted, orig_res, "Discard Changes must restore resolution");
+        assert_eq!(s.opts[gamma_idx].wanted, g20, "Discard Changes must preserve live When::Now edits");
+        let disk = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(disk.contains("resolution = 1920x1080"), "disk settings.ini must revert resolution: {disk}");
+        assert!(disk.contains("gamma = 20"), "disk settings.ini must keep gamma: {disk}");
+
+        // 4. Choosing `Restart Later` keeps the new `resolution` saved and closes cleanly.
+        std::fs::write(&ini_path, "resolution = 1920x1080\ngamma = 15\n").unwrap();
+        let (mut s, res_idx, _) = make_state(&ini_path);
+        let p4k = s.opts[res_idx].def.choices.iter().position(|c| c.text == "3840x2160");
+        menu::change(&mut s, res_idx, p4k);
+        act_on(&mut s, BACK);
+        assert_eq!(s.menu.look.restart_confirm, Some(RestartChoice::RestartNow));
+        // Arabic RTL mirrors LEFT/RIGHT naturally (LEFT advances RestartNow -> RestartLater).
+        set_arabic_override_for_test(Some(true));
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.look.restart_confirm, Some(RestartChoice::RestartLater));
+        act_on(&mut s, CONFIRM);
+        assert!(!s.menu.open);
+        assert_eq!(s.opts[res_idx].wanted, p4k);
+        let disk = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(disk.contains("resolution = 3840x2160"), "Restart Later keeps new resolution: {disk}");
+
+        // 5. Choosing `Restart Now` invokes restart; failure reports note without soft-lock, success closes cleanly.
+        set_arabic_override_for_test(Some(false));
+        std::fs::write(&ini_path, "resolution = 1920x1080\ngamma = 15\n").unwrap();
+        let (mut s, res_idx, _) = make_state(&ini_path);
+        let p4k = s.opts[res_idx].def.choices.iter().position(|c| c.text == "3840x2160");
+        menu::change(&mut s, res_idx, p4k);
+        act_on(&mut s, BACK);
+        set_restart_test_hook(3); // simulate restart failure
+        act_on(&mut s, CONFIRM);
+        assert_eq!(restart_test_hook_state(), 4);
+        assert!(s.menu.open, "failed restart keeps modal open so player can pick Restart Later");
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("Automatic restart failed")));
+        set_restart_test_hook(1); // simulate restart success
+        act_on(&mut s, CONFIRM);
+        assert_eq!(restart_test_hook_state(), 2);
+        assert!(!s.menu.open);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

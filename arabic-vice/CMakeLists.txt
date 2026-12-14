@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ArabicVice VERSION 0.5.1 LANGUAGES CXX)
+project(ArabicVice VERSION 0.5.2 LANGUAGES CXX)
 
 # ArabicVice - Native GTA VI (1.0.2.1 / Build 1794606036) Arabic Localization Engine
 # Configure & Build (Release x64, static CRT /MT, zero external DLL dependencies):
@@ -60,4 +60,5 @@ add_executable(av_tests
     tests/av_tests.cpp
 )
 target_link_libraries(av_tests PRIVATE avcore kernel32 gdi32)
+target_compile_definitions(av_tests PRIVATE AV_TEST_SOURCE_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}")
 av_defaults(av_tests)

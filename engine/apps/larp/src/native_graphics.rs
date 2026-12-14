@@ -1829,6 +1829,7 @@ extern "system" fn on_enter_detour(screen: *mut c_void) {
     let orig: Orig = unsafe { std::mem::transmute(ON_ENTER_ORIG.load(Ordering::Acquire)) };
     ACTIVE_SETTINGS_SCREEN.store(screen as usize, Ordering::Release);
     larp_hle::mousehook::set_settings_screen_active(true);
+    larp_hle::settings::begin_native_settings_session();
     orig(screen);
 }
 
@@ -1840,6 +1841,11 @@ extern "system" fn shutdown_detour(screen: *mut c_void) {
     larp_hle::settings::close_graphics_menu();
     orig(screen);
     larp_hle::mousehook::set_settings_screen_active(false);
+    if larp_hle::settings::has_pending_restart_changes() {
+        larp_hle::settings::open_restart_confirm_modal();
+    } else {
+        larp_hle::settings::clear_restart_session();
+    }
 }
 
 extern "system" fn populate_tabs_detour(screen: *mut c_void) {

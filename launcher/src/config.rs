@@ -1193,7 +1193,15 @@ fn format_u32_grouped(n: u32) -> String {
 /// - `AVPK v1`: `[0..4]="AVPK", [4..8]=1, [8..12]=label_count, [12..16]=subtitle_count` (min 24 bytes)
 /// - `AVPK v2`: `[0..4]="AVPK", [4..8]=2, [8..12]=flags, [12..16]=reserved, [16..20]=label_count, [20..24]=subtitle_count` (min 0x70 bytes)
 pub fn inspect_arabic_pack(mods_dir: &Path) -> ArabicPackStatus {
-    let pack_path = mods_dir.join("ArabicVice").join("arabic_pack.bin");
+    let active_pack = mods_dir.join("ArabicVice").join("arabic_pack.bin");
+    let disabled_pack = mods_dir.join("ArabicVice").join("arabic_pack.bin.disabled");
+    let pack_path = if active_pack.is_file() {
+        active_pack
+    } else if disabled_pack.is_file() {
+        disabled_pack
+    } else {
+        return ArabicPackStatus::default();
+    };
     let Ok(mut f) = fs::File::open(&pack_path) else {
         return ArabicPackStatus::default();
     };
@@ -1409,14 +1417,15 @@ pub fn inspect_addons(root: &Path) -> AddonsStatus {
         AddonState::NotInstalled
     };
 
-    let av_dll = mods.join("ArabicVice.dll").is_file();
+    let av_dll_active = mods.join("ArabicVice.dll").is_file();
+    let av_dll_disabled = mods.join("ArabicVice.dll.disabled").is_file();
     let av_ini_path = mods.join("ArabicVice").join("ArabicVice.ini");
     let av_ini_exists = av_ini_path.is_file();
-    let arabic_vice_installed = av_dll && av_ini_exists;
+    let arabic_vice_installed = (av_dll_active || av_dll_disabled) && av_ini_exists;
 
     let (arabic_vice_enabled, arabic_vice_font, arabic_vice_translate_subtitles) =
         if let Ok(content) = read_config_text(&av_ini_path) {
-            let enabled = read_ini_value(&content, "General", "Enabled")
+            let ini_enabled = read_ini_value(&content, "General", "Enabled")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             let font = read_ini_value(&content, "Font", "FontName")
@@ -1425,7 +1434,8 @@ pub fn inspect_addons(root: &Path) -> AddonsStatus {
             let subs = read_ini_value(&content, "General", "TranslateSubtitles")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            (enabled, font, subs)
+            // Active ONLY when mods\ArabicVice.dll is actually present AND Enabled = 1.
+            (av_dll_active && ini_enabled, font, subs)
         } else {
             (false, "Tahoma".to_string(), false)
         };
@@ -1462,14 +1472,54 @@ pub fn toggle_living_vice(root: &Path) -> Result<AddonState, ConfigError> {
     }
 }
 
-/// Toggle `ArabicVice` `[General] Enabled = 1/0` with automatic backup and HijaziSubs collision guard.
+/// Toggle `ArabicVice` cleanly with ZERO Arabic/English mixup:
+/// - Turning OFF deactivates `mods\ArabicVice.dll` (-> `.disabled`) AND
+///   `mods\ArabicVice\arabic_pack.bin` (-> `.disabled`) and sets `Enabled/TranslateMenus/TranslateSubtitles = 0`,
+///   so the engine NEVER loads `ArabicVice.dll` or any Arabic strings.
+/// - Turning ON restores `mods\ArabicVice.dll` & `arabic_pack.bin`, sets `Enabled = 1`, `TranslateMenus = 1`,
+///   and applies the `HijaziSubs.asi` subtitle collision guard.
 pub fn toggle_arabic_vice(root: &Path) -> Result<bool, ConfigError> {
     let status = inspect_addons(root);
     if !status.arabic_vice_installed {
         return Err(ConfigError::NotInstalled("ArabicVice"));
     }
+    let mods = root.join("mods");
+    let av_dir = mods.join("ArabicVice");
+    let dll_on = mods.join("ArabicVice.dll");
+    let dll_off = mods.join("ArabicVice.dll.disabled");
+    let pack_on = av_dir.join("arabic_pack.bin");
+    let pack_off = av_dir.join("arabic_pack.bin.disabled");
+
+    for p in [&mods, &av_dir, &dll_on, &dll_off, &pack_on, &pack_off] {
+        if crate::uninstall::is_link_reparse_point(p) {
+            return Err(ConfigError::UnsafePath(p.display().to_string()));
+        }
+    }
+
     let next_enabled = !status.arabic_vice_enabled;
-    patch_arabic_vice_ini(root, Some(next_enabled), None, status.hijazi_subs_present)?;
+    if next_enabled {
+        if !dll_on.is_file() && dll_off.is_file() {
+            fs::rename(&dll_off, &dll_on).map_err(|e| io_err(&dll_off, e))?;
+        }
+        if !pack_on.is_file() && pack_off.is_file() {
+            fs::rename(&pack_off, &pack_on).map_err(|e| io_err(&pack_off, e))?;
+        }
+        patch_arabic_vice_ini(root, Some(true), None, status.hijazi_subs_present)?;
+    } else {
+        patch_arabic_vice_ini(root, Some(false), None, status.hijazi_subs_present)?;
+        if dll_on.is_file() {
+            if dll_off.is_file() {
+                fs::remove_file(&dll_off).map_err(|e| io_err(&dll_off, e))?;
+            }
+            fs::rename(&dll_on, &dll_off).map_err(|e| io_err(&dll_on, e))?;
+        }
+        if pack_on.is_file() {
+            if pack_off.is_file() {
+                fs::remove_file(&pack_off).map_err(|e| io_err(&pack_off, e))?;
+            }
+            fs::rename(&pack_on, &pack_off).map_err(|e| io_err(&pack_on, e))?;
+        }
+    }
     Ok(next_enabled)
 }
 
@@ -1501,14 +1551,27 @@ fn patch_arabic_vice_ini(
     let mut updates: Vec<(&str, &str, &str)> = Vec::new();
     if let Some(en) = enabled {
         updates.push(("General", "Enabled", if en { "1" } else { "0" }));
+        updates.push(("General", "TranslateMenus", if en { "1" } else { "0" }));
+        updates.push((
+            "General",
+            "TranslateSubtitles",
+            if en && !hijazi_subs_present { "1" } else { "0" },
+        ));
+    } else {
+        // Font cycle / non-toggle update: enforce HijaziSubs collision guard while preserving enabled state.
+        let currently_enabled = read_ini_value(&original, "General", "Enabled")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        updates.push((
+            "General",
+            "TranslateSubtitles",
+            if currently_enabled && !hijazi_subs_present {
+                "1"
+            } else {
+                "0"
+            },
+        ));
     }
-    // HijaziSubs collision guard: NEVER let ArabicVice overwrite subtitles when HijaziSubs.asi exists.
-    // When HijaziSubs.asi is absent, enable native ArabicVice subtitle translation & speaker RTL.
-    updates.push((
-        "General",
-        "TranslateSubtitles",
-        if hijazi_subs_present { "0" } else { "1" },
-    ));
     if let Some(font) = font_name {
         updates.push(("Font", "FontName", font));
     }
@@ -1546,8 +1609,19 @@ pub fn sync_arabic_vice_subtitles(root: &Path) -> Result<bool, ConfigError> {
     }
 
     let orig = read_config_text(&ini_path)?;
+    let arabic_active = mods.join("ArabicVice.dll").is_file()
+        && read_ini_value(&orig, "General", "Enabled")
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            })
+            .unwrap_or(false);
     let hijazi_subs_present = mods.join("HijaziSubs.asi").is_file();
-    let desired = if hijazi_subs_present { "0" } else { "1" };
+    let desired = if arabic_active && !hijazi_subs_present {
+        "1"
+    } else {
+        "0"
+    };
 
     if read_ini_value(&orig, "General", "TranslateSubtitles").as_deref() == Some(desired) {
         return Ok(false);

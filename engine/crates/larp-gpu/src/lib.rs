@@ -245,7 +245,7 @@ pub use watch::{
 };
 
 pub mod hud_layout;
-pub use host::present_window;
+pub use host::{present_window, register_title_window};
 
 /// Cleanly shuts down NVIDIA NGX (`NVSDK_NGX_D3D12_Shutdown1`) and Streamline
 /// (`slShutdown`) in NVIDIA's required lifecycle order before process exit:

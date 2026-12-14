@@ -192,7 +192,7 @@ private:
 class AsyncHarvester {
 public:
     static constexpr size_t kCapacity = 4096;  // Power of two
-    static constexpr size_t kTextCap  = 512;
+    static constexpr size_t kTextCap  = 4096;
 
     enum class Kind : uint8_t {
         Label    = 0,
@@ -225,8 +225,9 @@ private:
         Kind                kind = Kind::Label;
         uint8_t             pad[7]{};
         char                text[kTextCap]{};
-        uint8_t             padTail[40]{};  // Exact 576B = 9 * 64B cache-line multiple, zero C4324
+        uint8_t             padTail[40]{};  // Exact 4160B = 65 * 64B cache-line multiple, zero C4324
     };
+    static_assert(sizeof(Slot) % 64u == 0u);
 
     void workerLoop();
     bool tryPop(Kind& outKind, uint64_t& outHash, std::string& outText);

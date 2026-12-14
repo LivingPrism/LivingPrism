@@ -157,18 +157,18 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'beta') }}
           body: |
             ### Highlights
-            - **AMD + NVIDIA Visual & Compatibility Fixes:** Fixed Nightclub white/pink 16x16 volumetric fog blocks across all GPUs (`6697dff15287e544`), 4 local-shadow denoise `WaveActiveBallot` flicker shaders, thick-3D volume mip layouts (`#3845`), 8–12 GB alias-pool zero-fill (`#6271`), and pre-spoof RDNA 2 (`LARP_HEAP_NONUNIFORM`) / RDNA 4 (`amd_wave32="safe"`) detection under OptiScaler/AMDNR DXGI spoofing.
-            - **Shader, GPU & Streaming Gains (Zero Quality Loss):** Per-barrier CFG `uav_fences`, `cbuffer_dwords` + `is_aligned_16`, `dead_lds`, shared `allocateRayQuery` handles, `MeshDepthOnly`, lock-free `buffer_held` (`#6652`), pager `yield_now()` (`#6659`), off-lock heap drops, 8,192-entry texture layout cache, DirectStorage 64/128 MiB floor + sharded `texevents`, AVX2 `MOVNTDQA` uploads (`#6555`), and GPU-fenced `LARP_SWEEP_STALE_KEPT` (`#695`).
-            - **RX 9070 XT 1080p RT ON (VRS OFF):** FSR 4.1.2 UQ NO-FG **`63.7–67.1 FPS`** (`~65.3` avg), Perf + FG 2x **`64.1–65.2` base (`~128–130 FPS` FG)**, OptiScaler + NeuralHub 0.9.0 DLSS RR **`49.8–51.0 FPS`**.
-            - **ArabicVice v0.5.1 & Plain ZIP:** Race-free `ArabicVice_WaitReady` startup barrier, `~sl:/~rp~` speech-chunk subtitle exporter (`3,625/3,625` tests), and inspectable CI portable ZIP + `SHA256SUMS.txt`.
+            - **+15.7% Downtown FPS & Tighter Pacing:** 17 new + 5 upgraded lossless `Bad3r/larp` HLSL shaders (`usable=123, refused=0`), split/twin UAV barrier consolidation, `VODKA v0.7.3` (`PriorityMode::Demand`, off-lock `back_list()`, `16 MiB` detile pool, `descriptor/stage.rs` fix), `default_workers()` (`6–8` threads), `LARP_DISABLE_BG_WORK`, `LARP_DPI_AWARE`, and `#6794` warm-manifest exemptions. RX 9070 XT Downtown (`1080p` FSR 4.1.2 UQ NO-FG): **`50.0` avg (`47.4–53.2 FPS`, `p99 25.0–27.1 ms`)** vs `beta.4` `43.2` avg (`p99 32.5 ms`).
+            - **NVIDIA 8 GB Distant-NPC Dark-Spot Fixes:** `LARP_FMA_SPLIT` default ON for NVIDIA (`Module::pin_strict`), `Vilocity@fb8666a9` `t253` `listed_shift_bounded`, `VIctoryLarp2077@7a4397f7` sun-shadow rounding, and `GimzzyLarp 4.8` `cube_lod_gradients` + `point_1x`.
+            - **Win11 Borderless Fix & Rockstar UI:** Fixed Win11 `50x50` `UAC_InputIndicatorOverlayWnd` swap-chain hijack, renamed `"Player"` -> `"Play"`, redesigned Landing `[Y] Settings` (`Display | Performance | Graphics`), and added the 3-button **Restart Required** modal (**Restart Now / Restart Later / Discard Changes**) for Landing & `Pause -> Settings`.
+            - **ArabicVice v0.5.2 & Clean Arabic OFF:** `~lr:` speech-chunk splitting, `--wrap-by-table` visual-RTL wrapping (`3,723` tests), `CStreaming` GXT2 dumper, and `.disabled` isolation when Arabic is OFF.
 
             ### How to Update
             1. Download `LivingPrism-${{ github.ref_name }}-win64.zip` and verify `SHA256SUMS.txt`.
-            2. Extract anywhere and run `LivingPrism.exe` (or `bin\LivingPrismEngine.exe` directly).
-            3. Optional SDK DLLs (Agility / FSR / DLSS / XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
+            2. Extract anywhere and run `LivingPrism.exe` (or `bin\LivingPrismEngine.exe`).
+            3. Optional SDK DLLs (Agility/FSR/DLSS/XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
 
             ### Credits
-            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with upstream fixes ported with attribution from `Project-Kovak`, `Bad3r/larp`, `VODKA`/`vodka-rdna`, `clancy-larp`, `MiniVI`, `sousanamain/larp`/`PengVIn`, `larp-RT`, `VIctoryLarp2077`, and `GimzzyLarp-RR`. See `CREDITS.md` and `LICENSE`.
+            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with upstream fixes credited in `CREDITS.md` (`Project-Kovak`, `Bad3r/larp`, `VODKA`, `Vilocity`, `Golden Hour`, `GimzzyLarp-RR`, `clancy-larp`, `MiniVI`, `VIctoryLarp2077`, `Native-Runtime-AMD`, `ScaryMerge`, `larp-RT`). See `LICENSE`.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt

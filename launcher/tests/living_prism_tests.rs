@@ -4522,19 +4522,32 @@ fn v232_sync_arabic_vice_subtitles_reconciles_losslessly_and_refuses_junctions()
     // 1. Missing ArabicVice.ini -> clean no-op Ok(false).
     assert!(!sync_arabic_vice_subtitles(sb.path()).unwrap());
 
-    // 2. Old ArabicVice.ini with TranslateSubtitles = 0 and NO HijaziSubs.asi -> reconciles 0 -> 1
-    //    while preserving Enabled, FontName, and comments losslessly!
+    // 2. Old ArabicVice.ini with Enabled = 0 -> must NOT flip TranslateSubtitles to 1
+    //    when ArabicVice is disabled (preserves clean OFF state across upgrades/unpacks).
     let av_ini = sb.write(
         r"mods\ArabicVice\ArabicVice.ini",
         "; user header comment\r\n[General]\r\nEnabled = 0 ; keep disabled\r\nTranslateMenus = 1\r\nTranslateSubtitles = 0 ; legacy default\r\n\r\n[Font]\r\nFontName = Segoe UI\r\n",
     );
     assert!(
+        !sync_arabic_vice_subtitles(sb.path()).unwrap(),
+        "disabled ArabicVice must keep TranslateSubtitles = 0"
+    );
+
+    // 2b. Active ArabicVice (ArabicVice.dll + Enabled = 1) with TranslateSubtitles = 0 and
+    //     NO HijaziSubs.asi -> reconciles 0 -> 1 while preserving FontName and comments losslessly!
+    sb.write(r"mods\ArabicVice.dll", "ARABICVICE_DLL");
+    fs::write(
+        &av_ini,
+        "; user header comment\r\n[General]\r\nEnabled = 1 ; active\r\nTranslateMenus = 1\r\nTranslateSubtitles = 0 ; legacy default\r\n\r\n[Font]\r\nFontName = Segoe UI\r\n",
+    )
+    .unwrap();
+    assert!(
         sync_arabic_vice_subtitles(sb.path()).unwrap(),
-        "must patch 0 -> 1 when HijaziSubs.asi is absent"
+        "must patch 0 -> 1 when ArabicVice is active and HijaziSubs.asi is absent"
     );
     let txt1 = fs::read_to_string(&av_ini).unwrap();
     assert!(txt1.contains("; user header comment"));
-    assert_eq!(read_ini_value(&txt1, "General", "Enabled").as_deref(), Some("0"));
+    assert_eq!(read_ini_value(&txt1, "General", "Enabled").as_deref(), Some("1"));
     assert_eq!(read_ini_value(&txt1, "General", "TranslateSubtitles").as_deref(), Some("1"));
     assert_eq!(read_ini_value(&txt1, "Font", "FontName").as_deref(), Some("Segoe UI"));
     assert!(txt1.contains("; legacy default"), "inline comment must be preserved");
@@ -4549,7 +4562,7 @@ fn v232_sync_arabic_vice_subtitles_reconciles_losslessly_and_refuses_junctions()
         "must patch 1 -> 0 when HijaziSubs.asi is present"
     );
     let txt2 = fs::read_to_string(&av_ini).unwrap();
-    assert_eq!(read_ini_value(&txt2, "General", "Enabled").as_deref(), Some("0"));
+    assert_eq!(read_ini_value(&txt2, "General", "Enabled").as_deref(), Some("1"));
     assert_eq!(read_ini_value(&txt2, "General", "TranslateSubtitles").as_deref(), Some("0"));
     assert_eq!(read_ini_value(&txt2, "Font", "FontName").as_deref(), Some("Segoe UI"));
     assert!(!sync_arabic_vice_subtitles(sb.path()).unwrap());
@@ -4557,6 +4570,7 @@ fn v232_sync_arabic_vice_subtitles_reconciles_losslessly_and_refuses_junctions()
     // 4. ensure_first_run_settings reconciles ArabicVice.ini on brand-new install, and leaves
     //    manual edits untouched once settings.ini already exists!
     let sb_first = TestSandbox::new("v232_first_run_av");
+    sb_first.write(r"mods\ArabicVice.dll", "ARABICVICE_DLL");
     let av_first = sb_first.write(
         r"mods\ArabicVice\ArabicVice.ini",
         "[General]\r\nEnabled = 1\r\nTranslateSubtitles = 0\r\n[Font]\r\nFontName = Arial\r\n",
@@ -4642,11 +4656,37 @@ fn v232_arabic_vice_auto_manages_translate_subtitles_with_and_without_hijazisubs
     );
     assert!(!inspect_addons(sb.path()).arabic_vice_translate_subtitles);
 
-    // Case C: Removing HijaziSubs.asi again restores TranslateSubtitles = 1 on next toggle.
+    // Case C: Toggling ArabicVice OFF cleanly deactivates mods\ArabicVice.dll + arabic_pack.bin
+    // AND disables TranslateMenus/TranslateSubtitles (zero English/Arabic mixup!).
+    sb.write(r"mods\ArabicVice\arabic_pack.bin", "AVPK_DUMMY");
     fs::remove_file(sb.path().join(r"mods\HijaziSubs.asi")).unwrap();
     assert!(!toggle_arabic_vice(sb.path()).unwrap());
-    let after_removed = fs::read_to_string(&av_ini).unwrap();
-    assert_eq!(read_ini_value(&after_removed, "General", "TranslateSubtitles").as_deref(), Some("1"));
+    assert!(
+        !sb.path().join(r"mods\ArabicVice.dll").exists(),
+        "turning ArabicVice OFF must remove active mods\\ArabicVice.dll so the engine never loads it"
+    );
+    assert!(sb.path().join(r"mods\ArabicVice.dll.disabled").is_file());
+    assert!(
+        !sb.path().join(r"mods\ArabicVice\arabic_pack.bin").exists(),
+        "turning ArabicVice OFF must deactivate arabic_pack.bin"
+    );
+    assert!(sb.path().join(r"mods\ArabicVice\arabic_pack.bin.disabled").is_file());
+    let after_off = fs::read_to_string(&av_ini).unwrap();
+    assert_eq!(read_ini_value(&after_off, "General", "Enabled").as_deref(), Some("0"));
+    assert_eq!(read_ini_value(&after_off, "General", "TranslateMenus").as_deref(), Some("0"));
+    assert_eq!(read_ini_value(&after_off, "General", "TranslateSubtitles").as_deref(), Some("0"));
+    assert!(inspect_addons(sb.path()).arabic_vice_installed);
+    assert!(!inspect_addons(sb.path()).arabic_vice_enabled);
+
+    // Case D: Toggling ArabicVice ON again cleanly restores mods\ArabicVice.dll, arabic_pack.bin,
+    // and TranslateSubtitles = 1 (since HijaziSubs.asi is absent).
+    assert!(toggle_arabic_vice(sb.path()).unwrap());
+    assert!(sb.path().join(r"mods\ArabicVice.dll").is_file());
+    assert!(sb.path().join(r"mods\ArabicVice\arabic_pack.bin").is_file());
+    let after_re_on = fs::read_to_string(&av_ini).unwrap();
+    assert_eq!(read_ini_value(&after_re_on, "General", "Enabled").as_deref(), Some("1"));
+    assert_eq!(read_ini_value(&after_re_on, "General", "TranslateMenus").as_deref(), Some("1"));
+    assert_eq!(read_ini_value(&after_re_on, "General", "TranslateSubtitles").as_deref(), Some("1"));
 }
 
 #[test]
@@ -4678,7 +4718,18 @@ fn v232_larp_menu_lang_respects_arabic_vice_launcher_lang_and_user_ps1_override(
         .unwrap();
     assert_eq!(find_ps1(&p_av_on.env, "LARP_MENU_LANG"), Some("ar"));
 
-    // 4. Explicit user.ps1 override ($env:LARP_MENU_LANG = 'en') MUST win over both ArabicVice & AR launcher!
+    // 4. ArabicVice installed & explicitly toggled OFF + Arabic launcher -> MUST be "en" (zero mixup!)
+    assert!(!toggle_arabic_vice(sb.path()).unwrap());
+    let p_av_off_ar_ui =
+        build_direct_larp_launch_plan_with_lang(sb.path(), ConsoleProfile::SeriesX, true).unwrap();
+    assert_eq!(
+        find_ps1(&p_av_off_ar_ui.env, "LARP_MENU_LANG"),
+        Some("en"),
+        "toggling ArabicVice OFF must force LARP_MENU_LANG=en even with Arabic launcher UI"
+    );
+
+    // 5. Re-enable ArabicVice + explicit user.ps1 override ($env:LARP_MENU_LANG = 'en') MUST still win!
+    assert!(toggle_arabic_vice(sb.path()).unwrap());
     sb.write("user.ps1", "$env:LARP_MENU_LANG = 'en'\r\n");
     let p_override =
         build_direct_larp_launch_plan_with_lang(sb.path(), ConsoleProfile::SeriesX, true).unwrap();
@@ -5702,4 +5753,45 @@ fn v241_amdnr_incomplete_mochi_and_dani_warnings_cache_prune_and_uninstall_integ
     assert!(!rt.exists(), "runtime\\ with nested AMDNR dirs must be removed cleanly");
     assert!(save_file.is_file(), "user saves MUST NEVER be touched by uninstall");
     assert_eq!(fs::read(&save_file).unwrap(), b"SACRED_PLAYER_SAVE");
+}
+
+#[test]
+fn v242_rdna3_handheld_uma_780m_does_not_enable_true_async_compute() {
+    let sb = TestSandbox::new("v242_780m_ace");
+    let no_amdnr = inspect_amdnr(sb.path());
+    let specs_780m = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x15BF,
+        gpu_name: "AMD Radeon 780M Graphics",
+        vram_mb: 4_096,
+        ram_total_mb: 16_384,
+        hz: 120,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    assert!(specs_780m.gpu.is_amd_uma_apu());
+    let rec_780m = recommend(&specs_780m, Preset::Balanced, &no_amdnr);
+    assert_eq!(
+        find_ps1(&rec_780m.user_ps1_vars, "LARP_TRUE_ASYNC_COMPUTE"),
+        None,
+        "RDNA 3 handheld UMA (Radeon 780M 0x15BF) must NOT auto-enable LARP_TRUE_ASYNC_COMPUTE"
+    );
+
+    let specs_7900xt = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x744C,
+        gpu_name: "AMD Radeon RX 7900 XT",
+        vram_mb: 20_480,
+        ram_total_mb: 32_768,
+        hz: 165,
+        free_disk_mb: 200_000,
+        is_x3d: true,
+    });
+    assert!(!specs_7900xt.gpu.is_amd_uma_apu());
+    let rec_7900xt = recommend(&specs_7900xt, Preset::Balanced, &no_amdnr);
+    assert_eq!(
+        find_ps1(&rec_7900xt.user_ps1_vars, "LARP_TRUE_ASYNC_COMPUTE"),
+        None,
+        "Desktop presets keep LARP_TRUE_ASYNC_COMPUTE unset by default so 6-8 recording threads stay active"
+    );
 }

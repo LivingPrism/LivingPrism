@@ -554,7 +554,7 @@ void* __fastcall hkFindEntry(uint64_t* tableHandleInOut, uint32_t labelHash,
         if (!g_translateMenus && exactHash == 0u && g_resolveSub && g_subCondMaskPtr) {
             resolvedHash = resolveSubstitutionHashSEH(g_resolveSub, labelHash, g_subCondMaskPtr);
         }
-        char english[512];
+        char english[4096];
         if (extractOriginalEntryTextSEH(res, english, sizeof(english))) {
             g_harvester->tryPush(AsyncHarvester::Kind::Label, resolvedHash, english);
         }
@@ -585,7 +585,7 @@ void* __fastcall hkSubtitleCtor(void* item, uint32_t subId, uint32_t durationMs,
             }
         }
         if (g_dumpUntranslated && g_harvester) {
-            g_harvester->tryPush(AsyncHarvester::Kind::Subtitle, fnv1a64(raw), raw);
+            (void)harvestUntranslatedSubtitle(*g_harvester, raw);
         }
     }
     return orig(item, subId, durationMs, utf8Text);
@@ -741,7 +741,71 @@ uint8_t* walkVirtualQueryForPe(bool imageOnly) noexcept {
     return nullptr;
 }
 
+inline bool isAsciiLowerEq(std::string_view sv, std::string_view lower) noexcept {
+    if (sv.size() != lower.size()) return false;
+    for (size_t i = 0u; i < sv.size(); ++i) {
+        const char c = (sv[i] >= 'A' && sv[i] <= 'Z') ? static_cast<char>(sv[i] - 'A' + 'a') : sv[i];
+        if (c != lower[i]) return false;
+    }
+    return true;
+}
+
+inline bool isAsciiLowerPrefix(std::string_view sv, std::string_view lowerPrefix) noexcept {
+    if (sv.size() < lowerPrefix.size()) return false;
+    for (size_t i = 0u; i < lowerPrefix.size(); ++i) {
+        const char c = (sv[i] >= 'A' && sv[i] <= 'Z') ? static_cast<char>(sv[i] - 'A' + 'a') : sv[i];
+        if (c != lowerPrefix[i]) return false;
+    }
+    return true;
+}
+
 }  // namespace
+
+std::string_view stripSubtitleSpeakerPrefix(std::string_view raw) noexcept {
+    if (raw.size() < 8u || raw[0] != '~') return raw;
+    const size_t closeTag = raw.find('~', 1u);
+    if (closeTag == std::string_view::npos || closeTag < 2u || closeTag > 48u) return raw;
+    const std::string_view tagBody = raw.substr(1u, closeTag - 1u);
+    for (char c : tagBody) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') return raw;
+    }
+    if (isAsciiLowerEq(tagBody, "n") || isAsciiLowerEq(tagBody, "s") ||
+        isAsciiLowerEq(tagBody, "rp") || isAsciiLowerEq(tagBody, "t") || isAsciiLowerEq(tagBody, "z") ||
+        isAsciiLowerPrefix(tagBody, "sl:") || isAsciiLowerPrefix(tagBody, "lr:")) {
+        return raw;
+    }
+
+    const size_t spkStart  = closeTag + 1u;
+    const size_t spkMaxEnd = (std::min)(raw.size(), spkStart + 132u);  // <= 128B speaker + 4B ":~s~"
+    size_t colon = std::string_view::npos;
+    for (size_t k = spkStart; k + 4u <= spkMaxEnd; ++k) {
+        if (raw[k] == '\n' || raw[k] == '\r') return raw;
+        if (raw[k] == '~' && k + 2u < raw.size() &&
+            (raw[k + 1u] == 'n' || raw[k + 1u] == 'N') && raw[k + 2u] == '~') {
+            return raw;
+        }
+        if (raw[k] == ':' && raw[k + 1u] == '~' &&
+            (raw[k + 2u] == 's' || raw[k + 2u] == 'S') && raw[k + 3u] == '~') {
+            colon = k;
+            break;
+        }
+    }
+    if (colon == std::string_view::npos || colon <= spkStart || (colon - spkStart) > 128u) {
+        return raw;
+    }
+
+    size_t bodyStart = colon + 4u;
+    if (bodyStart < raw.size() && raw[bodyStart] == ' ') ++bodyStart;
+    if (bodyStart >= raw.size()) return raw;
+    return raw.substr(bodyStart);
+}
+
+bool harvestUntranslatedSubtitle(AsyncHarvester& harvester, const char* rawUtf8) noexcept {
+    if (!rawUtf8 || rawUtf8[0] == '\0') return false;
+    const std::string_view clean = stripSubtitleSpeakerPrefix(std::string_view(rawUtf8));
+    if (clean.empty() || shaper::containsArabic(clean)) return false;
+    return harvester.tryPush(AsyncHarvester::Kind::Subtitle, fnv1a64(clean), clean.data());
+}
 
 // ---- Substitution-Aware O(1) Label Lookup & Handle Management (Hot Path & Unit-Testable) ------
 void applyFindEntryHitHandles(uint64_t* tableHandleInOut,

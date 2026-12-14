@@ -1077,14 +1077,77 @@ where
     (table, offsets, buffers, leases, spans, ranges)
 }
 
-/// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
-/// card address) in the order of the names (the two equal for a structure the title
-/// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, what a top level built from the table holds
-/// ([`Holds`]), and the copies' ranges.
+/// Avalanche-mixed open-addressing hash for a 64-bit BLAS address. Must match [`INSTANCES`].
+fn live_hash(addr: u64) -> u32 {
+    let lo = addr as u32;
+    let hi = (addr >> 32) as u32;
+    let mut h = ((lo >> 8) | (hi << 24)) ^ (hi >> 8);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h
+}
+
+/// Builds an open-addressed power-of-2 hash table (`<= 50%` load factor) from
+/// `(title, host)` pairs in `table` and parallel pool `offsets`, returning
+/// `(hash_table, hash_offsets, hash_mask)`.
+fn build_live_hash(table: &[u64], offsets: &[u32]) -> (Vec<u64>, Vec<u32>, u32) {
+    let n = offsets.len().min(table.len() / 2);
+    if n == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let cap = (n * 2).next_power_of_two().max(16);
+    let mask = (cap - 1) as u32;
+    let mut htable = vec![0u64; cap * 2];
+    let mut hoffsets = vec![u32::MAX; cap];
+    for (i, &offset) in offsets.iter().take(n).enumerate() {
+        let title = table[2 * i];
+        let host = table[2 * i + 1];
+        if title == 0 {
+            continue;
+        }
+        let mut slot = (live_hash(title) & mask) as usize;
+        while htable[2 * slot] != 0 && htable[2 * slot] != title {
+            slot = (slot + 1) & (mask as usize);
+        }
+        htable[2 * slot] = title;
+        htable[2 * slot + 1] = host;
+        hoffsets[slot] = offset;
+    }
+    (htable, hoffsets, mask)
+}
+
+/// Looks up `title` in an open-addressed table built by [`build_live_hash`],
+/// returning `(host, pool_offset)`.
+#[cfg(any(test, feature = "diagnostics"))]
+fn lookup_live_hash(table: &[u64], offsets: &[u32], mask: u32, title: u64) -> Option<(u64, u32)> {
+    if mask == 0 || title == 0 {
+        return None;
+    }
+    let mask_usize = mask as usize;
+    let mut slot = (live_hash(title) & mask) as usize;
+    loop {
+        let entry_title = table[2 * slot];
+        if entry_title == 0 {
+            return None;
+        }
+        if entry_title == title {
+            return Some((table[2 * slot + 1], offsets[slot]));
+        }
+        slot = (slot + 1) & mask_usize;
+    }
+}
+
+/// The bottom levels alive, as a top level's instance pass reads them: an open-addressed hash
+/// table of `(title, host)` pairs (`hash_mask` is `cap - 1`, or `0` when empty), beside each
+/// slot the pool offset of its copy, what a top level built from the table holds ([`Holds`]),
+/// and the copies' ranges.
 struct Live {
-    table: Vec<u64>,
-    offsets: Vec<u32>,
+    hash_table: Vec<u64>,
+    hash_offsets: Vec<u32>,
+    hash_mask: u32,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
 }
@@ -1137,9 +1200,11 @@ fn live() -> Arc<Live> {
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
+    let (hash_table, hash_offsets, hash_mask) = build_live_hash(&table, &offsets);
     let live = Arc::new(Live {
-        table,
-        offsets,
+        hash_table,
+        hash_offsets,
+        hash_mask,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
@@ -3588,17 +3653,17 @@ fn record_jobs(
         };
         let live = live();
         let Some(addresses) = instance_table(&mut table_upload, &live, |live| {
-            let table_bytes = (live.table.len() as u64 * 8).max(16);
+            let table_bytes = (live.hash_table.len() as u64 * 8).max(16);
             let (table_gpu, data) = l.scratch(table_bytes)?;
-            // SAFETY: `table_bytes` of upload memory the list holds; the table fits.
+            // SAFETY: `table_bytes` of upload memory the list holds; the hash table fits.
             unsafe {
-                std::ptr::copy_nonoverlapping(live.table.as_ptr().cast::<u8>(), data, live.table.len() * 8);
+                std::ptr::copy_nonoverlapping(live.hash_table.as_ptr().cast::<u8>(), data, live.hash_table.len() * 8);
             }
-            let offsets_bytes = (live.offsets.len() as u64 * 4).max(16);
+            let offsets_bytes = (live.hash_offsets.len() as u64 * 4).max(16);
             let (offsets_gpu, data) = l.scratch(offsets_bytes)?;
             // SAFETY: `offsets_bytes` of upload memory the list holds; the offsets fit.
             unsafe {
-                std::ptr::copy_nonoverlapping(live.offsets.as_ptr().cast::<u8>(), data, live.offsets.len() * 4);
+                std::ptr::copy_nonoverlapping(live.hash_offsets.as_ptr().cast::<u8>(), data, live.hash_offsets.len() * 4);
             }
             Some([table_gpu, offsets_gpu])
         }) else {
@@ -3611,13 +3676,13 @@ fn record_jobs(
         }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, &live.table, &live.offsets);
+        count_instances(&job.described, &live.hash_table, &live.hash_offsets, live.hash_mask);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: a live buffer.
         let out_gpu = unsafe { out.GetGPUVirtualAddress() };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (live.table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, live.hash_mask, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             if bound_table != Some(addresses) {
@@ -4301,7 +4366,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
 /// and those that name no host structure at an address whose structure ended with its memory
 /// ([`ENDED`]).
 #[cfg(feature = "diagnostics")]
-fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+fn count_instances(described: &[[u32; 16]], hash_table: &[u64], hash_offsets: &[u32], hash_mask: u32) {
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
     for d in described {
@@ -4309,18 +4374,8 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         if bottom == 0 {
             continue;
         }
-        // (the table's title addresses are sorted, as the pass searches them)
-        let (mut lo, mut hi) = (0, offsets.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if table[2 * mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < offsets.len() && table[2 * lo] == bottom {
-            if offsets[lo] != NONE {
+        if let Some((_, offset)) = lookup_live_hash(hash_table, hash_offsets, hash_mask, bottom) {
+            if offset != NONE {
                 with += 1;
             } else {
                 without += 1;
@@ -4824,23 +4879,23 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
-/// that address replaced by its host structure's, found in the table of (title, host) pairs
-/// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
-/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
+/// that address replaced by its host structure's, found in an open-addressed hash table of
+/// `(title, host)` pairs (`hash_mask = cap - 1`, `0` when empty), and with the flags byte (+55)
+/// cut to the four D3D12 instance flags (the title's `rt_instance_flags_to_d3d12` can set 0xC0
+/// there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
 /// structure (it stays in its place, so instance indices do not move), and is counted.
 ///
-/// Beside the table, a dword an entry (t2), the pool
-/// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
-/// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
+/// Beside the table, a dword per hash slot (t2), the pool offset of the entry's copy or [`NONE`];
+/// instance i's goes to dword i of the instance array (u2), [`NONE`] for an instance that names no
+/// bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint hash_mask; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -4855,20 +4910,33 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
         bool found = false;
-        if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
+        uint2 found_host = uint2(0u, 0u);
+        if (hash_mask != 0u) {
+            uint h = ((blas.x >> 8u) | (blas.y << 24u)) ^ (blas.y >> 8u);
+            h ^= h >> 16u;
+            h *= 0x7FEB352Du;
+            h ^= h >> 15u;
+            h *= 0x846CA68Bu;
+            h ^= h >> 16u;
+            uint slot = h & hash_mask;
+            [loop]
+            while (true) {
+                uint4 entry = table.Load4(16u * slot);
+                if (entry.x == 0u && entry.y == 0u) {
+                    break;
+                }
+                if (entry.x == blas.x && entry.y == blas.y) {
+                    found = true;
+                    found_host = entry.zw;
+                    copy = copies.Load(4u * slot);
+                    break;
+                }
+                slot = (slot + 1u) & hash_mask;
+            }
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
-            copy = copies.Load(4u * lo);
+            d3.zw = found_host;
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -6461,6 +6529,111 @@ mod live_parts_tests {
         assert_eq!(pre_build_barrier_plan(true, true, true), PreBuildBarrierPlan::None);
         assert_eq!(pre_build_barrier_plan(false, false, false), PreBuildBarrierPlan::FullScoped);
         assert_eq!(pre_build_barrier_plan(false, false, true), PreBuildBarrierPlan::Global);
+    }
+
+    #[test]
+    fn build_live_hash_handles_empty_growth_collisions_wraparound_and_zero_keys() {
+        use super::{NONE, build_live_hash, live_hash, lookup_live_hash};
+
+        let (empty_t, empty_o, empty_m) = build_live_hash(&[], &[]);
+        assert!(empty_t.is_empty());
+        assert!(empty_o.is_empty());
+        assert_eq!(empty_m, 0);
+        assert_eq!(lookup_live_hash(&empty_t, &empty_o, empty_m, 0x1000), None);
+        assert_eq!(lookup_live_hash(&empty_t, &empty_o, empty_m, 0), None);
+
+        // Zero title address is reserved as the empty sentinel and skipped cleanly.
+        let (ht, ho, hm) = build_live_hash(&[0, 0x9999, 0x2000, 0x3000], &[7, NONE]);
+        assert_eq!(hm, 15);
+        assert_eq!(ht.len(), 32);
+        assert_eq!(ho.len(), 16);
+        assert_eq!(lookup_live_hash(&ht, &ho, hm, 0), None);
+        assert_eq!(lookup_live_hash(&ht, &ho, hm, 0x2000), Some((0x3000, NONE)));
+
+        // Duplicate key overwrites in place rather than inserting duplicate slots.
+        let (ht_dup, ho_dup, hm_dup) = build_live_hash(&[0x4000, 0x1111, 0x4000, 0x2222], &[1, 9]);
+        assert_eq!(lookup_live_hash(&ht_dup, &ho_dup, hm_dup, 0x4000), Some((0x2222, 9)));
+        assert_eq!(ht_dup.chunks_exact(2).filter(|c| c[0] == 0x4000).count(), 1);
+
+        // Growth, <= 50% load factor, and wrap-around linear probing across boundaries.
+        for n in [1usize, 7, 8, 9, 16, 4096] {
+            let mut table = Vec::with_capacity(n * 2);
+            let mut offsets = Vec::with_capacity(n);
+            for i in 0..n {
+                let title = ((i as u64) + 1) * 0x1000_0100;
+                table.extend_from_slice(&[title, title + 0x40]);
+                offsets.push(if i % 3 == 0 { NONE } else { i as u32 });
+            }
+            let (ht, ho, hm) = build_live_hash(&table, &offsets);
+            let cap = (hm as usize) + 1;
+            assert!(cap.is_power_of_two() && cap >= 16);
+            assert!(n * 2 <= cap, "load factor exceeded 50% for n={n}, cap={cap}");
+            for i in 0..n {
+                let title = table[2 * i];
+                assert_eq!(lookup_live_hash(&ht, &ho, hm, title), Some((title + 0x40, offsets[i])));
+            }
+            assert_eq!(lookup_live_hash(&ht, &ho, hm, 0xDEAD_BEEF_1234_5678), None);
+        }
+
+        // Force three keys onto the last slot (`mask = 15`) to exercise wrap-around (`15 -> 0`).
+        let mut keys_at_15 = Vec::new();
+        let mut probe = 0x100u64;
+        while keys_at_15.len() < 3 {
+            if (live_hash(probe) & 15) == 15 {
+                keys_at_15.push(probe);
+            }
+            probe += 0x100;
+        }
+        let mut collide_table = Vec::new();
+        for &k in &keys_at_15 {
+            collide_table.extend_from_slice(&[k, k ^ 0xFF]);
+        }
+        let (ht_col, ho_col, hm_col) = build_live_hash(&collide_table, &[11, 22, 33]);
+        assert_eq!(hm_col, 15);
+        assert_eq!(ht_col[2 * 15], keys_at_15[0]);
+        assert_eq!(ht_col[0], keys_at_15[1]);
+        assert_eq!(ht_col[2], keys_at_15[2]);
+        for (idx, &k) in keys_at_15.iter().enumerate() {
+            assert_eq!(lookup_live_hash(&ht_col, &ho_col, hm_col, k), Some((k ^ 0xFF, (idx as u32 + 1) * 11)));
+        }
+        // An absent key hashing to slot 15 must probe 15 -> 0 -> 1 -> 2 (empty sentinel).
+        let mut miss_at_15 = probe;
+        while (live_hash(miss_at_15) & 15) != 15 {
+            miss_at_15 += 0x100;
+        }
+        assert_eq!(lookup_live_hash(&ht_col, &ho_col, hm_col, miss_at_15), None);
+    }
+
+    #[test]
+    fn instances_shader_uses_hash_lookup_and_compiles() {
+        use super::{D3DCompile, ID3DBlob, INSTANCES, PCSTR, s};
+
+        assert!(INSTANCES.contains("uint hash_mask;"));
+        assert!(INSTANCES.contains("uint slot = h & hash_mask;"));
+        assert!(!INSTANCES.contains("before("));
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                INSTANCES.as_ptr().cast(),
+                INSTANCES.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "INSTANCES shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
     }
 }
 

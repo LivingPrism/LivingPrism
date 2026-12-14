@@ -569,10 +569,10 @@ pub(crate) fn expand_rect_draw(
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]): what keeps its record at
-/// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
+/// the title made it, not in parts ([`exempt_bound`]): what keeps its record at
+/// or below [`PART`] groups in x at the active frame size, or that nothing read
 /// says it can pass them.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     /// The CPU writes the count and caps it: the batch cull's blocks
@@ -582,7 +582,8 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile of the screen (at most 32,640),
+    /// or per 8x8 / 16x16x8 tile within one [`PART`] at the current frame size.
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -590,26 +591,40 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+/// How an [`OVER`] shader's thread-group count scales with the frame size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OverKind {
+    /// One thread group per 8x8 tile (`ceil(w/8) * ceil(h/8)`): exceeds [`PART`]
+    /// only above 2560x1440 (`129,600` at 4K -> 2 parts).
+    Tile8x8,
+    /// Eight thread groups per 16x16 tile (`ceil(w/16) * ceil(h/16) * 8`):
+    /// fits in 1 part at 1920x1080 (`65,280`), needs 2 at 2560x1440 (`115,200`).
+    FinalGather16x16x8,
+    /// Work depends on scene content rather than screen dimensions alone: always
+    /// split into [`SPLIT`] parts.
+    ByContent,
+}
+
+/// The programs whose indirect dispatches can pass [`PART`] groups in x and
+/// how each scales with the frame size ([`split_parts`]), sorted by hash for
+/// binary search.
+const OVER: &[(&str, OverKind)] = &[
+    ("0ea6fac38d096770", OverKind::ByContent), // DenoiseShadowMaskLDSPacked: by content
+    ("1f1fbd86759b3da2", OverKind::Tile8x8), // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("34992f2b65a789a5", OverKind::Tile8x8), // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", OverKind::ByContent), // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", OverKind::Tile8x8), // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("b96880482a17f632", OverKind::Tile8x8), // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", OverKind::Tile8x8), // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", OverKind::Tile8x8), // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", OverKind::Tile8x8), // ProjDecalResolve_Scalarized
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
+#[cfg(feature = "diagnostics")]
 const BOUNDED: &[(&str, Bound)] = &[
     ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
     ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
@@ -696,17 +711,45 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
+fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+    if matches!(kind, OverKind::ByContent) || width == 0 || height == 0 {
+        return SPLIT;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    let groups = match kind {
+        OverKind::Tile8x8 => u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)),
+        OverKind::FinalGather16x16x8 => u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8,
+        OverKind::ByContent => unreachable!(),
+    };
+    groups.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+}
+
+fn split_parts_at(hash: &str, size: (u32, u32)) -> Option<u32> {
+    let idx = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+    let n = split_parts_for(OVER[idx].1, size.0, size.1);
+    (n > 1).then_some(n)
+}
+
+/// Number of [`PART`]-sized dispatch parts to emit for `hash` at the current
+/// frame size, or `None` when the dispatch fits in a single `ExecuteIndirect`.
+pub(crate) fn split_parts(hash: &str) -> Option<u32> {
+    split_parts_at(hash, crate::host::frame_size_bound())
+}
+
+/// For a dispatch not split by [`split_parts`], why it stays unsplit
+/// (including [`OVER`] shaders whose resolution bound fits in one part).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn exempt_bound(hash: &str) -> Bound {
+    if OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok() {
+        return Bound::Screen;
+    }
+    match BOUNDED.binary_search_by_key(&hash, |&(h, _)| h) {
+        Ok(i) => BOUNDED[i].1,
+        Err(_) => Bound::Unread,
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
+/// program [`split_parts`] leaves unsplit, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
 /// and charges no budget: no barrier after it. The title's barrier that
@@ -1233,6 +1276,83 @@ mod tests {
         // Over what the parts hold, the first runs alone.
         let parts = parts(SPLIT * PART + 1);
         assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
+    }
+
+    #[test]
+    fn over_table_is_sorted() {
+        for pair in OVER.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "OVER out of order: {} >= {}", pair[0].0, pair[1].0);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            for pair in BOUNDED.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "BOUNDED out of order: {} >= {}", pair[0].0, pair[1].0);
+            }
+            for &(h, _) in OVER {
+                assert!(BOUNDED.binary_search_by_key(&h, |&(b, _)| b).is_err(), "{h} in both OVER and BOUNDED");
+            }
+        }
+    }
+
+    #[test]
+    fn smart_split_sizes_parts_from_resolution() {
+        use super::{OverKind, split_parts_at, split_parts_for};
+
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 0, 1080), SPLIT);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 1920, 0), SPLIT);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 0, 0), SPLIT);
+        assert_eq!(split_parts_for(OverKind::ByContent, 1920, 1080), SPLIT);
+
+        // 1080p: 32,400 Tile8x8 groups, 65,280 FinalGather groups -> both fit in 1 part (65,535).
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 1920, 1080), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 1920, 1080), 1);
+        // 1920x1200: FinalGather = 120*75*8 = 72,000 -> 2 parts.
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 1920, 1200), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 1920, 1200), 2);
+        // Non-multiple of 8/16 exercises div_ceil: 1921x1081 -> 241*136=32,776 (1), 121*68*8=65,824 (2).
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 1921, 1081), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 1921, 1081), 2);
+        // 1440p: 57,600 Tile8x8 -> 1 part; 115,200 FinalGather -> 2 parts.
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 2560, 1440), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 2560, 1440), 2);
+        // 2960x1664 & 3440x1440: (2, 3).
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 2960, 1664), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 2960, 1664), 3);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 3440, 1440), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3440, 1440), 3);
+        // 4K & 5120x1440: (2, 4).
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 3840, 2160), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), 4);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 5120, 1440), 4);
+        // Oversized resolution still clamps to SPLIT.
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 7680, 4320), SPLIT);
+
+        // Elision counts across the 11 OVER programs.
+        assert_eq!(split_parts_at("not_over", (1920, 1080)), None);
+        assert_eq!(split_parts_at("not_over", (0, 0)), None);
+        let splits_1080: usize = OVER.iter().filter(|&&(h, _)| split_parts_at(h, (1920, 1080)).is_some()).count();
+        let splits_1440: usize = OVER.iter().filter(|&&(h, _)| split_parts_at(h, (2560, 1440)).is_some()).count();
+        let splits_zero: usize = OVER.iter().filter(|&&(h, _)| split_parts_at(h, (0, 0)).is_some()).count();
+        assert_eq!(splits_1080, 2);
+        assert_eq!(splits_1440, 4);
+        assert_eq!(splits_zero, OVER.len());
+        assert_eq!(split_parts_at("2dc364df5d3278b8", (1920, 1080)), None);
+        assert_eq!(split_parts_at("2dc364df5d3278b8", (2560, 1440)), Some(2));
+        assert_eq!(split_parts_at("0ea6fac38d096770", (1920, 1080)), Some(SPLIT));
+
+        #[cfg(feature = "diagnostics")]
+        {
+            use super::{Bound, exempt_bound};
+
+            // Elided OVER dispatches are classified as Screen so diagnostics still runs `record_check`.
+            assert_eq!(exempt_bound("1f1fbd86759b3da2"), Bound::Screen);
+            assert_eq!(exempt_bound("2dc364df5d3278b8"), Bound::Screen);
+            assert_eq!(exempt_bound("3b471c122be79b3e"), Bound::Cpu);
+            assert_eq!(exempt_bound("63381c3250b287fa"), Bound::Screen);
+            assert_eq!(exempt_bound("0184869d6e47e5fa"), Bound::Writer);
+            assert_eq!(exempt_bound("unknown_hash"), Bound::Unread);
+        }
     }
 
     /// The records [`bound_split`] has the card write for a dispatch of

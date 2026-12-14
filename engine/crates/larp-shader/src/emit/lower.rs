@@ -1408,9 +1408,9 @@ struct Lower<'a> {
     /// `allow_in_heap`, paired with a proven byte upper bound.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
     /// Memoized [`Self::listed_shift_bounded`] results by
-    /// `(block, index, all_tabled, allow_in_heap)` so multiple loads sharing a
-    /// table word reuse one decoded shift.
-    listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
+    /// `(block, index, allow_in_heap)` so multiple loads sharing a
+    /// table word reuse one shift lookup.
+    listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -6285,6 +6285,53 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: overrides [`fma_split_enabled`].
+    pub(super) static TEST_FMA_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn parse_fma_split(value: Option<&str>, is_nvidia: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => is_nvidia,
+    }
+}
+
+/// `LARP_FMA_SPLIT`: lower console f32 fused multiply-add instructions
+/// (`v_fma_f32`, `v_fmaak_f32`, `v_fmamk_f32`, `v_fmac_f32`) as separate
+/// strict `fmul` + `fadd` instead of DXIL `FMad`.
+///
+/// Defaults to `true` on NVIDIA hosts (where `FMad` on near-equal products
+/// caused 16x16 tiled shadow blocks in `0xab5455fc6abb804f`; Golden Hour /
+/// DILIH 1.4) and `false` on AMD / other hosts (preserving single-instruction
+/// `v_fma_f32` throughput). Set `LARP_FMA_SPLIT=0` or `=1` to override;
+/// covered by [`crate::SWITCHES`].
+pub fn fma_split_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FMA_SPLIT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARP_FMA_SPLIT").ok());
+    parse_fma_split(asked.as_deref(), host_nvidia())
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
@@ -9467,6 +9514,24 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
         self.s.m.select(c, zeros, signed, r)
+    }
+
+    /// A console f32 fused multiply-add (`v_fma_f32`, `v_fmaak_f32`, `v_fmamk_f32`,
+    /// `v_fmac_f32`): when [`fma_split_enabled`] is set, emits separate strict
+    /// `fmul` + `fadd` pinned against `FMad` re-contraction and LLVM `fast` flags
+    /// so NVIDIA's compiler does not shadow sunlit faces in 16x16 blocks in
+    /// `0xab5455fc6abb804f`; otherwise emits DXIL `FMad` (from Golden Hour /
+    /// DILIH 1.4).
+    fn fused(&mut self, a: V, b: V, c: V) -> V {
+        if !fma_split_enabled() {
+            return self.fmad(a, b, c);
+        }
+        let blk = self.cur;
+        let m = self.s.m.bin(blk, Bin::Mul, a, b);
+        let r = self.s.m.bin(blk, Bin::Add, m, c);
+        self.s.m.pin_strict(m);
+        self.s.m.pin_strict(r);
+        r
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -15224,86 +15289,44 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// Decodes the 2-bit raw-view shift (`0, 4, 8, 12`) packed into bits
-    /// `28..29` of a non-`BYTES_IN_HEAP` `SLOT_TABLES` (`t252`) word:
-    /// `(entry >> 26) & 12`.
-    fn packed_shift(&mut self, index: V) -> V {
-        let c = self.cur;
-        let k26 = self.s.m.i32(26);
-        let k12 = self.s.m.i32(12);
-        let shifted = self.s.m.bin(c, Bin::LShr, index, k26);
-        self.s.m.bin(c, Bin::And, shifted, k12)
-    }
-
-    /// [`Self::view_shift_bounded`] of `index`, the word of `src`:
-    /// - When **all** leaves of `src` come from `RootType::Table`
-    ///   (`through_tables(src, true)`), decodes the 2-bit shift directly from
-    ///   `t252` bits `28..29` (`(entry >> 26) & 12`, zero `t253` load!). On
-    ///   raw SRVs (`allow_in_heap == true`), selects `entry << 4` when bit 31
-    ///   (`BYTES_IN_HEAP`) is set; on raw UAVs (`allow_in_heap == false`),
-    ///   returns `packed_shift` directly (`<= 12`).
-    /// - When `!through_tables(src, true)` (pure `ResourceHeap` bindless or
-    ///   mixed `Table` + `ResourceHeap`), falls back to `t253` (`shift_at`),
-    ///   masking `index & 0xCFFF_FFFF` when any leaf is tabled (clears bits
-    ///   `28..29` while preserving bit 31 for `in_heap` / `UMin`).
+    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
+    /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
+    /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
+    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
+    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
+    /// is kept for `in_heap` / `UMin`.
+    ///
+    /// The packed bits are not read. They hold the slot's shift as it was
+    /// when the layer built the table word, while the heap slot and its
+    /// `t253` dword are rewritten in place when the slot takes another view;
+    /// a word built before that rewrite and read after it gives the old
+    /// shift for the new view (black blocks flickering in fog along near
+    /// objects on RX 9070 XT and other GPUs; Voidopcode/Vilocity@fb8666a9).
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
             return (self.shift_at(index), super::shader::CONSTANTS_REACH as u32);
         }
-        let all_tabled = self.through_tables(src, true);
-        let key = (self.cur, index, all_tabled, allow_in_heap);
+        let key = (self.cur, index, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
             return v;
         }
         let c = self.cur;
-        let res = if all_tabled {
-            if let Some((_, k)) = self.s.m.int_k(index) {
-                let w = k as u32;
-                if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                    let off = w.wrapping_shl(4);
-                    (self.s.m.i32(off), off)
-                } else {
-                    let s = (w >> 26) & 12;
-                    (self.s.m.i32(s), s)
-                }
-            } else if !allow_in_heap {
-                (self.packed_shift(index), 12)
-            } else {
-                let zero = self.s.m.i32(0);
-                let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                let packed = self.packed_shift(index);
-                let v = self.s.m.select(c, in_heap, offset, packed);
-                (v, super::shader::CONSTANTS_REACH as u32)
-            }
-        } else if let Some((_, k)) = self.s.m.int_k(index) {
-            let w = k as u32;
-            if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
-                let off = w.wrapping_shl(4);
-                (self.s.m.i32(off), off)
-            } else {
-                let clean_k = self.s.m.i32(w & 0xcfff_ffff);
-                (self.shift_at(clean_k), super::shader::CONSTANTS_REACH as u32)
-            }
+        let mask = self.s.m.i32(0xcfff_ffff);
+        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
+        let zero = self.s.m.i32(0);
+        let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
+        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
+        // into `t253`, which faults smaller test tables and misses L1$ at tail).
+        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
+        let shift = self.shift_at(shift_idx);
+        let res = if !allow_in_heap {
+            (shift, super::shader::CONSTANTS_REACH as u32)
         } else {
-            let mask = self.s.m.i32(0xcfff_ffff);
-            let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
-            let zero = self.s.m.i32(0);
-            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-            // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
-            // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
-            // into `t253`, which faults smaller test tables and misses L1$ at tail).
-            let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
-            let shift = self.shift_at(shift_idx);
-            if !allow_in_heap {
-                (shift, super::shader::CONSTANTS_REACH as u32)
-            } else {
-                let four = self.s.m.i32(4);
-                let offset = self.s.m.bin(c, Bin::Shl, index, four);
-                let v = self.s.m.select(c, in_heap, offset, shift);
-                (v, super::shader::CONSTANTS_REACH as u32)
-            }
+            let four = self.s.m.i32(4);
+            let offset = self.s.m.bin(c, Bin::Shl, index, four);
+            let v = self.s.m.select(c, in_heap, offset, shift);
+            (v, super::shader::CONSTANTS_REACH as u32)
         };
         self.listed_shifts.insert(key, res);
         res
@@ -15972,9 +15995,9 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                // shortcut: DXIL has no fused f32 multiply-add ([`Self::fused`]).
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let r = self.fused(a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -16134,7 +16157,7 @@ impl<'a> Lower<'a> {
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
                 let acc = self.float_of(acc)?;
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fused(a, bb, acc),
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -19010,10 +19033,9 @@ impl<'a> Lower<'a> {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
-                    // unit wide). The level they select is taken from the
-                    // longer of the two, in texels, and sampled directly.
-                    // shortcut: no anisotropic filtering for these samples
-                    // (the longer axis alone decides the level).
+                    // unit wide). The footprint is kept isotropic: the
+                    // longer of the two decides the level.
+                    // shortcut: no anisotropic filtering for these samples.
                     let mut len = [fu; 2];
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
@@ -19026,22 +19048,35 @@ impl<'a> Lower<'a> {
                         *slot = self.unary(24, sum); // square root
                     }
                     let longer = self.binary(35, len[0], len[1]); // maximum
-                    let i32t = self.s.t.i32;
-                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                    let z = self.s.m.i32(0);
-                    let d = self
-                        .s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
-                    let width = self.s.m.extract(c, d, 0);
-                    let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
-                    let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL unary opcode 23 (`Log`) is base-2 log (`log2`); a
-                    // length of 0 gives minus infinity, which the sampler
-                    // clamps to level 0.
-                    let lod = self.unary(23, texels);
                     args.extend(&os);
-                    args.push(lod);
-                    Some(("sampleLevel.f32", 62))
+                    if has_cl {
+                        // SampleLevel adds the sampler's bias after its argument and takes no
+                        // least level, so a level clamped here was then biased below it.
+                        // SampleGrad applies the bias, the sampler's limits and the
+                        // instruction's least level itself (from Legend,
+                        // github.com/fixafail/Legend, GPL-3.0-or-later, by way of GimzzyLarp).
+                        let face = addr_packed(self, coord_base, 2)?;
+                        let face = to_float(self, face);
+                        args.extend(self.cube_lod_gradients(face, longer));
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
+                    } else {
+                        let i32t = self.s.t.i32;
+                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let z = self.s.m.i32(0);
+                        let d = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                        let width = self.s.m.extract(c, d, 0);
+                        let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
+                        let texels = self.s.m.bin(c, Bin::Mul, longer, width);
+                        // DXIL unary opcode 23 (`Log`) is base-2 log (`log2`); a
+                        // length of 0 gives minus infinity, which the sampler
+                        // clamps to level 0.
+                        let lod = self.unary(23, texels);
+                        args.push(lod);
+                        Some(("sampleLevel.f32", 62))
+                    }
                 }
                 63 => {
                     let mut g = vec![fu; 6];
@@ -19339,6 +19374,28 @@ impl<'a> Lower<'a> {
             }
         }
         saw_int
+    }
+
+    /// Two perpendicular direction derivatives of one length, for a cube sample's
+    /// isotropic footprint. A face unit spans two direction units at |major|=1 (see
+    /// [`Self::cube_direction`]): the major axis is left fixed and the other two carry
+    /// the derivatives, YZ on +-X, XZ on +-Y, XY on +-Z.
+    fn cube_lod_gradients(&mut self, face: V, length: V) -> [V; 6] {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let two = self.s.m.f32(2.0f32.to_bits());
+        let four = self.s.m.f32(4.0f32.to_bits());
+        let d = self.s.m.bin(c, Bin::Mul, length, two);
+        let x = self.s.m.cmp(c, pred::OLT, face, two);
+        let xy = self.s.m.cmp(c, pred::OLT, face, four);
+        [
+            self.s.m.select(c, x, zero, d),
+            self.s.m.select(c, x, d, zero),
+            zero,
+            zero,
+            self.s.m.select(c, xy, zero, d),
+            self.s.m.select(c, xy, d, zero),
+        ]
     }
 
     /// The direction a cube sample's face coordinates stand for: the
@@ -23803,16 +23860,32 @@ mod v4_rdna4_compiler_tests {
         let (amd_cmp32, amd_sel32, mut amd_dxil32) = emit_and_count(&f32_prog, true);
         let (non_cmp32, non_sel32, mut non_dxil32) = emit_and_count(&f32_prog, false);
         assert_eq!(amd_cmp32, 0, "AMD v_fract_f32 must omit fcmp oge");
-        assert_eq!(amd_sel32, 0, "AMD v_fract_f32 must omit select clamp");
+        // Table-backed raw UAV emits 1 integer select in `listed_shift_bounded`
+        // (`t253` in-heap guard, Voidopcode/Vilocity@fb8666a9); AMD `v_fract_f32`
+        // must omit the additional float clamp select while non-AMD keeps it.
+        assert_eq!(
+            amd_sel32, 1,
+            "AMD v_fract_f32 must emit only the 1 tabled-UAV shift select (no clamp select)"
+        );
         assert_eq!(non_cmp32, 1, "non-AMD v_fract_f32 must retain fcmp oge");
-        assert_eq!(non_sel32, 1, "non-AMD v_fract_f32 must retain select clamp");
+        assert_eq!(
+            non_sel32,
+            amd_sel32 + 1,
+            "non-AMD v_fract_f32 must retain the 1 select clamp above AMD (amd={amd_sel32}, non={non_sel32})"
+        );
         assert_ne!(amd_dxil32, non_dxil32);
 
         let f16_prog = build_cs(0x5F); // v_fract_f16 (non-0x3F7F_FFFF threshold)
         let (amd_cmp16, amd_sel16, mut amd_dxil16) = emit_and_count(&f16_prog, true);
         let (non_cmp16, non_sel16, mut non_dxil16) = emit_and_count(&f16_prog, false);
-        assert!(amd_cmp16 >= 1 && amd_sel16 >= 1, "AMD v_fract_f16 must retain clamp (cmp={amd_cmp16}, sel={amd_sel16})");
-        assert!(non_cmp16 >= 1 && non_sel16 >= 1, "non-AMD v_fract_f16 must retain clamp (cmp={non_cmp16}, sel={non_sel16})");
+        assert!(
+            amd_cmp16 >= 1 && amd_sel16 >= amd_sel32 + 1,
+            "AMD v_fract_f16 must retain clamp (cmp={amd_cmp16}, sel={amd_sel16}, base={amd_sel32})"
+        );
+        assert!(
+            non_cmp16 >= 1 && non_sel16 >= amd_sel32 + 1,
+            "non-AMD v_fract_f16 must retain clamp (cmp={non_cmp16}, sel={non_sel16}, base={amd_sel32})"
+        );
 
         if let Ok(mut v) = crate::emit::validator::Validator::load(
             crate::emit::validator::Validator::default_path().as_deref(),
@@ -24448,5 +24521,190 @@ mod dead_lds_tests {
         body.extend_from_slice(&buffer_store_dword(2, 12, 0));
         let dxil = lower_lds_cs(&body);
         assert_eq!(count_tgsm_globals(&dxil), 0, "ds_swizzle_b32 does not touch LDS");
+    }
+}
+
+#[cfg(test)]
+mod point_rounds_tests {
+    use super::point_rounds;
+
+    #[test]
+    fn only_point_samplers_that_do_not_truncate_round() {
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert!(point_rounds(clamp, 0));
+        assert!(point_rounds(clamp, 1 << 26), "point mip filter");
+        assert!(!point_rounds(clamp | 1 << 27, 0), "truncating sampler");
+        assert!(!point_rounds(clamp, 1 << 20), "linear magnification");
+        assert!(!point_rounds(clamp, 1 << 22), "linear minification");
+        assert!(!point_rounds(clamp, 2 << 26), "linear mip filter");
+    }
+}
+
+#[cfg(test)]
+mod fma_split_tests {
+    use super::super::TEST_SELECTIVE_FAST_FP;
+    use super::{TEST_FMA_SPLIT, TEST_HOST_AMD, TEST_HOST_NVIDIA, parse_fma_split};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(sdst: u8, sbase: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (sdst as u32) << 6 | (sbase as u32 >> 1),
+            (125 << 25) | (offset & 0x001F_FFFF),
+        ]
+    }
+
+    const fn buffer_load_dword_off(vdata: u8, srsrc: u8, off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x0C << 18 | (off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    const fn v_fma_f32(vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0xD400_0000 | (0x14B << 16) | (vdst as u32),
+            ((src2 as u32) << 18) | ((src1 as u32) << 9) | (src0 as u32),
+        ]
+    }
+
+    const fn v_add_f32(vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (0x03 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+    }
+
+    #[test]
+    fn fma_split_defaults_to_nvidia_and_pins_strict_under_selective_fast_fp() {
+        assert!(parse_fma_split(None, true));
+        assert!(!parse_fma_split(None, false));
+        assert!(!parse_fma_split(Some("0"), true));
+        assert!(!parse_fma_split(Some("off"), true));
+        assert!(parse_fma_split(Some("1"), false));
+        assert!(parse_fma_split(Some("on"), false));
+        assert!(
+            crate::SWITCHES.contains(&"LARP_FMA_SPLIT"),
+            "LARP_FMA_SPLIT must be in SWITCHES so shader/pipeline caches stay isolated"
+        );
+
+        let build = |split: bool| -> Vec<u8> {
+            let prev_fp = TEST_SELECTIVE_FAST_FP.replace(Some(true));
+            let prev_amd = TEST_HOST_AMD.replace(Some(false));
+            let prev_nv = TEST_HOST_NVIDIA.replace(Some(split));
+            let prev_split = TEST_FMA_SPLIT.replace(Some(split));
+            let mut words = vec![s_mov_b32(1, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 0, 0));
+            words.extend_from_slice(&buffer_load_dword_off(1, 8, 0));
+            words.extend_from_slice(&buffer_load_dword_off(2, 8, 4));
+            words.extend_from_slice(&buffer_load_dword_off(3, 8, 8));
+            // v4 = fma(v1, v2, v3)
+            words.extend_from_slice(&v_fma_f32(4, 256 + 1, 256 + 2, 256 + 3));
+            // v5 = v4 + v1 (separate non-FMA add: must keep 0x1f fast math)
+            words.push(v_add_f32(5, 4, 256 + 1));
+            words.extend_from_slice(&buffer_store_dword(5, 8));
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 3 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            TEST_FMA_SPLIT.set(prev_split);
+            TEST_HOST_NVIDIA.set(prev_nv);
+            TEST_HOST_AMD.set(prev_amd);
+            TEST_SELECTIVE_FAST_FP.set(prev_fp);
+            lowered.dxil
+        };
+
+        let dxil_fmad = build(false);
+        let dxil_split = build(true);
+
+        let names_of = |dxil: &[u8]| -> Vec<String> {
+            let mut names = Vec::new();
+            super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+                if blk == Some(14) && code == 1 && ops.len() > 1 {
+                    names.push(ops[1..].iter().map(|&c| c as u8 as char).collect());
+                }
+            });
+            names
+        };
+        let fast_bin_count = |dxil: &[u8]| -> usize {
+            let mut n = 0usize;
+            super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+                if blk == Some(12) && code == 2 && ops.len() == 4 && ops[3] == 0x1f {
+                    n += 1;
+                }
+            });
+            n
+        };
+
+        assert!(
+            names_of(&dxil_fmad).iter().any(|n| n == "dx.op.tertiary.f32"),
+            "with FMA split off, v_fma_f32 must emit dx.op.tertiary.f32 (FMad)"
+        );
+        assert!(
+            !names_of(&dxil_split).iter().any(|n| n == "dx.op.tertiary.f32"),
+            "with FMA split on, v_fma_f32 must stay split and NOT re-contract into FMad"
+        );
+        // The separate non-FMA v_add_f32 still carries 0x1f fast math, while the
+        // two split FMA ops (fmul + fadd) stay strictly IEEE-exact (no 0x1f).
+        assert_eq!(
+            fast_bin_count(&dxil_split),
+            1,
+            "only the separate non-FMA add should carry 0x1f; split fmul+fadd must stay strict"
+        );
     }
 }

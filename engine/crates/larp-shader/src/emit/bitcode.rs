@@ -300,6 +300,10 @@ pub(crate) struct Module {
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`).
     strict_outputs: Vec<u32>,
+    /// Individual instructions pinned strictly IEEE-exact (skipping `FMad`
+    /// contraction and LLVM `fast` flags without pulling their backward cone
+    /// into strict mode), used by `LARP_FMA_SPLIT`.
+    pinned_strict: Vec<u32>,
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (only when `fast_fp` is on).
     allow_fmad_contract: bool,
@@ -1411,6 +1415,15 @@ impl Module {
         self.strict_outputs = ids;
     }
 
+    /// Pins an individual instruction strictly IEEE-exact (skipping `FMad`
+    /// contraction and LLVM `fast` flags) without pulling its backward cone
+    /// into strict mode.
+    pub fn pin_strict(&mut self, v: V) {
+        if let V::Inst(idx) = v {
+            self.pinned_strict.push(idx);
+        }
+    }
+
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
@@ -1603,6 +1616,24 @@ impl Module {
             for_each_operand(&self.insts[i as usize].op, |v| {
                 mark(v, &mut strict, &mut work);
             });
+        }
+        for &idx in &self.pinned_strict {
+            if (idx as usize) < strict.len() {
+                strict[idx as usize] = true;
+                // Keep direct `Bin::Mul` operands of a pinned split add/sub
+                // strict even if CSE merged the multiply with an earlier one,
+                // so the driver cannot re-fuse `fmul fast + fadd` into FFMA.
+                if let Op::Bin(Bin::Add | Bin::Sub, a, b) = self.insts[idx as usize].op {
+                    for v in [a, b] {
+                        if let V::Inst(m) = v
+                            && (m as usize) < strict.len()
+                            && matches!(self.insts[m as usize].op, Op::Bin(Bin::Mul, ..))
+                        {
+                            strict[m as usize] = true;
+                        }
+                    }
+                }
+            }
         }
         strict
     }

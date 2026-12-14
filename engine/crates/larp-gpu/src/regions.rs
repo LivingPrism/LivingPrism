@@ -91,6 +91,9 @@ const WHY_WORDS: [&str; WHYS] =
 struct Region {
     base: usize,
     len: usize,
+    /// Monotonic generation stamped on every insert/update so `released_if`
+    /// can never prune a newer VA reservation that reused `base` (ABA-safe).
+    seq: u64,
     /// The allocation type, XMem flags and protection as the title passed
     /// them.
     kind: u32,
@@ -98,6 +101,8 @@ struct Region {
     protect: u32,
     counts: [AtomicU64; COUNTS],
 }
+
+static NEXT_REGION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 /// The same counts for memory in no reservation.
@@ -1325,6 +1330,12 @@ fn publish_graphics_heap<const INLINE: usize>(snapshot: &RangeSnapshot<INLINE>, 
     snapshot.publish(Some(&runs[..n]));
 }
 
+fn publish_all(regions: &[Region]) {
+    publish_exec_read(&EXEC_READ_FAST, regions);
+    publish_gpu_ro(&GPU_RO_FAST, regions);
+    publish_graphics_heap(&GRAPHICS_HEAP_FAST, regions);
+}
+
 /// The title reserved `[base, base + len)` with these arguments of
 /// `XMemVirtualAlloc`. A reservation inside an earlier one (the parts of a
 /// placeholder the title split, each with its own protection) is kept beside
@@ -1341,21 +1352,59 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if !title_placed {
+        let end = base.saturating_add(len);
+        regions.retain(|r| r.base >= end || base >= r.base.saturating_add(r.len));
+    }
+    let seq = NEXT_REGION_SEQ.fetch_add(1, Relaxed);
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
-        (r.kind, r.flags, r.protect) = (kind, flags, protect);
+        (r.seq, r.kind, r.flags, r.protect) = (seq, kind, flags, protect);
     } else {
         regions.push(Region {
             base,
             len,
+            seq,
             kind,
             flags,
             protect,
             counts: [const { AtomicU64::new(0) }; COUNTS],
         });
     }
-    publish_exec_read(&EXEC_READ_FAST, &regions);
-    publish_gpu_ro(&GPU_RO_FAST, &regions);
-    publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    publish_all(&regions);
+}
+
+/// Returns the latest generation number of any title reservation starting at
+/// `base`, captured *before* `VirtualFree` so [`released_if`] cannot prune a
+/// newer reservation that reused `base` on another thread (VA-reuse ABA guard).
+pub fn snapshot_seq(base: usize) -> Option<u64> {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    regions.iter().filter(|r| r.base == base).map(|r| r.seq).max()
+}
+
+/// Removes a released title reservation at `base` (and any split child
+/// reservations within it) whose generation is `<= max_seq` from `REGIONS`
+/// and refreshes the fast snapshots. Newer reservations that reused `base`
+/// (`r.seq > max_seq`) are preserved intact.
+pub fn released_if(base: usize, max_seq: u64) {
+    let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    let max_len = regions
+        .iter()
+        .filter(|r| r.base == base && r.seq <= max_seq)
+        .map(|r| r.len)
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        return;
+    }
+    let end = base.saturating_add(max_len);
+    regions.retain(|r| !(r.seq <= max_seq && r.base >= base && r.base.saturating_add(r.len) <= end));
+    publish_all(&regions);
+}
+
+/// Removes a released title reservation at `base` (and any split child
+/// reservations within it) from `REGIONS` and refreshes the fast snapshots.
+pub fn released(base: usize) {
+    released_if(base, u64::MAX);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -2411,6 +2460,7 @@ mod tests {
         let make_region = |base: usize, len: usize, flags: u64, protect: u32| Region {
             base,
             len,
+            seq: 0,
             kind: 0,
             flags,
             protect,
@@ -2514,6 +2564,7 @@ mod tests {
         let mk = |base, len, protect| Region {
             base,
             len,
+            seq: 0,
             kind: 0,
             flags: GRAPHICS_HEAP,
             protect,
@@ -2573,6 +2624,36 @@ mod tests {
             mk(0x6000_0800, 0x1000, 0x2404),
         ];
         assert_eq!(effective_gpu_ro_ranges(&tie), vec![(0x6000_0000, 0x6000_0800)]);
+    }
+
+    #[test]
+    fn released_and_non_placed_reuse_prune_stale_gpu_ro_regions() {
+        let base = 0x7300_0000_0000usize;
+        let child = base + 0x2_0000;
+        // Reserve GPU-RO parent + nested GPU-RW split child.
+        reserved(base, 0x8_0000, 0x2000, 0, 0x1000, false);
+        assert_eq!(writable_subranges(base as u64, 0x1000), Some(vec![]));
+
+        reserved(child, 0x2_0000, 0x1000, 0, 0x2000, true);
+        assert_eq!(writable_subranges(base as u64, 0x1000), Some(vec![]));
+        assert_eq!(writable_subranges(child as u64, 0x1000), None);
+        assert_eq!(
+            writable_subranges(base as u64, 0x3_0000),
+            Some(vec![(child as u64, (child + 0x1_0000) as u64)])
+        );
+        assert_eq!(writable_subranges((child + 0x2_0000) as u64, 0x1000), Some(vec![]));
+
+        // Releasing parent base removes parent and split child from REGIONS + snapshots.
+        released(base);
+        assert_eq!(writable_subranges(base as u64, 0x1000), None);
+        assert_eq!(writable_subranges((child + 0x2_0000) as u64, 0x1000), None);
+
+        // Simulate missed free before host allocates a writable range at an overlapping base.
+        reserved(base, 0x4_0000, 0x2000, 0, 0x1000, false);
+        assert_eq!(writable_subranges((base + 0x1_0000) as u64, 0x1000), Some(vec![]));
+        reserved(base + 0x1_0000, 0x2_0000, 0x2000, 0, 0x2000, false);
+        assert_eq!(writable_subranges((base + 0x1_0000) as u64, 0x1000), None);
+        released(base + 0x1_0000);
     }
 
     #[test]

@@ -98,17 +98,22 @@ pub fn open_graphics_menu() {
     let Some(s) = guard.as_mut() else {
         return;
     };
-    let was_open = s.menu.open && s.menu.in_tab;
+    let was_open = s.menu.open && s.menu.in_tab && !s.menu.restart_modal_only;
     s.menu.open = true;
     s.menu.in_tab = true;
+    s.menu.restart_modal_only = false;
     s.menu.opened_from_hook = true;
     s.menu.swallow = None;
     s.menu.note = None;
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.restart_confirm = None;
     super::set_menu_open(true);
     if !was_open {
+        if s.menu.restart_snapshot.is_none() {
+            snapshot_restart_settings(s);
+        }
         show(s);
         tracing::info!("settings: opened native in-tab Graphics menu");
     }
@@ -123,17 +128,20 @@ pub fn open_landing_settings_menu() {
     let Some(s) = guard.as_mut() else {
         return;
     };
-    let was_open = s.menu.open;
+    let was_open = s.menu.open && !s.menu.restart_modal_only;
     s.menu.open = true;
     s.menu.in_tab = false;
+    s.menu.restart_modal_only = false;
     s.menu.opened_from_hook = true;
     s.menu.swallow = None;
     s.menu.note = None;
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.restart_confirm = None;
     super::set_menu_open(true);
     if !was_open {
+        snapshot_restart_settings(s);
         show(s);
         tracing::info!("settings: opened standalone Landing Settings overlay");
     }
@@ -152,6 +160,59 @@ pub fn close_graphics_menu() {
     }
     close_passthrough(s);
     tracing::debug!("settings: closed native in-tab Graphics menu");
+}
+
+/// Captures the pre-session snapshot of all options when entering GTA VI's
+/// native in-game `CSettingsScreen` (`OnEnter`), so exiting can accurately
+/// detect whether any restart-required (`When::Start(_)`) setting changed.
+pub fn begin_native_settings_session() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    snapshot_restart_settings(s);
+}
+
+/// Returns `true` when one or more unlocked restart-required (`When::Start(_)`)
+/// settings differ from their pre-session snapshot.
+pub fn has_pending_restart_changes() -> bool {
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return false;
+    };
+    has_pending_restart_changes_in(s)
+}
+
+/// Clears any stored pre-session restart snapshot when exiting native Settings
+/// without pending restart-required edits.
+pub fn clear_restart_session() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    s.menu.restart_snapshot = None;
+}
+
+/// Opens the classic GTA V PC Restart Confirmation Modal directly over the
+/// live game frame (without drawing the full settings screen behind it).
+pub fn open_restart_confirm_modal() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    s.menu.open = true;
+    s.menu.in_tab = false;
+    s.menu.restart_modal_only = true;
+    s.menu.opened_from_hook = true;
+    s.menu.swallow = None;
+    s.menu.note = None;
+    s.menu.review = None;
+    s.menu.look.choosing = None;
+    s.menu.look.ask_reset = false;
+    s.menu.look.restart_confirm = Some(super::look::RestartChoice::RestartNow);
+    super::set_menu_open(true);
+    show(s);
+    tracing::info!("settings: opened standalone Restart Confirmation modal");
 }
 
 /// Whether the last press came from a pad (the new look shows its buttons).
@@ -270,7 +331,7 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
-    open: bool,
+    pub(super) open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -315,6 +376,92 @@ pub(super) struct Menu {
     /// True while hosted live inside GTA VI's real `Settings -> Graphics` tab
     /// (transparent top bar, single list, seamless L1/R1/B passthrough).
     pub(super) in_tab: bool,
+    /// Pre-session snapshot of `wanted` picks for every option in `s.opts`.
+    /// Captured when entering Settings (Landing `[Y]`, F10, or native
+    /// `CSettingsScreen::OnEnter`) to detect pending `When::Start(_)` changes
+    /// and support `Discard Changes` in the Restart Confirmation Modal.
+    pub(super) restart_snapshot: Option<Vec<Pick>>,
+    /// True when showing ONLY the standalone GTA V PC Restart Confirmation
+    /// Modal directly over the live game frame (after exiting native
+    /// `CSettingsScreen`).
+    pub(super) restart_modal_only: bool,
+}
+
+pub(super) fn snapshot_restart_settings(s: &mut State) {
+    s.menu.restart_snapshot = Some(s.opts.iter().map(|o| o.wanted).collect());
+}
+
+pub(super) fn has_pending_restart_changes_in(s: &State) -> bool {
+    let Some(snap) = s.menu.restart_snapshot.as_ref() else {
+        return false;
+    };
+    s.opts.iter().enumerate().any(|(i, o)| {
+        o.env.is_none()
+            && matches!(o.when(s.live), When::Start(_))
+            && snap.get(i).is_some_and(|&before| before != o.wanted)
+    })
+}
+
+/// Flushes `settings.ini` cleanly before triggering an automatic restart.
+pub(super) fn flush_settings_file(s: &State) {
+    if s.path.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(e) = save(&s.path, &s.file.text()) {
+        tracing::warn!(
+            path = %s.path.display(),
+            %e,
+            "settings: failed to flush settings.ini before restart"
+        );
+    }
+}
+
+/// Reverts every restart-required (`When::Start(_)`) setting modified during
+/// the current settings session back to its pre-session snapshot (both
+/// in-memory `opt.wanted` and persisted `settings.ini`), leaving live
+/// (`When::Now`) settings untouched.
+pub(super) fn discard_pending_restart_changes(s: &mut State) {
+    let Some(snap) = s.menu.restart_snapshot.take() else {
+        return;
+    };
+    let mut reverted = Vec::new();
+    for (i, opt) in s.opts.iter_mut().enumerate() {
+        let Some(&before) = snap.get(i) else {
+            continue;
+        };
+        if opt.env.is_some()
+            || !matches!(opt.when(s.live), When::Start(_))
+            || opt.wanted == before
+        {
+            continue;
+        }
+        opt.wanted = before;
+        let text = before.map_or("default", |idx| opt.def.choices[idx].text);
+        s.file.set(opt.def.key, text, opt.def.page);
+        reverted.push(format!("{}={}", opt.def.key, opt.text(before)));
+    }
+    if !reverted.is_empty() {
+        if !s.path.as_os_str().is_empty() {
+            if let Err(e) = save(&s.path, &s.file.text()) {
+                tracing::warn!(
+                    path = %s.path.display(),
+                    %e,
+                    "settings: failed to save settings.ini after discarding restart-required changes"
+                );
+            } else {
+                println!(
+                    "settings       menu: discarded restart-required changes ({}); written to {}",
+                    reverted.join(", "),
+                    s.path.display()
+                );
+            }
+        } else {
+            println!(
+                "settings       menu: discarded restart-required changes ({})",
+                reverted.join(", ")
+            );
+        }
+    }
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -645,7 +792,7 @@ pub fn input_with_outcome(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> PollOu
 
     if s.menu.open && s.menu.opened_from_hook {
         s.menu.opened_from_hook = false;
-        const ENTRY_MASK: u32 = PREV_PAGE | NEXT_PAGE | CONFIRM | BACK | TOGGLE | RESET;
+        const ENTRY_MASK: u32 = PREV_PAGE | NEXT_PAGE | CONFIRM | BACK | TOGGLE | RESET | RESET_ALL;
         let activating = held & ENTRY_MASK;
         if activating != 0 {
             s.menu.held = activating;
@@ -667,11 +814,17 @@ pub fn input_with_outcome(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> PollOu
     }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
+            if s.menu.restart_modal_only {
+                s.menu.restart_snapshot = None;
+            }
             close(s);
             return BLOCKED;
         } else if f10_debug_enabled() {
             s.menu.open = true;
             s.menu.in_tab = false;
+            s.menu.restart_modal_only = false;
+            s.menu.look.restart_confirm = None;
+            snapshot_restart_settings(s);
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -701,6 +854,7 @@ pub fn input_with_outcome(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> PollOu
         && s.menu.review.is_none()
         && s.menu.look.choosing.is_none()
         && !s.menu.look.ask_reset
+        && s.menu.look.restart_confirm.is_none()
         && (pressed & (PREV_PAGE | NEXT_PAGE | BACK)) != 0
     {
         let handoff = if (pressed & PREV_PAGE) != 0 {
@@ -738,10 +892,12 @@ pub fn input_with_outcome(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> PollOu
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.in_tab = false;
+    s.menu.restart_modal_only = false;
     s.menu.opened_from_hook = false;
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.restart_confirm = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -765,10 +921,12 @@ pub(super) fn close(s: &mut State) {
 pub(super) fn close_passthrough(s: &mut State) {
     s.menu.open = false;
     s.menu.in_tab = false;
+    s.menu.restart_modal_only = false;
     s.menu.opened_from_hook = false;
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.restart_confirm = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -797,7 +955,7 @@ fn act_on(s: &mut State, act: u32) {
         super::recommend::act_on(s, act);
         return;
     }
-    if !classic(s) {
+    if s.menu.restart_modal_only || !classic(s) {
         super::look::act_on(s, act);
         return;
     }
@@ -1111,9 +1269,13 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = if s.path.as_os_str().is_empty() {
+        "not written (no path)".to_owned()
+    } else {
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        }
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
@@ -1469,7 +1631,7 @@ fn show(s: &mut State) {
         super::recommend::show(s);
         return;
     }
-    if !classic(s) && super::look::show(s) {
+    if (s.menu.restart_modal_only || !classic(s)) && super::look::show(s) {
         return;
     }
     show_classic(s);
@@ -1886,5 +2048,214 @@ mod dialog_cap_tests {
 
         let s = take_state();
         assert!(s.menu.swallow.is_none());
+    }
+
+    fn install_with_settings(ini_path: std::path::PathBuf) -> (usize, usize) {
+        let text = if ini_path.as_os_str().is_empty() {
+            String::new()
+        } else {
+            std::fs::read_to_string(&ini_path).unwrap_or_default()
+        };
+        let mut opts: Vec<super::super::Opt> = super::super::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let res_idx = opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        let gamma_idx = opts.iter().position(|o| o.def.key == "gamma").unwrap();
+        let p1080 = opts[res_idx].def.choices.iter().position(|c| c.text == "1920x1080");
+        let g15 = opts[gamma_idx].def.choices.iter().position(|c| c.text == "15");
+        opts[res_idx].wanted = p1080;
+        opts[res_idx].running = p1080;
+        opts[gamma_idx].wanted = g15;
+        opts[gamma_idx].running = g15;
+        *super::super::state() = Some(super::super::State {
+            path: ini_path,
+            file: super::super::file::File::parse(&text),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        });
+        (res_idx, gamma_idx)
+    }
+
+    #[test]
+    fn landing_settings_absorbs_held_y_and_closes_cleanly_without_restart_edits() {
+        let _held = super::super::test_globals();
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_f10_debug_override_for_test(None);
+                let _ = super::super::state().take();
+                super::super::set_menu_open(false);
+            }
+        }
+        let _cleanup = Cleanup;
+        set_f10_debug_override_for_test(Some(false));
+
+        let _ = install_with_settings(std::path::PathBuf::new());
+        open_landing_settings_menu();
+        assert!(is_open());
+        {
+            let guard = super::super::state();
+            let s = guard.as_ref().unwrap();
+            assert!(!s.menu.in_tab);
+            assert!(!s.menu.restart_modal_only);
+            assert!(s.menu.restart_snapshot.is_some());
+        }
+
+        // Holding `[Y]` (RESET_ALL) on the first poll after Landing Screen activation
+        // must be absorbed cleanly without popping up "Restore All Defaults?".
+        assert!(input_with_state(RESET_ALL, 0, &[]));
+        assert!(is_open());
+        assert!(!super::super::state().as_ref().unwrap().menu.look.ask_reset);
+
+        // Release and press BACK with no restart-required changes: closes cleanly with zero modal.
+        assert!(input_with_state(0, 0, &[]));
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(!is_open());
+        assert!(super::super::state().as_ref().unwrap().menu.look.restart_confirm.is_none());
+    }
+
+    #[test]
+    fn standalone_restart_modal_session_flow_supports_discard_later_and_restart_now() {
+        let _held = super::super::test_globals();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "larp_menu_restart_modal_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let ini_path = temp_dir.join("settings.ini");
+
+        struct Cleanup {
+            dir: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_f10_debug_override_for_test(None);
+                super::super::look::set_restart_test_hook(0);
+                let _ = super::super::state().take();
+                super::super::set_menu_open(false);
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _cleanup = Cleanup { dir: temp_dir.clone() };
+        set_f10_debug_override_for_test(Some(false));
+
+        std::fs::write(&ini_path, "resolution = 1920x1080\ngamma = 15\n").unwrap();
+        let (res_idx, gamma_idx) = install_with_settings(ini_path.clone());
+        let orig_res_menu_idx = {
+            let g = super::super::state();
+            index(g.as_ref().unwrap().opts[res_idx].wanted)
+        };
+        let p4k_menu_idx = {
+            let g = super::super::state();
+            let pos = g.as_ref().unwrap().opts[res_idx]
+                .def
+                .choices
+                .iter()
+                .position(|c| c.text == "3840x2160")
+                .unwrap();
+            pos + 1
+        };
+        let g20_menu_idx = {
+            let g = super::super::state();
+            let pos = g.as_ref().unwrap().opts[gamma_idx]
+                .def
+                .choices
+                .iter()
+                .position(|c| c.text == "20")
+                .unwrap();
+            pos + 1
+        };
+
+        // 1. Native Settings OnEnter snapshots options; When::Now-only edit does not trigger modal.
+        begin_native_settings_session();
+        assert!(!has_pending_restart_changes());
+        let _ = super::super::set_aaa_option_by_index("gamma", g20_menu_idx);
+        assert!(!has_pending_restart_changes());
+
+        // 2. Changing and reverting a When::Start option does not trigger modal.
+        let _ = super::super::set_aaa_option_by_index("resolution", p4k_menu_idx);
+        assert!(has_pending_restart_changes());
+        let _ = super::super::set_aaa_option_by_index("resolution", orig_res_menu_idx);
+        assert!(!has_pending_restart_changes());
+
+        // 3. Changing resolution and closing native Settings opens standalone modal;
+        //    held BACK is absorbed; DOWN x2 -> Discard Changes reverts resolution only.
+        let _ = super::super::set_aaa_option_by_index("resolution", p4k_menu_idx);
+        assert!(has_pending_restart_changes());
+        open_restart_confirm_modal();
+        assert!(is_open());
+        assert!(super::super::state().as_ref().unwrap().menu.restart_modal_only);
+        assert_eq!(
+            super::super::state().as_ref().unwrap().menu.look.restart_confirm,
+            Some(super::super::look::RestartChoice::RestartNow)
+        );
+        // Held BACK from closing CSettingsScreen is absorbed cleanly on frame 1.
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(is_open());
+        assert!(input_with_state(0, 0, &[]));
+        // DOWN advances RestartNow -> RestartLater -> DiscardChanges (independent of EN/AR RTL).
+        assert!(input_with_state(DOWN, 0, &[]));
+        assert!(input_with_state(0, 0, &[]));
+        assert!(input_with_state(DOWN, 0, &[]));
+        assert!(input_with_state(0, 0, &[]));
+        assert_eq!(
+            super::super::state().as_ref().unwrap().menu.look.restart_confirm,
+            Some(super::super::look::RestartChoice::DiscardChanges)
+        );
+        assert!(input_with_state(CONFIRM, 0, &[0x0D]));
+        assert!(!is_open());
+        assert!(!has_pending_restart_changes());
+        assert_eq!(
+            index(super::super::state().as_ref().unwrap().opts[res_idx].wanted),
+            orig_res_menu_idx
+        );
+        assert_eq!(
+            index(super::super::state().as_ref().unwrap().opts[gamma_idx].wanted),
+            g20_menu_idx
+        );
+        let disk = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(disk.contains("resolution = 1920x1080"), "{disk}");
+        assert!(disk.contains("gamma = 20"), "{disk}");
+
+        // 4. Fresh BACK on standalone modal behaves safely as Restart Later (keeps saved settings).
+        begin_native_settings_session();
+        let _ = super::super::set_aaa_option_by_index("resolution", p4k_menu_idx);
+        open_restart_confirm_modal();
+        assert!(input_with_state(0, 0, &[]));
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(!is_open());
+        assert!(!has_pending_restart_changes());
+        let disk = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(disk.contains("resolution = 3840x2160"), "{disk}");
+
+        // 5. Restart Now flushes settings.ini, invokes restart hook, and closes cleanly.
+        begin_native_settings_session();
+        let _ = super::super::set_aaa_option_by_index("resolution", orig_res_menu_idx);
+        open_restart_confirm_modal();
+        assert!(input_with_state(0, 0, &[]));
+        super::super::look::set_restart_test_hook(1);
+        assert!(input_with_state(CONFIRM, 0, &[0x0D]));
+        assert_eq!(super::super::look::restart_test_hook_state(), 2);
+        assert!(!is_open());
+        assert!(!has_pending_restart_changes());
+        let disk = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(disk.contains("resolution = 1920x1080"), "{disk}");
+
+        clear_restart_session();
+        assert!(!has_pending_restart_changes());
     }
 }

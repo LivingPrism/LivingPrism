@@ -34,8 +34,10 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, InTabHandoff, LEFT, NEXT_PAGE, PREV_PAGE, PollOutcome,
-    RESET, RESET_ALL, RIGHT, TOGGLE, UP, close_graphics_menu, f10_debug_enabled, from_pad,
+    RESET, RESET_ALL, RIGHT, TOGGLE, UP, begin_native_settings_session, clear_restart_session,
+    close_graphics_menu, f10_debug_enabled, from_pad, has_pending_restart_changes,
     input_with_outcome, input_with_state, is_open, open_graphics_menu, open_landing_settings_menu,
+    open_restart_confirm_modal,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow, set_f10_debug_override_for_test};

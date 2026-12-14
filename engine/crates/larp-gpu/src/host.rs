@@ -1145,6 +1145,7 @@ fn sweep() {
     crate::resource::let_go_idle_placed();
     crate::texture::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::detile_gpu::trim_idle();
     crate::heaps::second();
     crate::poolheap::reclaim_stale();
     let finished = finished();
@@ -4011,6 +4012,90 @@ pub(crate) fn probe_primary_adapter_is_amd() -> bool {
     })
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgWorkOutcome {
+    OptedOut,
+    SkippedDebugLayer,
+    Unsupported,
+    Disabled,
+    Refused(windows::core::HRESULT),
+}
+
+#[inline]
+fn parse_disable_bg_work_env(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0"))
+}
+
+fn disable_bg_work_enabled() -> bool {
+    parse_disable_bg_work_env(std::env::var("LARP_DISABLE_BG_WORK").ok().as_deref())
+}
+
+/// Ask Direct3D 12 (`ID3D12Device6::SetBackgroundProcessingMode`) to disable
+/// driver background shader re-optimization bursts during live gameplay when
+/// the adapter advertises `D3D12_OPTIONS6::BackgroundProcessingSupported`
+/// (`LARP_DISABLE_BG_WORK`, default ON `!= "0"`). Skips cleanly under the
+/// D3D12 debug layer and treats unsupported or refused (`E_ACCESSDENIED` when
+/// Windows Developer Mode is off) outcomes as non-fatal.
+fn apply_disable_background_work(
+    device: &ID3D12Device,
+    enabled: bool,
+    debug_layer: bool,
+) -> BgWorkOutcome {
+    if !enabled {
+        tracing::info!("host device: D3D12 background shader work left default (LARP_DISABLE_BG_WORK=0)");
+        return BgWorkOutcome::OptedOut;
+    }
+    if debug_layer {
+        tracing::debug!("host device: skipping SetBackgroundProcessingMode while D3D12 debug layer is active");
+        return BgWorkOutcome::SkippedDebugLayer;
+    }
+    let mut opts6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+    // SAFETY: plain feature query on a live D3D12 device into a local struct.
+    let supported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS6,
+            (&raw mut opts6).cast(),
+            std::mem::size_of_val(&opts6) as u32,
+        )
+    }
+    .is_ok()
+        && opts6.BackgroundProcessingSupported.as_bool();
+    if !supported {
+        tracing::debug!("host device: BackgroundProcessingSupported=false; leaving background work default");
+        return BgWorkOutcome::Unsupported;
+    }
+    let Ok(dev6) = device.cast::<ID3D12Device6>() else {
+        tracing::debug!("host device: ID3D12Device6 unavailable; leaving background work default");
+        return BgWorkOutcome::Unsupported;
+    };
+    let mut further = windows::core::BOOL(0);
+    // SAFETY: live ID3D12Device6 and local out-param; non-fatal if refused.
+    match unsafe {
+        dev6.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            Some(&raw mut further),
+        )
+    } {
+        Ok(()) => {
+            tracing::info!(
+                further = further.as_bool(),
+                "host device: disabled D3D12 driver background shader work (LARP_DISABLE_BG_WORK)"
+            );
+            BgWorkOutcome::Disabled
+        }
+        Err(e) => {
+            tracing::debug!(
+                error = %e,
+                "host device: SetBackgroundProcessingMode refused (Windows Developer Mode may be off); continuing normally"
+            );
+            BgWorkOutcome::Refused(e.code())
+        }
+    }
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
@@ -4070,6 +4155,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
+                        let _ = apply_disable_background_work(&dev, disable_bg_work_enabled(), d3d12_debug_on());
                         return Ok(dev);
                     }
                     Err(e) => {
@@ -4124,6 +4210,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
         );
         crate::amdgen::set_host(d.VendorId, d.DeviceId);
     }
+    let _ = apply_disable_background_work(&device, disable_bg_work_enabled(), d3d12_debug_on());
     Ok(device)
 }
 
@@ -4234,6 +4321,11 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// Twin subresources whose contents already mirror their colour twins from
+    /// an earlier `twin_out` in the same host list recording, invalidated on any
+    /// write/discard/aliasing to the depth texture.
+    twins_kept: Mutex<TwinsKept>,
+    has_kept: std::sync::atomic::AtomicBool,
     /// Depth-plane twin passes deferred from a `COMPUTE` list (`twin_out`
     /// where `twin.plane.is_some()`): executed on `queues[GRAPHICS]` behind
     /// the compute submission so a compute list never records draw commands.
@@ -4807,11 +4899,103 @@ fn record_plane_pass(
     (!lease.slots.is_empty()).then_some(lease)
 }
 
+#[derive(Default)]
+struct TwinsKept(Vec<(usize, usize, u64)>);
+
+impl TwinsKept {
+    fn given(&mut self, depth: usize, twin: usize, bits: Option<u64>) {
+        let Some(bits) = bits.filter(|&b| b != 0) else {
+            self.written(depth);
+            return;
+        };
+        if let Some(entry) = self.0.iter_mut().find(|e| e.0 == depth) {
+            if entry.1 == twin {
+                entry.2 |= bits;
+            } else {
+                *entry = (depth, twin, bits);
+            }
+        } else {
+            self.0.push((depth, twin, bits));
+        }
+    }
+
+    fn taken(&mut self, depth: usize, twin: usize, bits: Option<u64>) -> bool {
+        let Some(bits) = bits.filter(|&b| b != 0) else {
+            return false;
+        };
+        let Some(pos) = self.0.iter().position(|e| e.0 == depth) else {
+            return false;
+        };
+        if self.0[pos].1 != twin {
+            self.0.swap_remove(pos);
+            return false;
+        }
+        if self.0[pos].2 & bits != bits {
+            return false;
+        }
+        self.0[pos].2 &= !bits;
+        if self.0[pos].2 == 0 {
+            self.0.swap_remove(pos);
+        }
+        true
+    }
+
+    fn written(&mut self, depth: usize) {
+        self.0.retain(|e| e.0 != depth);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+    let Some(total) = mips.checked_mul(slices) else {
+        return Vec::new();
+    };
+    if sub[1] == 0 {
+        return (sub[0] < total).then_some(sub[0]).into_iter().collect();
+    }
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let mut out = Vec::new();
+    for slice in sub[2]..slice_end {
+        for mip in sub[0]..mip_end {
+            out.push(mip + slice * mips);
+        }
+    }
+    out
+}
+
+fn twin_subresources_for_shape(shape: [u32; 3], sub: [u32; 6]) -> Option<u64> {
+    let [mips, slices, _] = shape;
+    let count = mips.checked_mul(slices)?;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    if crate::barriers::is_whole(sub) {
+        return Some(if count == 64 { u64::MAX } else { (1u64 << count) - 1 });
+    }
+    let mut bits = 0u64;
+    for index in twin_copy_indices(sub, mips, slices) {
+        bits |= 1u64 << index;
+    }
+    (bits != 0).then_some(bits)
+}
+
+fn twin_subresources(depth: &crate::resource::HostTexture, sub: [u32; 6]) -> Option<u64> {
+    twin_subresources_for_shape(depth.shape(), sub)
+}
+
 /// Whether a barrier's range `sub` names every subresource: an index of all
 /// ones with no mip count, whatever the other fields hold, which D3D12 does
 /// not read then (as `crate::barriers` reads it; STAB-005 H-11).
 fn names_whole(sub: [u32; 6]) -> bool {
-    sub[1] == 0 && sub[0] == crate::barriers::WHOLE[0]
+    crate::barriers::is_whole(sub)
 }
 
 #[test]
@@ -4820,6 +5004,60 @@ fn a_range_of_all_subresources_is_whole_whatever_else_it_holds() {
     assert!(names_whole([u32::MAX, 0, 3, 1, 0, 1]));
     assert!(!names_whole([0, 0, 0, 0, 0, 0]), "subresource 0 alone");
     assert!(!names_whole([u32::MAX, 1, 0, 1, 0, 1]), "a mip range");
+}
+
+#[test]
+fn twin_subresources_for_shape_handles_whole_trailing_fields_64_cap_and_empty() {
+    assert_eq!(twin_subresources_for_shape([2, 3, 2], [u32::MAX, 0, 0, 0, 0, 0]), Some(0b11_1111));
+    assert_eq!(twin_subresources_for_shape([2, 3, 2], [u32::MAX, 0, 0, 1, 0, 1]), Some(0b11_1111));
+    assert_eq!(twin_subresources_for_shape([8, 8, 1], [u32::MAX, 0, 0, 0, 0, 0]), Some(u64::MAX));
+    assert_eq!(twin_subresources_for_shape([8, 8, 1], [0, 8, 0, 8, 0, 1]), Some(u64::MAX));
+    assert_eq!(twin_subresources_for_shape([8, 9, 1], [u32::MAX, 0, 0, 0, 0, 0]), None);
+    assert_eq!(twin_subresources_for_shape([0, 1, 1], [u32::MAX, 0, 0, 0, 0, 0]), None);
+    assert_eq!(twin_subresources_for_shape([2, 3, 2], [0, 1, 0, 0, 0, 1]), None);
+    assert_eq!(
+        twin_subresources_for_shape([4, 3, 1], [1, 2, 1, 2, 0, 1]),
+        Some((1 << 5) | (1 << 6) | (1 << 9) | (1 << 10))
+    );
+}
+
+#[test]
+fn twins_kept_tracks_partial_consumption_no_zero_entries_and_invalidations() {
+    let mut kept = TwinsKept::default();
+    kept.given(10, 100, Some(0));
+    kept.given(10, 100, None);
+    assert!(kept.is_empty(), "zero/None bitmask must never leave a dead entry");
+
+    kept.given(10, 100, Some(0b1111));
+    kept.given(20, 200, Some(0b11));
+    assert!(!kept.taken(10, 100, Some(0)));
+    assert!(!kept.taken(10, 100, None));
+    assert!(kept.taken(10, 100, Some(0b0011)));
+    assert!(!kept.taken(10, 100, Some(0b0101)));
+    assert!(kept.taken(10, 100, Some(0b1100)));
+    assert!(!kept.taken(10, 100, Some(0b1100)));
+
+    kept.given(10, 100, Some(0b1));
+    assert!(!kept.taken(10, 101, Some(0b1)));
+    assert!(!kept.taken(10, 100, Some(0b1)));
+
+    kept.given(10, 100, Some(0b1));
+    kept.written(10);
+    assert!(!kept.taken(10, 100, Some(0b1)));
+    assert!(kept.taken(20, 200, Some(0b11)));
+    assert!(kept.is_empty());
+
+    kept.given(30, 300, Some(0b1));
+    kept.clear();
+    assert!(kept.is_empty());
+}
+
+#[test]
+fn disable_bg_work_env_defaults_on_and_honors_opt_out() {
+    assert!(parse_disable_bg_work_env(None));
+    assert!(parse_disable_bg_work_env(Some("1")));
+    assert!(!parse_disable_bg_work_env(Some("0")));
+    assert!(!parse_disable_bg_work_env(Some(" 0 ")));
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -8103,6 +8341,52 @@ mod late_signal_tests {
         assert_eq!(refs(f3), 1);
         assert_eq!(release_com(f3), 0);
     }
+
+    #[test]
+    fn late_met_skips_settle_on_look_and_settles_on_settle() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use super::{Probe, late_met_with, line};
+        use crate::queue::Written;
+
+        struct InHandGuard;
+        impl Drop for InHandGuard {
+            fn drop(&mut self) {
+                line().in_hand.pop();
+            }
+        }
+
+        let slot = AtomicU32::new(0);
+        let addr = (&raw const slot) as usize;
+        // 3 == D3D12_COMPARISON_FUNC_EQUAL
+        let wait = crate::list::ValueWait::for_test(addr as u64, 3, 1, None);
+        {
+            let mut l = line();
+            l.in_hand.push((addr, Written::GpuTimestamp, 4));
+        }
+        let _guard = InHandGuard;
+
+        assert_eq!(
+            late_met_with(&wait, Probe::Look, || panic!("Probe::Look must not settle")),
+            None
+        );
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+
+        let mut settled = false;
+        let met = late_met_with(&wait, Probe::Settle, || {
+            settled = true;
+            slot.store(1, Ordering::Release);
+        });
+        assert!(settled);
+        assert_eq!(met, Some([0; 2]));
+    }
+}
+
+/// Whether [`late_met`] may drain the GPU queue if an unlanded write touches the
+/// waited address with an unknown value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Probe {
+    Settle,
+    Look,
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -8116,7 +8400,15 @@ mod late_signal_tests {
 /// the value in a way not known here (shaders, a timestamp, another
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
-pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+pub(crate) fn late_met(wait: &crate::list::ValueWait, probe: Probe) -> Option<[u64; 2]> {
+    late_met_with(wait, probe, || settle_now(WHY_VALUE))
+}
+
+fn late_met_with(
+    wait: &crate::list::ValueWait,
+    probe: Probe,
+    settle: impl FnOnce(),
+) -> Option<[u64; 2]> {
     let (address, bytes) = wait.place();
     {
         let line = line();
@@ -8159,11 +8451,11 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 _ => unsure = true,
             }
         }
-        if !unsure {
+        if !unsure || probe == Probe::Look {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    settle();
     wait.met().then_some([0; 2])
 }
 
@@ -9293,6 +9585,8 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                twins_kept: Mutex::default(),
+                has_kept: std::sync::atomic::AtomicBool::new(false),
                 deferred_plane_passes: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -12572,20 +12866,19 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
-        let mut marks = Vec::with_capacity(ends.len());
-        let mut start = 0;
-        for &end in ends {
-            if start < end {
+        fence_groups(lists, ends, |group, last| {
+            if last {
+                return self.send_lists(submitted, queue, group);
+            }
+            if !group.is_empty() {
                 crate::cardzones::sending(self, queue);
                 // SAFETY: closed lists and our queue.
-                self.with_queue(queue, |q| unsafe { crate::residency::execute(q, &lists[start..end]) });
+                self.with_queue(queue, |q| unsafe { crate::residency::execute(q, group) });
             }
-            marks.push(self.signal(submitted, queue)?);
+            let mark = self.signal(submitted, queue)?;
             crate::queues::marked(queue);
-            start = end;
-        }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
-        Ok((marks, last))
+            Ok(mark)
+        })
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
@@ -13730,27 +14023,25 @@ impl Host {
                         // after the compute list ran (`list.layouts_submitted`),
                         // so bracket each subresource from its actual current
                         // layout to `DEPTH_STENCIL_WRITE` and back.
-                        let (to_write, back) = crate::barriers::depth_written_from_layouts(depth);
+                        let (mut to_write, mut back) = crate::barriers::depth_written_from_layouts(depth);
+                        let plane_enter = crate::barriers::texture_whole(
+                            plane,
+                            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_PIXEL_SHADING],
+                            [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_SHADER_RESOURCE],
+                            [crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::LAYOUT_SHADER_RESOURCE],
+                        );
+                        let plane_exit = crate::barriers::texture_whole(
+                            plane,
+                            [crate::barriers::SYNC_PIXEL_SHADING, crate::barriers::SYNC_ALL_SHADING],
+                            [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                            [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_UNORDERED_ACCESS],
+                        );
+                        to_write.push(plane_enter);
                         crate::barriers::record_textures(list, &to_write);
-                        // SAFETY: open `DIRECT` list; `depth` and `plane` stay held by `runs`.
-                        unsafe {
-                            list.ResourceBarrier(&[transition(
-                                &plane.texture,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            )]);
-                        }
                         if let Some(lease) = record_plane_pass(list, &depth.texture, &plane.texture) {
                             plane_leases.push(lease);
                         }
-                        // SAFETY: open `DIRECT` list; restores `plane`'s resting UAV state.
-                        unsafe {
-                            list.ResourceBarrier(&[transition(
-                                &plane.texture,
-                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            )]);
-                        }
+                        back.insert(0, plane_exit);
                         crate::barriers::record_textures(list, &back);
                     }
                 })
@@ -14843,6 +15134,8 @@ impl HostList {
         self.has_gpu_work.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins_kept.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_kept.store(false, Ordering::Relaxed);
         self.deferred_plane_passes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -14897,6 +15190,9 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
+        if write {
+            self.twin_written(copy);
+        }
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -15092,23 +15388,44 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
 
+    /// Invalidates kept twin entries for `copy` when `copy` may be overwritten
+    /// or discarded.
+    pub(crate) fn twin_written(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        if !self.has_kept.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut kept = self.twins_kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.written(std::sync::Arc::as_ptr(copy) as usize);
+        if kept.is_empty() {
+            self.has_kept.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Invalidates all kept twin entries when aliasing barriers or pooled
+    /// `LAYOUT_UNDEFINED` transitions occur.
+    pub(crate) fn twins_aliased(&self) {
+        if !self.has_kept.load(Ordering::Relaxed) {
+            return;
+        }
+        self.twins_kept.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_kept.store(false, Ordering::Relaxed);
+    }
+
     /// Records the copy of the subresources `sub` of depth texture `depth`
     /// into its colour twin (`colour`) or of the twin's into the depth
-    /// texture, the depth texture in the common layout
-    /// (`crate::barriers`); the twin from its resting state and back.
-    /// False, counted and said once, for a range of a depth texture with a
-    /// stencil plane: its planes' twins are copied whole.
+    /// texture, bracketing `twin.colour` through Enhanced Barriers from its
+    /// resting `UNORDERED_ACCESS` layout and back. False, counted and said once,
+    /// for a range of a depth texture with a stencil plane: its planes' twins
+    /// are copied whole.
     fn twin_copy(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
         colour: bool,
+        direct: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
-        const COPY_DEST: u32 = 0x400;
-        const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && !names_whole(sub) {
+        if twin.through.is_some() && !crate::barriers::is_whole(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -15128,22 +15445,67 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_gpu_work();
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+        let shading = if direct {
+            crate::barriers::SYNC_ALL_SHADING
+        } else {
+            crate::barriers::SYNC_COMPUTE_SHADING
+        };
+        let (copy_access, copy_layout) = if colour {
+            (crate::barriers::ACCESS_COPY_DEST, crate::barriers::LAYOUT_COPY_DEST)
+        } else {
+            (crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::LAYOUT_COPY_SOURCE)
+        };
+        let enter = crate::barriers::texture_whole(
+            &twin.colour,
+            [shading, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_UNORDERED_ACCESS, copy_access],
+            [crate::barriers::LAYOUT_UNORDERED_ACCESS, copy_layout],
+        );
+        let exit = crate::barriers::texture_whole(
+            &twin.colour,
+            [crate::barriers::SYNC_COPY, shading],
+            [copy_access, crate::barriers::ACCESS_UNORDERED_ACCESS],
+            [copy_layout, crate::barriers::LAYOUT_UNORDERED_ACCESS],
+        );
+        crate::barriers::record_textures7(&self.list7, &[enter]);
         record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        crate::barriers::record_textures7(&self.list7, &[exit]);
         true
     }
 
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
-    /// shaders write and read from here, is given what the texture holds.
+    /// shaders write and read from here, is given what the texture holds
+    /// (unless no UAV was asked on `colour` or a prior `twin_out` already left
+    /// those subresources matching on this list).
     pub(crate) fn twin_in(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
+        direct: bool,
     ) {
-        if self.twin_copy(depth, twin, sub, true) {
+        let (asked_colour, _) = twin.asked();
+        if !asked_colour {
+            return;
+        }
+        if self.has_kept.load(Ordering::Relaxed) {
+            let bits = twin_subresources(depth, sub);
+            let mut kept = self.twins_kept.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = kept.taken(
+                std::sync::Arc::as_ptr(depth) as usize,
+                std::sync::Arc::as_ptr(twin) as usize,
+                bits,
+            );
+            if kept.is_empty() {
+                self.has_kept.store(false, Ordering::Relaxed);
+            }
+            if hit {
+                crate::resource::TWINS[4].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        if self.twin_copy(depth, twin, sub, true, direct) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
@@ -15151,26 +15513,63 @@ impl HostList {
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
-    /// given what the shaders wrote to its twin. A depth plane's twin is
-    /// drawn into the plane by a pass ([`record_plane_pass`]), outside the
-    /// title's occlusion queries, the whole texture taken to
-    /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
-    /// its own state, which the next draw or dispatch replaces with the
-    /// title's before it sets anything ([`HostList::pass_state_left`]).
+    /// given what the shaders wrote to its requested twin plane(s). Returns
+    /// `true` if `fuse_depth_exit` was requested and [`record_plane_pass`]
+    /// left `depth` in `DEPTH_STENCIL_WRITE` so the caller fuses the restore
+    /// transition into its own barrier.
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
-    ) {
-        const UNORDERED_ACCESS: u32 = 0x8;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
-            return;
+        direct: bool,
+        fuse_depth_exit: bool,
+    ) -> bool {
+        let (asked_colour, asked_plane) = twin.asked();
+        let want_plane = asked_plane && twin.plane.is_some();
+        if !asked_colour && !want_plane {
+            return false;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        if twin.through.is_some() && !crate::barriers::is_whole(sub) {
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
+            self.twin_written(depth);
+            return false;
+        }
+        if asked_colour {
+            if !self.twin_copy(depth, twin, sub, false, direct) {
+                self.twin_written(depth);
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+            let bits = twin_subresources(depth, sub);
+            if bits.is_some() {
+                let mut kept = self.twins_kept.lock().unwrap_or_else(|e| e.into_inner());
+                kept.given(
+                    std::sync::Arc::as_ptr(depth) as usize,
+                    std::sync::Arc::as_ptr(twin) as usize,
+                    bits,
+                );
+                self.has_kept.store(true, Ordering::Relaxed);
+                // Invalidate `draw.rs`'s `targets_noted` cache immediately even if
+                // `twin_out` returns early below (single-plane depth+UAV, `!want_plane`,
+                // or compute list), so a subsequent draw into `depth` always re-runs
+                // `list::uses` -> `twin_written(depth)` and never hits a stale `TwinsKept`.
+                self.uses_changed.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.holds_twin(twin);
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            crate::cardzones::own(self, "layer: depth textures and their twins");
+            self.mark_gpu_work();
+            self.twin_written(depth);
+        }
+        if !want_plane {
+            return false;
+        }
+        let Some(plane) = &twin.plane else { return false };
         if self.compute {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -15182,19 +15581,35 @@ impl HostList {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((depth.clone(), plane.clone()));
-            return;
+            return false;
         }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
+            let plane_enter = crate::barriers::texture_whole(
+                plane,
+                [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_PIXEL_SHADING],
+                [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_SHADER_RESOURCE],
+                [crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::LAYOUT_SHADER_RESOURCE],
+            );
+            let plane_exit = crate::barriers::texture_whole(
+                plane,
+                [crate::barriers::SYNC_PIXEL_SHADING, crate::barriers::SYNC_ALL_SHADING],
+                [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_UNORDERED_ACCESS],
+            );
+            crate::barriers::record_textures7(&self.list7, &[write, plane_enter]);
             if let Some(lease) = record_plane_pass(&self.list, &depth.texture, &plane.texture) {
                 self.hold(Box::new(lease));
             }
-            self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            if fuse_depth_exit {
+                crate::barriers::record_textures7(&self.list7, &[plane_exit]);
+            } else {
+                crate::barriers::record_textures7(&self.list7, &[plane_exit, back]);
+            }
         });
         self.pass_state.store(true, Ordering::Relaxed);
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        fuse_depth_exit
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -17373,6 +17788,80 @@ pub(crate) fn wait_graphics_idle_for_shutdown(timeout: std::time::Duration) -> b
 /// The swap chain's size now, `w << 32 | h`: set where it is made and at
 /// every resize.
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The larger of the title's primary scene plane size and the resolved output
+/// size (`w << 32 | h`, `0` before the first present), read lock-free to size
+/// indirect dispatch splits.
+static FRAME_SIZE_BOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The larger of the title's primary scene plane size and the swap-chain output
+/// size on each axis (`(0, 0)` before the first present).
+#[inline]
+pub(crate) fn frame_size_bound() -> (u32, u32) {
+    let packed = FRAME_SIZE_BOUND.load(Ordering::Relaxed);
+    ((packed >> 32) as u32, packed as u32)
+}
+
+/// Executes groups of `lists` delimited by `ends`, reusing the previous fence
+/// mark on duplicate group ends to avoid redundant signals.
+fn fence_groups<T, E>(
+    lists: &[T],
+    ends: &[usize],
+    mut send: impl FnMut(&[T], bool) -> Result<u64, E>,
+) -> Result<(Vec<u64>, u64), E> {
+    let mut marks = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    let mut last_mark: Option<u64> = None;
+    for &end in ends {
+        if end > start {
+            let mark = send(&lists[start..end], false)?;
+            marks.push(mark);
+            last_mark = Some(mark);
+            start = end;
+        } else if let Some(mark) = last_mark {
+            marks.push(mark);
+        } else {
+            let mark = send(&[], false)?;
+            marks.push(mark);
+            last_mark = Some(mark);
+        }
+    }
+    Ok((marks, send(&lists[start..], true)?))
+}
+
+#[test]
+fn duplicate_group_ends_reuse_previous_mark_and_skip_redundant_signals() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event<'a> {
+        Execute(Vec<&'a str>),
+        Signal(u64),
+    }
+    let mut events = Vec::new();
+    let mut next_mark = 40u64;
+    let (marks, last) = fence_groups(&["a", "b", "c", "d"], &[0, 0, 2, 2], |group, _| -> Result<u64, ()> {
+        if !group.is_empty() {
+            events.push(Event::Execute(group.to_vec()));
+        }
+        next_mark += 1;
+        events.push(Event::Signal(next_mark));
+        Ok(next_mark)
+    })
+    .unwrap();
+    assert_eq!(
+        (events, marks, last),
+        (
+            vec![
+                Event::Signal(41),
+                Event::Execute(vec!["a", "b"]),
+                Event::Signal(42),
+                Event::Execute(vec!["c", "d"]),
+                Event::Signal(43),
+            ],
+            vec![41, 41, 42, 42],
+            43,
+        )
+    );
+}
 
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
@@ -20326,6 +20815,10 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        FRAME_SIZE_BOUND.store(
+            u64::from(own.0.max(width)) << 32 | u64::from(own.1.max(height)),
+            Ordering::Relaxed,
+        );
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
@@ -20785,25 +21278,87 @@ fn window_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// Top-level window handle explicitly registered by `larp-hle::lifecycle` when
+/// the title calls `CreateWindowExW`/`CreateWindowExA`. Preferred over blind
+/// `EnumWindows` so OS-injected visible helper windows (e.g. Windows 11
+/// `50x50` `UAC_InputIndicatorOverlayWnd` / `UAC Input Indicator` on
+/// Arabic/bilingual keyboard layouts) can never hijack the swap chain.
+static REGISTERED_TITLE_WINDOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the title's primary top-level window handle created via
+/// `CreateWindowExW`/`CreateWindowExA` for [`title_window`].
+pub fn register_title_window(hwnd: *mut std::ffi::c_void) {
+    if !hwnd.is_null() {
+        REGISTERED_TITLE_WINDOW.store(hwnd as usize, Ordering::Release);
+    }
+}
+
+/// Pure filter deciding whether an enumerated visible window can be the
+/// title's main presentation window (rejects `WS_EX_TOOLWINDOW` /
+/// `WS_EX_NOACTIVATE` and tiny OS helper overlays like `50x50`
+/// `UAC_InputIndicatorOverlayWnd`).
+#[inline]
+fn is_candidate_title_window(ex_style: u32, client_w: u32, client_h: u32) -> bool {
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0
+        && client_w >= 320
+        && client_h >= 200
+}
+
 fn title_window() -> Option<HWND> {
-    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+    let reg = REGISTERED_TITLE_WINDOW.load(Ordering::Acquire);
+    if reg != 0 {
+        let hwnd = HWND(reg as *mut std::ffi::c_void);
+        // SAFETY: plain window validity/rect queries on our process's window.
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let w = (rc.right - rc.left).max(0) as u32;
+                    let h = (rc.bottom - rc.top).max(0) as u32;
+                    if w >= 320 && h >= 200 {
+                        return Some(hwnd);
+                    }
+                }
+            }
+        }
+    }
+    struct Best {
+        hwnd: Option<HWND>,
+        area: u64,
+    }
+    extern "system" fn visit(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
-        // SAFETY: a window handle from the enumeration; `found` is ours.
+        // SAFETY: a window handle from the enumeration; `state` points to `Best`.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let w = (rc.right - rc.left).max(0) as u32;
+                    let h = (rc.bottom - rc.top).max(0) as u32;
+                    if is_candidate_title_window(ex_style, w, h) {
+                        let area = u64::from(w) * u64::from(h);
+                        let best = &mut *(state.0 as *mut Best);
+                        if area > best.area {
+                            best.hwnd = Some(hwnd);
+                            best.area = area;
+                        }
+                    }
+                }
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let mut best = Best { hwnd: None, area: 0 };
+    // SAFETY: the callback only writes `best`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut best as isize)) };
+    best.hwnd
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -23337,6 +23892,8 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
+            twins_kept: Mutex::default(),
+            has_kept: std::sync::atomic::AtomicBool::new(false),
             deferred_plane_passes: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),

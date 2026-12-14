@@ -112,6 +112,30 @@ pub struct GpuInfo {
     pub driver_version: String,
 }
 
+impl GpuInfo {
+    /// True for AMD handheld / laptop UMA integrated APUs (RDNA 3.5 Strix/Krackan,
+    /// RDNA 3 Phoenix/Hawk Point 780M/760M/740M, RDNA 2 Rembrandt/Van Gogh 680M/660M)
+    /// where desktop-only ACE async compute defaults must stay off.
+    pub fn is_amd_uma_apu(&self) -> bool {
+        if self.vendor != GpuVendor::Amd {
+            return false;
+        }
+        if self.arch.is_handheld_apu() {
+            return true;
+        }
+        if matches!(
+            self.device_id,
+            0x15BF | 0x15C8 | 0x1900 | 0x1681 | 0x163F | 0x164D
+        ) {
+            return true;
+        }
+        let lower = self.name.to_ascii_lowercase();
+        ["780m", "760m", "740m", "680m", "660m"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuInfo {
     pub brand: String,

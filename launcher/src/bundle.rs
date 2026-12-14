@@ -503,8 +503,16 @@ fn bundle_manifest_intact(ws: &WorkspacePaths, manifest_path: &Path) -> bool {
             return false;
         }
         let target = ws.root.join(rel);
-        let present = if norm_fwd.eq_ignore_ascii_case("mods/livingvice.asi") {
-            let disabled = ws.mods_dir.join("LivingVice.asi.disabled");
+        let disabled_alt = if norm_fwd.eq_ignore_ascii_case("mods/livingvice.asi") {
+            Some(ws.mods_dir.join("LivingVice.asi.disabled"))
+        } else if norm_fwd.eq_ignore_ascii_case("mods/arabicvice.dll") {
+            Some(ws.mods_dir.join("ArabicVice.dll.disabled"))
+        } else if norm_fwd.eq_ignore_ascii_case("mods/arabicvice/arabic_pack.bin") {
+            Some(ws.mods_dir.join("ArabicVice").join("arabic_pack.bin.disabled"))
+        } else {
+            None
+        };
+        let present = if let Some(disabled) = disabled_alt {
             (!is_reparse_point(&target) && target.is_file())
                 || (!is_reparse_point(&disabled) && disabled.is_file())
         } else {
@@ -602,16 +610,24 @@ pub fn ensure_bundle_extracted(
     let actual_count = for_each_zip_entry(&zip_bytes, |entry_path, data| {
         seen_entries += 1;
         let (canonical_dst, create_if_missing) = map_bundle_entry_dest(ws, entry_path)?;
-        let dst = if entry_path.eq_ignore_ascii_case("mods/livingvice.asi") {
-            let disabled_lv = ws.mods_dir.join("LivingVice.asi.disabled");
-            if is_reparse_point(&disabled_lv) {
+        let disabled_candidate = if entry_path.eq_ignore_ascii_case("mods/livingvice.asi") {
+            Some(ws.mods_dir.join("LivingVice.asi.disabled"))
+        } else if entry_path.eq_ignore_ascii_case("mods/arabicvice.dll") {
+            Some(ws.mods_dir.join("ArabicVice.dll.disabled"))
+        } else if entry_path.eq_ignore_ascii_case("mods/arabicvice/arabic_pack.bin") {
+            Some(ws.mods_dir.join("ArabicVice").join("arabic_pack.bin.disabled"))
+        } else {
+            None
+        };
+        let dst = if let Some(disabled_path) = disabled_candidate {
+            if is_reparse_point(&disabled_path) {
                 return Err(format!(
                     "Refusing extraction: symlink/reparse point at {}",
-                    disabled_lv.display()
+                    disabled_path.display()
                 ));
             }
-            if !canonical_dst.exists() && disabled_lv.is_file() {
-                disabled_lv
+            if !canonical_dst.exists() && disabled_path.is_file() {
+                disabled_path
             } else {
                 canonical_dst.clone()
             }

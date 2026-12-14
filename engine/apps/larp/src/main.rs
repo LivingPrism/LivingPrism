@@ -261,11 +261,45 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+fn dpi_aware_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Declares the process Per-Monitor V2 DPI aware. A process that declares nothing is given a
+/// monitor scaled down by Windows display scaling (125%, 150%), so the title's window was fitted
+/// to that and the desktop compositor stretched the picture back up: a blurry picture.
+/// `LARP_DPI_AWARE=0` declares nothing. Whether it was set. (GimzzyLarp 4.7, by way of Golden
+/// Hour.)
+#[cfg(windows)]
+fn dpi_aware() -> Option<bool> {
+    if !dpi_aware_enabled(std::env::var("LARP_DPI_AWARE").ok().as_deref()) {
+        return None;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: takes a constant context and touches nothing of ours.
+    Some(unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 })
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     agility::choose();
+    // Before any window: the title's window and swap chain in the monitor's own pixels.
+    #[cfg(windows)]
+    let dpi = dpi_aware();
     larp_core::logging::init();
+    #[cfg(windows)]
+    tracing::debug!(?dpi, "start: Per-Monitor V2 DPI awareness (None: LARP_DPI_AWARE=0; false: already set or refused)");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -378,8 +412,21 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use super::{describe_game_dir, dpi_aware_enabled, parse_budget_mb, title_profile_paths, Cli};
     use clap::Parser;
+
+    #[test]
+    fn dpi_aware_defaults_on_and_honors_opt_out() {
+        assert!(dpi_aware_enabled(None));
+        assert!(dpi_aware_enabled(Some("1")));
+        assert!(dpi_aware_enabled(Some("on")));
+        assert!(dpi_aware_enabled(Some("true")));
+        assert!(!dpi_aware_enabled(Some("0")));
+        assert!(!dpi_aware_enabled(Some(" off ")));
+        assert!(!dpi_aware_enabled(Some("false")));
+        assert!(!dpi_aware_enabled(Some("no")));
+        assert!(!dpi_aware_enabled(Some("")));
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {

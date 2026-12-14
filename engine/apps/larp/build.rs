@@ -447,9 +447,10 @@ fn replacements() {
             }
             continue;
         }
-        let mut visited = std::collections::HashSet::new();
-        let uses_layout = uses_view_heap_layout(path, &mut visited);
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = shader_sources::mentions(&source, &sources, "LARP_VIEW_HEAP_SIZE", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
         // The diagnostic RT position counters (u252 atomics) are compiled only
         // with `-DLARP_RT_COUNTS=1`. Every build compiles a source that uses
         // the define (itself or through an include) both ways: without it into
@@ -508,39 +509,4 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-}
-
-fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<PathBuf>) -> bool {
-    if !visited.insert(path.to_path_buf()) {
-        return false;
-    }
-    let Ok(source) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let dir = path.parent();
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("#include") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(after_quote) = rest.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end_quote) = after_quote.find('"') else {
-            continue;
-        };
-        let inc = &after_quote[..end_quote];
-        let normalized = inc.replace('\\', "/");
-        if normalized == "view_heap_layout.hlsli" || normalized.ends_with("/view_heap_layout.hlsli") {
-            return true;
-        }
-        if let Some(dir) = dir {
-            let child = dir.join(&normalized);
-            if child.is_file() && uses_view_heap_layout(&child, visited) {
-                return true;
-            }
-        }
-    }
-    false
 }

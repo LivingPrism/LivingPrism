@@ -14,7 +14,7 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 
 - **Plain `.zip` portable archive (`LivingPrism-<tag>-win64.zip`):** Extract anywhere and inspect every file before running anything:
   ```text
-  LivingPrism-v1.0.0-beta.4-win64/
+  LivingPrism-v1.0.0-beta.5-win64/
   ├── LivingPrism.exe               # Optional portable Rust GUI launcher (~1.3 MB, no embedded SFX payload)
   ├── bin/
   │   ├── LivingPrismEngine.exe     # Direct fork of larp (can also be invoked directly from PowerShell)
@@ -32,6 +32,12 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 
 ## Concrete Changes vs. Upstream `larp`
 
+- **Wave 5 Performance, Stutter & Multi-Vendor Visual Fixes (`v1.0.0-beta.5`):**
+  - **+15.7% Downtown FPS & tighter frame pacing (`-7.5 ms` p99):** Integrated 17 new lossless `Bad3r/larp` HLSL replacement shaders + 5 upgraded shaders (`usable=123, refused=0`, `331` compiled dual-heap DXILs), split/twin UAV barrier consolidation, BLAS/TLAS scratch reuse, `VODKA v0.7.3` (`PriorityMode::Demand`, off-lock `back_list()`, `16 MiB` detile scratch pool, `descriptor/stage.rs` eviction race fix), `subrender::default_workers()` scaling (`6–8` recording threads on desktop), `LARP_DISABLE_BG_WORK`, `LARP_DPI_AWARE`, and upstream `#6794` warm-manifest `RUNTIME_ONLY` env exemptions.
+  - **NVIDIA 8 GB Distant-NPC Dark-Spot ("Chickenpox") & Shading Fixes:** Enabled `LARP_FMA_SPLIT` by default on NVIDIA (off on AMD) with `Module::pin_strict` preserved across CSE/hoisting (`opt.rs`), ported `Voidopcode/Vilocity@fb8666a9` live `t253` `listed_shift_bounded` fix for 8 GB descriptor-slot recycling, `VIctoryLarp2077@7a4397f7` sun-shadow rounding, and `GimzzyLarp 4.8` `cube_lod_gradients` + `point_1x` sampler accuracy.
+  - **Windows 11 Arabic/Bilingual Swap-Chain Fix:** Fixed `title_window()` (`host.rs` + `lifecycle.rs`) so Windows 11's `50x50` `UAC_InputIndicatorOverlayWnd` can no longer hijack the D3D12 swap chain and letterbox/squash borderless `1920x1080` rendering.
+  - **Rockstar-Style 3-Tab Landing Settings & Classic GTA V 3-Button Restart Modal:** Renamed Landing `"Player"` -> `"Play"` (`xuser.rs`), redesigned Landing `[Y] Settings` (`look.rs` / `menu.rs`) to match native `DISPLAY | PERFORMANCE | GRAPHICS` tabs (`Borderless` env-synced), and added a standalone **Restart Required** confirmation modal (**Restart Now / Restart Later / Discard Changes**) for both Landing Settings and in-game `Pause -> Settings`.
+  - **ArabicVice v0.5.2 & Clean Arabic OFF Isolation:** Fixed `~lr:` speech-chunk splitting, `wrapByTable` multi-line visual-RTL ordering across all dialogue tables, and added full `CStreaming` GXT2 table dumping (`2,347` tables / `579k` rows, `3,723` unit tests). Toggling Arabic OFF in `LivingPrism.exe` disables `ArabicVice.dll` + `arabic_pack.bin` -> `.disabled` and boots 100% English with zero mixed text.
 - **AMD + NVIDIA Visual & Compatibility Fixes (`v1.0.0-beta.4`):** Retired broken volumetric fog replacement `6697dff15287e544.compute` (fixing Nightclub white/pink 16x16 light blocks across all GPU vendors), fixed 4 local-shadow denoise `-O3` `WaveActiveBallot` flicker shaders, added GFX10 slab-major thick-3D volume mip-chain layout (`#3845`), 8–12 GB alias-pool texture zero-fill (`#6271`, zero overhead on 16+ GB GPUs), program-scoped RDNA 2 `LARP_HEAP_NONUNIFORM`, and pre-spoof AMD adapter ID / RDNA 4 state capture before `D3D12CreateDevice` so RDNA 2/4 optimizations and shader cache keys remain intact under user-installed OptiScaler/AMDNR DXGI spoofing.
 - **Shader Compiler, GPU & Streaming Optimizations (`v1.0.0-beta.4`):** Per-barrier CFG `uav_fences` (with split-L0 WGP `s_buffer_load*` + `image_sample*`/`image_gather*` tracking), dynamic `cbuffer_dwords` + `is_aligned_16`, `dead_lds`, shared entry-block `allocateRayQuery` handles across CFG-disjoint sites, `TranslateVariant::MeshDepthOnly`, lock-free `buffer_held` bitset (`#6652`), pager `yield_now()` (`#6659`), off-lock `ID3D12Heap` drops (`ownedslab.rs`), 8,192-entry `Arc<Texture>` layout cache, DirectStorage `64/128 MiB` staging floor + 8-worker cap + sharded `LARP_TEXEVENT_THREADS` + `MAX_IDLE_ARENAS=4`, FSR alias-before-transition, AVX2 `MOVNTDQA` streaming mip uploads (`#6555`), and GPU-fenced `LARP_SWEEP_STALE_KEPT` (`#695`).
 - **VRAM Trilogy & Async Residency (`~8.50 GB` VRAM on 16 GB dGPU, zero quality loss):** 5 size-segregated D3D12MA texture pools + `16,384`-entry allocation-info cache + TLSF narrow search + live GPU-copy texture compaction (`#5691`), `4 MiB` `CardTilesFixed` RT BVH heaps (`#5692`), Tier-2 reserved/tiled alias pool & prompt reset view clearing (`#5693`, auto-gated off on AMD/Wine), and `EnqueueMakeResident` async residency (`LARP_ASYNC_RESIDENT`) alongside 4-tier `SetResidencyPriority`.
@@ -40,36 +46,36 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 - **Multi-`RayQuery` replacement shader consolidation ([`engine/shaders/replace/`](engine/shaders/replace/), [`replace_shaders.rs`](engine/crates/larp-shader/tests/replace_shaders.rs)):** Consolidated 39 `static RayQuery<...>` globals down to 11 non-overlapping local `RayQuery` allocations across 8 compute replacement shaders (16 dual-heap `1M`/`2M` DXILs), validated with `dxil.dll`.
 - **In-game 3-tab Settings UI & Landing `[Y] Settings` ([`engine/apps/larp/src/native_graphics.rs`](engine/apps/larp/src/native_graphics.rs)):** Hooked native in-game Settings menus split into `Display`, `Performance`, and `Graphics` tabs, plus replaced the Landing Screen `[Y]` Account Picker with direct `[Y] Settings` (`الإعدادات`) access to LivingPrism's standalone overlay.
 - **Companion Rust portable launcher ([`launcher/`](launcher/)):** Pure-Rust Win32/Direct2D GUI for hardware preset generation, save import/backup, optional official runtime downloads, and `--check` diagnostics.
-- **Optional Arabic localization module (`ArabicVice v0.5.1`, [`arabic-vice/`](arabic-vice/)):** Standalone C++20 contextual shaper, BiDi reorderer, Scaleform font glyph injector, `ArabicVice_WaitReady` race-free startup sync barrier (`engine/apps/larp/src/mods.rs`), and `~sl:/~rp~` speech-chunk subtitle matching (`3,625` unit tests; can be toggled off cleanly via `Enabled = 0` in `mods/ArabicVice/ArabicVice.ini`).
+- **Optional Arabic localization module (`ArabicVice v0.5.2`, [`arabic-vice/`](arabic-vice/)):** Standalone C++20 contextual shaper, BiDi reorderer, Scaleform font glyph injector, `ArabicVice_WaitReady` race-free startup sync barrier (`engine/apps/larp/src/mods.rs`), `~sl:/~lr:/~rp~` speech-chunk subtitle exporter, and `--wrap-by-table` visual-RTL dialogue wrapping (`3,723` unit tests; toggling Arabic OFF cleanly disables `ArabicVice.dll` & `arabic_pack.bin`).
 
 ---
 
-## Captures (RX 9070 XT · 1920x1080 · English UI)
+## Captures (RX 9070 XT · Full-Screen 1920x1080 · English UI)
 
-| Portable Rust Launcher | Live 3D Daytime Gameplay (`1080p FSR 4.1.2 + Ray Reconstruction`) |
+| Live 3D Downtown Gameplay (`1080p FSR 4.1.2 UQ`, Full 16:9) | Redesigned Landing `[Y] Settings` (`Display` Tab · `Borderless`) |
 | :---: | :---: |
-| ![LivingPrism Launcher](screenshots/en_launcher_v241.png) | ![Live 3D Daytime Gameplay](screenshots/en_amdnr_3d_mochi.png) |
+| ![Live 3D Downtown Gameplay](screenshots/en_beta5_3d_downtown_uq.png) | ![Landing Settings Display Tab](screenshots/en_beta5_landing_settings_display.png) |
 
-| In-Game Settings -> `Performance` Tab *(native menu, `50 FPS`, not OptiScaler)* | Live `FSR 4.1.2 + FSR FG 4.0.2 (2x)` After 8/8 Live Resets (`44 base / 87 FG`, GPU `100%`) |
+| Classic 3-Button `Restart Required` Modal (`Discard Changes` verified) | Portable Rust Launcher |
 | :---: | :---: |
-| ![In-Game Performance Tab](screenshots/en_bal_menu_perf.png) | ![FSR FG 2x After 8 Live Switches](screenshots/en_fg2x_3d_after8.png) |
+| ![Restart Required Modal](screenshots/en_beta5_restart_modal.png) | ![LivingPrism Launcher](screenshots/en_launcher_v241.png) |
 
-| In-Game Settings -> `Display` Tab (`54 FPS`, `18.4 ms`) | In-Game Settings -> `Graphics` Tab (`56 FPS`, `17.8 ms`, GPU `100%`) |
+| In-Game Settings -> `Performance` Tab *(native menu)* | Live `FSR 4.1.2 + FSR FG 4.0.2 (2x)` |
 | :---: | :---: |
-| ![In-Game Display Tab](screenshots/en_bal_menu_display.png) | ![In-Game Graphics Tab](screenshots/en_bal_menu_graphics.png) |
+| ![In-Game Performance Tab](screenshots/en_bal_menu_perf.png) | ![FSR FG 2x](screenshots/en_fg2x_3d_after8.png) |
 
 ---
 
-## Single-Rig Baseline Measurements (`v1.0.0-beta.4`)
+## Single-Rig Baseline Measurements (`v1.0.0-beta.5` vs `v1.0.0-beta.4`)
 
-Tested on **AMD Radeon RX 9070 XT (16 GB) + Ryzen 7 9800X3D · Windows 11 · `1920x1080` · Series X Quality · RT ON · VRS OFF · `LARP_ALIAS_SHARE=0` · `rdna4=true` (`amd_wave32="safe"`)** (warm pipeline cache, `658.7 MB` DXIL RAM shed after warmup). Independent multi-GPU logs (RTX 20/30/40/50, RX 6000/7000, handheld APUs) are welcome in GitHub Issues.
+Tested on **AMD Radeon RX 9070 XT (16 GB) + Ryzen 7 9800X3D · Windows 11 · Full-Screen `1920x1080` Borderless · Series X Quality · RT ON · VRS OFF · `LARP_ALIAS_SHARE=0` · `rdna4=true` (`amd_wave32="safe"`)** (warm pipeline cache). Downtown Vice City (`NE 4th Ave`, `~984–1,001 MB` RT BVH, `~7,000–7,400` draws/frame) is substantially heavier than rural/suburban saves (`~542 MB` RT BVH, `63.7–67.1 FPS` in `beta.4`), so both builds were benchmarked head-to-head on the exact same Downtown save. Independent multi-GPU logs (RTX 20/30/40/50, RX 6000/7000, handheld APUs) are welcome in GitHub Issues.
 
-| Test Run | Upscaler / FG / Flags | Draws / Frame | Measured FPS / Frame Time | VRAM & Frame Pacing |
+| Test Run (Same Downtown `NE 4th Ave` Save) | Upscaler / FG / Flags | Draws / Frame | Measured FPS / Frame Time | VRAM & Frame Pacing |
 | :--- | :--- | :---: | :---: | :--- |
-| **3D Ultra Quality (No FG)** | FSR 4.1.2 Ultra Quality (`FG OFF`, `DEFER_LISTS=1`, `ACE=1`) + `ArabicVice v0.5.1` | `7,257–7,702` | **`63.7 – 67.1 FPS`** (`~65.3` avg; up from `~64.0` in `beta.3`) | `8,709–8,778 MB` (`8.50–8.57 GB`) · `p50 14.8–15.5 ms` · `0` dropped · `0` errors |
-| **3D Performance + FSR FG 2x** | FSR 4.1.2 Performance + FSR FG 4.0.2 (`2x`, `DEFER_LISTS=1`, `ACE=1`) | `7,708–7,860` | **`64.1 – 65.2` base (`~128–130 FPS` FG 2x; `+3.5` base vs `beta.3`)** | `8,394–8,457 MB` (`8.20–8.26 GB`) · `p50 15.2–15.4 ms` · `0` dropped · `0` errors |
-| **User-Installed OptiScaler + NeuralHub 0.9.0** | DLSS Ray Reconstruction (`preset F`, `DEFER_LISTS=1`, `ACE=1`, `rdna4=true` preserved) | `7,530–7,936` | **`49.8 – 51.0 FPS`** (`~50.3` avg; up from `49.1–49.4` in `beta.3`) | `9,750–9,779 MB` (incl. NeuralHub) · `p50 19.5–19.9 ms` · `0.4 ms` delta · `0` errors |
-| **3D + `ArabicVice v0.5.1` + `ViceHook` + ASI Mod** | FSR 4.1.2 Ultra Quality (`FG OFF`, `DEFER_LISTS=1`, `ACE=1`, `63.4` script ticks/s) | `7,636–7,911` | **`62.7 – 64.1 FPS`** (`~63.4` avg) | `8,803–8,869 MB` (`8.60–8.66 GB`) · `p50 15.5–15.9 ms` · `0` dropped · `0` errors |
+| **`beta.4` Baseline (3D UQ, No FG)** | FSR 4.1.2 Ultra Quality (`FG OFF`, `DEFER_LISTS=1`, 8 workers) | `6,741–7,360` | **`40.6 – 46.7 FPS`** (`43.2` avg) | `9,545 MB` · `p50 21.1–23.4 ms` · `p99 28.4–32.5 ms` |
+| **`beta.5` (3D UQ, No FG — Default)** | FSR 4.1.2 Ultra Quality (`FG OFF`, `DEFER_LISTS=1`, 8 workers) | `6,984–7,361` | **`47.4 – 53.2 FPS`** (**`50.0` avg · `+6.8 FPS` / `+15.7%`**) | `9,626 MB` · `p50 19.8–21.2 ms` · **`p99 25.0–27.1 ms` (`-7.5 ms`)** |
+| **`beta.5` (3D Perf + FSR FG 2x)** | FSR 4.1.2 Performance + FSR FG 4.0.2 (`2x`, `DEFER_LISTS=1`) | `7,129–7,313` | **`44.6 – 51.8` base (`~89 – 104 FPS` FG 2x)** | `9,359–9,410 MB` · `p50 19.2–22.1 ms` · `0` dropped · `0` errors |
+| **`beta.5` + OptiScaler + NeuralHub 0.9.0** | DLSS Ray Reconstruction (`DEFER_LISTS=1`, `rdna4=true` preserved) | `6,821–7,397` | **`39.8 – 45.2 FPS`** (`~43.8` steady avg) | `10,645–10,660 MB` (incl. NeuralHub) · `p50 21.8–24.9 ms` · `0` errors |
 
 ---
 

@@ -770,27 +770,64 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset and
+/// `LARP_TRUE_ASYNC_COMPUTE` is off.
+///
+/// Scales with half the effective title/frame logical processors (`6` on 6C/12T
+/// or 6P+8E bound pools, `7` on 14T, `8` on 8C/16T+): avoids oversubscribing
+/// 6 physical cores with 8 recording threads alongside deferred-list
+/// translators while staying above [`BUILT`] (`5`).
+fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+}
+
 /// Resolves the recording thread count from `LARP_SUBRENDER_WORKERS` (`raw`),
-/// `true_async_compute`, and `most` (max supported workers).
+/// `true_async_compute`, `most` (max supported workers), and
+/// `logical_frame_threads`.
 ///
 /// When `LARP_TRUE_ASYNC_COMPUTE` is active and `LARP_SUBRENDER_WORKERS` is
 /// unset, returns `None` to keep the console's exact 5-worker (`BUILT`) layout
 /// so `g_rdev_async_compute_enabled_q = 1` stays intact without hitting the
 /// 12-slot `track_cell` binary ceiling. Explicit `LARP_SUBRENDER_WORKERS=6..=8`
 /// overrides this and patches async compute off as before.
-fn asked_with(raw: Option<&str>, true_async_compute: bool, most: usize) -> Option<usize> {
-    let Some(text) = raw else {
+fn asked_with(
+    raw: Option<&str>,
+    true_async_compute: bool,
+    most: usize,
+    logical_frame_threads: usize,
+) -> Option<usize> {
+    let default_choice = || {
         if true_async_compute {
-            return None;
+            None
+        } else {
+            default_workers(most, logical_frame_threads)
         }
-        return (most > BUILT).then_some(most);
+    };
+    let Some(text) = raw else {
+        return default_choice();
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+        Ok(n) if n <= BUILT => {
+            if n < BUILT {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+            }
             None
+        }
+        Ok(n) if n > most => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            (most > BUILT).then_some(most)
+        }
+        Ok(n) => Some(n),
+        Err(_) => {
+            let fallback = default_choice();
+            let shown = fallback.unwrap_or(BUILT);
+            tracing::warn!(
+                "recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}"
+            );
+            fallback
         }
     }
 }
@@ -798,17 +835,18 @@ fn asked_with(raw: Option<&str>, true_async_compute: bool, most: usize) -> Optio
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else `BUILT` when
 /// `LARP_TRUE_ASYNC_COMPUTE` is active (keeping native async compute enabled),
-/// else `most`.
+/// else [`default_workers`] for the effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
     let raw = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let async_on = larp_gpu::queues::true_async_compute();
-    let chosen = asked_with(raw.as_deref(), async_on, most);
+    let logical = larp_hle::modules::placement::fast_core_count();
+    let chosen = asked_with(raw.as_deref(), async_on, most, logical);
     if chosen.is_none() {
         if raw.is_none() && async_on {
             tracing::info!(
                 "recording threads: {BUILT} (console default for LARP_TRUE_ASYNC_COMPUTE; native async compute enabled)"
             );
-        } else if raw.as_deref().and_then(|s| s.trim().parse::<usize>().ok()) == Some(BUILT) {
+        } else if raw.as_deref().and_then(|s| s.trim().parse::<usize>().ok()).is_some_and(|n| n <= BUILT) {
             tracing::info!(
                 "recording threads: {BUILT} (LARP_SUBRENDER_WORKERS={BUILT}; native async compute enabled)"
             );
@@ -980,18 +1018,40 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{BUILT, asked_with};
+    use super::{BUILT, asked_with, default_workers};
 
     #[test]
     fn true_async_compute_keeps_console_five_workers_unless_overridden() {
-        assert_eq!(asked_with(None, true, 8), None);
-        assert_eq!(asked_with(None, false, 8), Some(8));
-        assert_eq!(asked_with(Some("5"), false, 8), None);
-        assert_eq!(asked_with(Some("5"), true, 8), None);
-        assert_eq!(asked_with(Some("8"), true, 8), Some(8));
-        assert_eq!(asked_with(Some("6"), true, 8), Some(6));
-        assert_eq!(asked_with(Some("9"), true, 8), None);
+        assert_eq!(asked_with(None, true, 8, 16), None);
+        assert_eq!(asked_with(None, true, 8, 12), None);
+        assert_eq!(asked_with(None, false, 8, 16), Some(8));
+        assert_eq!(asked_with(Some("5"), false, 8, 16), None);
+        assert_eq!(asked_with(Some("5"), true, 8, 16), None);
+        assert_eq!(asked_with(Some("8"), true, 8, 12), Some(8));
+        assert_eq!(asked_with(Some("6"), true, 8, 16), Some(6));
+        assert_eq!(asked_with(Some("9"), true, 8, 12), Some(8));
+        assert_eq!(asked_with(Some("bad"), true, 8, 12), None);
         assert_eq!(BUILT, 5);
+    }
+
+    #[test]
+    fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
+        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), Some(6));
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 32), Some(8));
+        assert_eq!(default_workers(5, 16), None);
+
+        // Explicit LARP_SUBRENDER_WORKERS always overrides the default scaling.
+        assert_eq!(asked_with(Some("8"), false, 8, 12), Some(8));
+        assert_eq!(asked_with(Some("7"), false, 8, 12), Some(7));
+        assert_eq!(asked_with(Some("5"), false, 8, 16), None);
+        assert_eq!(asked_with(Some("4"), false, 8, 16), None);
+        assert_eq!(asked_with(Some("12"), false, 8, 12), Some(8));
+        assert_eq!(asked_with(Some("bad"), false, 8, 12), Some(6));
+        assert_eq!(asked_with(None, false, 8, 12), Some(6));
     }
 
     #[test]

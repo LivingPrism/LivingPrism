@@ -764,6 +764,7 @@ bool FullGameTableDumper::init(const StreamingRuntimeFns& rt,
     lastDeltaCheckMs_.store(0ull, std::memory_order_relaxed);
     baseIndex_           = 0u;
     poolCap_             = 0u;
+    scannedDiag_         = DiagCounts{};
     lastAllocatedCount_  = 0u;
     lastHashNodeCount_   = 0u;
     lastLiveHashCount_   = 0u;
@@ -978,6 +979,7 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
     preloadExistingCompleteTsv();
 
     const DiagCounts diag = readDiagCounts();
+    scannedDiag_             = diag;
     lastAllocatedCount_      = diag.allocatedCount;
     lastHashNodeCount_       = diag.hashNodeCount;
     lastLiveHashCount_       = diag.liveHashCount;
@@ -1014,17 +1016,28 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
         if (!enqueueExtraMetaStoreSlots(false)) {
             if (stats_.preloadedRows > 0u) {
                 // Restart where all currently mounted tables are already on disk: mark Done and watch for deltas!
-                stats_.uniqueHashes = uniqueLabels_.size();
-                stats_.elapsedMs    = 0ull;
-                stats_.finished     = true;
-                stats_.ok           = true;
+                lastAllocatedCount_      = scannedDiag_.allocatedCount;
+                lastHashNodeCount_       = scannedDiag_.hashNodeCount;
+                lastLiveHashCount_       = scannedDiag_.liveHashCount;
+                lastMountedPacks_        = scannedDiag_.mountedPacksCount;
+                lastTableMapCount_       = scannedDiag_.tableNameMapCount;
+                stats_.allocatedCount    = scannedDiag_.allocatedCount;
+                stats_.hashNodeCount     = scannedDiag_.hashNodeCount;
+                stats_.liveHashCount     = scannedDiag_.liveHashCount;
+                stats_.mountedPacksCount = scannedDiag_.mountedPacksCount;
+                stats_.tableNameMapCount = scannedDiag_.tableNameMapCount;
+                stats_.uniqueHashes      = uniqueLabels_.size();
+                stats_.elapsedMs         = 0ull;
+                stats_.finished          = true;
+                stats_.ok                = true;
                 lastDeltaCheckMs_.store(nowMs, std::memory_order_release);
                 state_.store(State::Done, std::memory_order_release);
                 if (logFn_) {
-                    logFn_("[FullGameDump] Preloaded %zu existing rows (%zu unique hashes); 0 new tables on boot (allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u); watching for deltas",
+                    logFn_("[FullGameDump] Preloaded %zu existing rows (%zu unique hashes); 0 new tables on boot (allocatedCount=%u, hashNodeCount=%u, liveHashCount=%u, mountedPacks=%u, tableNameMapCount=%u); watching for deltas",
                            stats_.preloadedRows, stats_.uniqueHashes,
-                           diag.allocatedCount, diag.hashNodeCount,
-                           diag.mountedPacksCount, diag.tableNameMapCount);
+                           scannedDiag_.allocatedCount, scannedDiag_.hashNodeCount,
+                           scannedDiag_.liveHashCount, scannedDiag_.mountedPacksCount,
+                           scannedDiag_.tableNameMapCount);
                 }
             }
             return false;
@@ -1049,10 +1062,11 @@ bool FullGameTableDumper::beginEnumeration(uint64_t nowMs) {
     waveCount_ = 0u;
 
     if (logFn_) {
-        logFn_("[FullGameDump] Starting enumeration on TID=%lu (%zu initial tables, preloaded=%zu, numGroups=%u, baseIndex=%u, poolCap=%u, allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u)",
+        logFn_("[FullGameDump] Starting enumeration on TID=%lu (%zu initial tables, preloaded=%zu, numGroups=%u, baseIndex=%u, poolCap=%u, allocatedCount=%u, hashNodeCount=%u, liveHashCount=%u, mountedPacks=%u, tableNameMapCount=%u)",
                static_cast<unsigned long>(GetCurrentThreadId()),
                queue_.size(), stats_.preloadedRows, numGroups, baseIndex_, poolCap_,
-               diag.allocatedCount, diag.hashNodeCount, diag.mountedPacksCount, diag.tableNameMapCount);
+               scannedDiag_.allocatedCount, scannedDiag_.hashNodeCount, scannedDiag_.liveHashCount,
+               scannedDiag_.mountedPacksCount, scannedDiag_.tableNameMapCount);
     }
     return true;
 }
@@ -1076,6 +1090,7 @@ bool FullGameTableDumper::tryBeginDeltaPass(uint64_t nowMs) {
 
     // Always track actual last-observed counts (never monotonic max!), so an unmount
     // lowers the baseline and any subsequent smaller mount triggers immediately!
+    scannedDiag_             = cur;
     lastAllocatedCount_      = cur.allocatedCount;
     lastHashNodeCount_       = cur.hashNodeCount;
     lastLiveHashCount_       = cur.liveHashCount;
@@ -1133,9 +1148,15 @@ bool FullGameTableDumper::tryBeginDeltaPass(uint64_t nowMs) {
     }
 
     if (queue_.empty()) {
+        lastAllocatedCount_      = scannedDiag_.allocatedCount;
+        lastHashNodeCount_       = scannedDiag_.hashNodeCount;
+        lastLiveHashCount_       = scannedDiag_.liveHashCount;
+        lastMountedPacks_        = scannedDiag_.mountedPacksCount;
+        lastTableMapCount_       = scannedDiag_.tableNameMapCount;
         if (logFn_) {
-            logFn_("[FullGameDump] Delta check: counters grew (allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u) -> 0 new tables",
-                   cur.allocatedCount, cur.hashNodeCount, cur.mountedPacksCount, cur.tableNameMapCount);
+            logFn_("[FullGameDump] Delta check: counters changed (allocatedCount=%u, hashNodeCount=%u, liveHashCount=%u, mountedPacks=%u, tableNameMapCount=%u) -> 0 new tables",
+                   scannedDiag_.allocatedCount, scannedDiag_.hashNodeCount, scannedDiag_.liveHashCount,
+                   scannedDiag_.mountedPacksCount, scannedDiag_.tableNameMapCount);
         }
         return false;
     }
@@ -1154,9 +1175,10 @@ bool FullGameTableDumper::tryBeginDeltaPass(uint64_t nowMs) {
     state_.store(State::StreamingWave, std::memory_order_release);
 
     if (logFn_) {
-        logFn_("[FullGameDump] Delta pass #%u starting: %zu new table(s) (allocatedCount=%u, hashNodeCount=%u, mountedPacks=%u, tableNameMapCount=%u)",
+        logFn_("[FullGameDump] Delta pass #%u starting: %zu new table(s) (allocatedCount=%u, hashNodeCount=%u, liveHashCount=%u, mountedPacks=%u, tableNameMapCount=%u)",
                stats_.deltaPasses, queue_.size(),
-               cur.allocatedCount, cur.hashNodeCount, cur.mountedPacksCount, cur.tableNameMapCount);
+               scannedDiag_.allocatedCount, scannedDiag_.hashNodeCount, scannedDiag_.liveHashCount,
+               scannedDiag_.mountedPacksCount, scannedDiag_.tableNameMapCount);
     }
     startNextWave(nowMs);
     return true;
@@ -1172,15 +1194,18 @@ bool FullGameTableDumper::enqueueExtraMetaStoreSlots(bool latchOnEmpty) {
     if (hdr.poolCapacity > 0u) {
         poolCap_ = hdr.poolCapacity;
     }
-    stats_.allocatedCount = hdr.allocatedCount;
+    scannedDiag_.allocatedCount = hdr.allocatedCount;
+    stats_.allocatedCount       = hdr.allocatedCount;
 
     // 1. Collect all valid hashNodes (+0x80/+0x88 array scan cap, masking slotIdx & 0x3FFFFF) if store covers hash table.
     std::unordered_map<uint32_t, uint32_t> hashNodeBySlot;
     if (rt_.textMetaDataStoreHasHashes) {
         StoreHashTablePOD ht{};
         if (readStoreHashTableSEH(rt_.textMetaDataStorePtr, rt_.textMetaDataStoreHasLiveHashes, &ht)) {
-            stats_.hashNodeCount = ht.hashNodeCount;
-            stats_.liveHashCount = ht.liveHashCount;
+            scannedDiag_.hashNodeCount = ht.hashNodeCount;
+            scannedDiag_.liveHashCount = ht.liveHashCount;
+            stats_.hashNodeCount       = ht.hashNodeCount;
+            stats_.liveHashCount       = ht.liveHashCount;
             if (ht.hashNodes && ht.hashNodeCount > 0u) {
                 hashNodeBySlot.reserve(ht.hashNodeCount);
                 for (uint32_t i = 0u; i < ht.hashNodeCount; ++i) {
@@ -1286,8 +1311,8 @@ bool FullGameTableDumper::enqueueExtraMetaStoreSlots(bool latchOnEmpty) {
         stats_.hashNodeTablesAdded  += addedHash;
         stats_.tablesFound          += totalAdded;
         if (logFn_) {
-            logFn_("[FullGameDump] Queued %zu additional g_TextMetaDataStore slot(s) (alloc=%zu, hashNodes=%zu; allocatedCount=%u, hashNodeCount=%u)",
-                   totalAdded, addedAlloc, addedHash, stats_.allocatedCount, stats_.hashNodeCount);
+            logFn_("[FullGameDump] Queued %zu additional g_TextMetaDataStore slot(s) (alloc=%zu, hashNodes=%zu; allocatedCount=%u, hashNodeCount=%u, liveHashCount=%u)",
+                   totalAdded, addedAlloc, addedHash, stats_.allocatedCount, stats_.hashNodeCount, stats_.liveHashCount);
         }
         return true;
     }
@@ -1524,17 +1549,19 @@ void FullGameTableDumper::finishAndCommit(uint64_t nowMs) {
         if (!ok) DeleteFileW(tmpPath_.c_str());
     }
 
-    const DiagCounts diag = readDiagCounts();
-    lastAllocatedCount_      = diag.allocatedCount;
-    lastHashNodeCount_       = diag.hashNodeCount;
-    lastLiveHashCount_       = diag.liveHashCount;
-    lastMountedPacks_        = diag.mountedPacksCount;
-    lastTableMapCount_       = diag.tableNameMapCount;
-    stats_.allocatedCount    = diag.allocatedCount;
-    stats_.hashNodeCount     = diag.hashNodeCount;
-    stats_.liveHashCount     = diag.liveHashCount;
-    stats_.mountedPacksCount = diag.mountedPacksCount;
-    stats_.tableNameMapCount = diag.tableNameMapCount;
+    // Commit the scan-time diagnostic counts (captured at beginEnumeration / enqueueExtraMetaStoreSlots /
+    // tryBeginDeltaPass), NEVER fresh post-wave counts! If a new pack (e.g. story000) mounted while
+    // StreamingWave was in flight, preserving scannedDiag_ guarantees the next delta poll sees cur != last*!
+    lastAllocatedCount_      = scannedDiag_.allocatedCount;
+    lastHashNodeCount_       = scannedDiag_.hashNodeCount;
+    lastLiveHashCount_       = scannedDiag_.liveHashCount;
+    lastMountedPacks_        = scannedDiag_.mountedPacksCount;
+    lastTableMapCount_       = scannedDiag_.tableNameMapCount;
+    stats_.allocatedCount    = scannedDiag_.allocatedCount;
+    stats_.hashNodeCount     = scannedDiag_.hashNodeCount;
+    stats_.liveHashCount     = scannedDiag_.liveHashCount;
+    stats_.mountedPacksCount = scannedDiag_.mountedPacksCount;
+    stats_.tableNameMapCount = scannedDiag_.tableNameMapCount;
     stats_.uniqueHashes      = uniqueLabels_.size();
     stats_.elapsedMs         = (nowMs >= startEnumMs_) ? (nowMs - startEnumMs_) : 0ull;
     stats_.finished          = true;

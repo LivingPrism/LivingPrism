@@ -130,7 +130,8 @@ pub use sampler::StaticSampler;
 pub use lower::{
     AmdWave32Mode, CoherentViewsMode, amd_wave32_cache_tag, amd_wave32_mode, bvh_fences_enabled,
     coherent_views_cache_tag, coherent_views_enabled, coherent_views_mode,
-    coherent_written_too_enabled, compute_wave32_enabled, heap_first_lane_enabled, host_float_bits,
+    coherent_written_too_enabled, compute_wave32_enabled, fma_split_enabled,
+    heap_first_lane_enabled, host_float_bits,
     host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4, host_is_rdna2, host_is_rdna4,
     host_max_wave, host_nvidia, host_uses_wave32, plain_ints_enabled, set_host_amd,
     set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave, set_host_min_wave, set_host_nvidia,

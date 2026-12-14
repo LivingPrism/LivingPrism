@@ -269,4 +269,10 @@
     // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
     // rows alone.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha: screen-space reflection ray pre-passes.
+    // Their stripped wave32 forms leave 4x4 stair-step blocks in paint and glass reflections;
+    // wave-wide execution removes the blocks while keeping their existing IDLE_LDS_READS entry
+    // for fallback forms.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

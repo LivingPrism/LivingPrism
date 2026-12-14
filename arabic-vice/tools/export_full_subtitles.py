@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ArabicVice v0.5.1 Full Dialogue Subtitle Exporter (Speech-Chunk Aware).
+ArabicVice v0.5.2 Full Dialogue Subtitle Exporter (Speech-Chunk Aware).
 
 Preserves all curated Hijazi subtitle entries (highest priority) and expands
 arabic_subtitles.tsv with translated dialogue lines from arabic_labels_100pct.tsv
@@ -9,8 +9,8 @@ Lucia 0x2FE5AF54, 0x63D0BDFE, Taxi 0xA4A6F907, Mission 0xF77CB3D5,
 Phone 0xBCF96775, etc.) and dumped_gxt2_complete.tsv.
 
 Binary-verified GTA VI 1.0.2.1 SpeechParse1/2/3 compatibility:
-  - Splits any ~sl:...~ / ~rp~ timed dialogue pair into individual (en_chunk, ar_chunk)
-    entries (dropping any prefix before a leading ~sl:...~, validating matching tag
+  - Splits any ~sl:...~ / ~lr:...~ / ~rp~ timed dialogue pair into individual (en_chunk, ar_chunk)
+    entries (dropping any prefix before a leading ~sl:...~ or ~lr:...~, validating matching tag
     counts/order and per-chunk tag/glyph integrity) so every timed chunk matches
     directly inside hkSubtitleCtor!
   - Strips ~t~ and ~z~ speech metadata tags before FNV1a-64 hashing so translated
@@ -75,7 +75,7 @@ NON_DIALOGUE_TABLES: set[str] = {
 
 RAGE_TAG_RE = re.compile(r"~[^~\r\n\t]{1,160}~")
 HTML_TAG_RE = re.compile(r"<[^<>\r\n\t]{1,48}>")
-SPEECH_SPLIT_RE = re.compile(r"~(?:sl:[^~\r\n\t]*|rp)~", re.IGNORECASE)
+SPEECH_SPLIT_RE = re.compile(r"~(?:(?:sl|lr):[^~\r\n\t]*|rp)~", re.IGNORECASE)
 SPEECH_STRIP_RE = re.compile(r"~[tz]~", re.IGNORECASE)
 
 ALLOWED_NON_ASCII: set[int] = (
@@ -124,7 +124,7 @@ def is_valid_sub_pair(en: str, ar: str) -> bool:
 
 def expand_speech_chunks(en: str, ar: str) -> tuple[list[tuple[str, str]], bool]:
     """
-    Splits ~sl:...~ / ~rp~ timed dialogue pairs into individual post-SpeechParse chunks,
+    Splits ~sl:...~ / ~lr:...~ / ~rp~ timed dialogue pairs into individual post-SpeechParse chunks,
     stripping ~t~ and ~z~ markers and validating exact tag sequence & chunk counts.
 
     Returns (chunks, was_split_or_stripped).
@@ -152,8 +152,9 @@ def expand_speech_chunks(en: str, ar: str) -> tuple[list[tuple[str, str]], bool]
     if len(en_parts) != len(ar_parts):
         return ([], True)
 
-    # Binary-verified SpeechParse2 @ 0x02A91FE0 drops any text preceding the first ~sl:...~ tag.
-    start_idx = 1 if en_tags[0].startswith("~sl:") else 0
+    # Binary-verified SpeechParse @ 0x02A91C45 rewrites "~lr:" -> "~rp~~sl:", and SpeechParse2 @ 0x02A91FE0
+    # drops any text preceding the first ~sl:...~ (treating leading ~lr:...~ identically to leading ~sl:...~).
+    start_idx = 1 if en_tags[0].startswith(("~sl:", "~lr:")) else 0
     chunks: list[tuple[str, str]] = []
     for ep, ap in zip(en_parts[start_idx:], ar_parts[start_idx:]):
         e = ep.strip()
@@ -299,13 +300,13 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_suffix(".tsv.tmp")
     with tmp.open("w", encoding="utf-8", newline="\n") as out:
-        out.write("# ArabicVice v0.5.1 Expanded Arabic Subtitles (Curated Hijazi + Split Speech Chunks + All Dialogue Tables)\n")
+        out.write("# ArabicVice v0.5.2 Expanded Arabic Subtitles (Curated Hijazi + Split Speech Chunks + All Dialogue Tables)\n")
         out.write(
             f"# Base={base_count} (base_split_lines={base_split_lines} -> chunks={base_split_chunks}), "
             f"dialogue_added={added} (speech_lines={added_speech_lines} -> new_chunks={added_speech_chunks}), "
             f"dialogue_tables={len(dialogue_tables_used)}, total_unique_fnv1a64={len(rows_by_hash)}\n"
         )
-        out.write("# Format: EnglishUTF8\\tArabicUTF8 (0 raw ~sl:/~rp~/~t~/~z~ leaks, 0 tag mismatches, 0 unsupported glyphs)\n")
+        out.write("# Format: EnglishUTF8\\tArabicUTF8 (0 raw ~sl:/~lr:/~rp~/~t~/~z~ leaks, 0 tag mismatches, 0 unsupported glyphs)\n")
         for _, (en, ar) in sorted(rows_by_hash.items(), key=lambda kv: kv[1][0]):
             out.write(f"{en}\t{ar}\n")
     tmp.replace(args.out)

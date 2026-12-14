@@ -165,14 +165,22 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
-    if kind & MEM_RELEASE == 0 {
+    if kind & MEM_RELEASE == 0
+        || kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+    {
         return free();
     }
+    let seq = larp_gpu::regions::snapshot_seq(address as usize);
     let mut freed = 0;
     release_reservation(address as usize, || {
         freed = free();
         freed != 0
     });
+    if freed != 0
+        && let Some(seq) = seq
+    {
+        larp_gpu::regions::released_if(address as usize, seq);
+    }
     freed
 }
 
@@ -180,11 +188,20 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// from `walked`, each only if it is still the one copied: one recorded
 /// since at the same base has another number and stays.
 fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &BTreeMap<usize, usize>) {
-    let mut live = reservations();
-    for (base, entry) in recorded {
-        if !walked.contains_key(base) && live.get(base) == Some(entry) {
-            live.remove(base);
+    let mut removed = Vec::new();
+    {
+        let mut live = reservations();
+        for (base, entry) in recorded {
+            if !walked.contains_key(base) && live.get(base) == Some(entry) {
+                live.remove(base);
+                if let Some(seq) = larp_gpu::regions::snapshot_seq(*base) {
+                    removed.push((*base, seq));
+                }
+            }
         }
+    }
+    for (base, seq) in removed {
+        larp_gpu::regions::released_if(base, seq);
     }
 }
 
@@ -965,11 +982,17 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            let seq = larp_gpu::regions::snapshot_seq(address as usize);
             let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
-            if tracking() {
-                release_reservation(address as usize, free);
+            let freed = if tracking() {
+                release_reservation(address as usize, free)
             } else {
-                free();
+                free()
+            };
+            if freed
+                && let Some(seq) = seq
+            {
+                larp_gpu::regions::released_if(address as usize, seq);
             }
             return;
         }

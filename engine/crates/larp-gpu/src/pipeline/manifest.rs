@@ -191,6 +191,24 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STAGING_IDLE_MS",
     "LARP_RT_DEFER_UNMAP",
     "LARP_SWEEP_STALE_KEPT",
+    // Settings-menu start options (`larpcity/larp@729379e1` #6794) & Wave 5
+    // runtime-only switches that never alter title pipeline blobs or DXIL:
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_NO_ADVISOR",
+    "LARP_STRETCH",
+    "LARP_DISPLAY_MODE",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_DISABLE_BG_WORK",
+    "LARP_DPI_AWARE",
+    "LARP_SUBRENDER_WORKERS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];
@@ -1179,6 +1197,42 @@ mod tests {
         assert!(
             affects_blobs(OsStr::new("LARP_HEAP_NONUNIFORM")),
             "explicit LARP_HEAP_NONUNIFORM env override must also affect blob_env"
+        );
+    }
+
+    #[test]
+    fn wave5_and_settings_menu_knobs_do_not_change_manifest_identity() {
+        for var in [
+            "LARP_PANEL_SCALE",
+            "LARP_PANEL_CORNER",
+            "LARP_PANEL_OPACITY",
+            "LARP_PANEL_COLOR",
+            "LARP_PANEL_SMALL_DETAIL",
+            "LARP_NO_ADVISOR",
+            "LARP_STRETCH",
+            "LARP_DISPLAY_MODE",
+            "LARP_DS_TRIGGERS",
+            "LARP_DS_TRIGGER_STRENGTH",
+            "LARP_DS_LIGHTBAR",
+            "LARP_DS_HAPTICS",
+            "LARP_HAPTICS_GAIN_DB",
+            "LARP_DISABLE_BG_WORK",
+            "LARP_DPI_AWARE",
+            "LARP_SUBRENDER_WORKERS",
+        ] {
+            assert!(
+                RUNTIME_ONLY.contains(&var),
+                "{var} must be listed in RUNTIME_ONLY"
+            );
+            assert!(
+                !affects_blobs(OsStr::new(var)),
+                "{var} must not invalidate warm-manifest-v1.bin"
+            );
+        }
+        // Translation-affecting shader switch MUST still invalidate the manifest.
+        assert!(
+            affects_blobs(OsStr::new("LARP_FMA_SPLIT")),
+            "LARP_FMA_SPLIT changes DXIL translation and must affect manifest identity"
         );
     }
 }

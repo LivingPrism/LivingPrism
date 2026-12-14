@@ -56,7 +56,7 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Player";
+const GAMERTAG: &str = "Play";
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -322,3 +322,35 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamertag_label_is_play_and_modern_suffix_is_empty() {
+        assert_eq!(GAMERTAG, "Play");
+        let mut buf = [0u8; 32];
+        // Component 0 (Classic) and 1 (Modern) both return "Play".
+        for comp in [0u32, 1u32, 3u32] {
+            buf.fill(0);
+            let mut used = 0usize;
+            assert_eq!(
+                get_gamertag(std::ptr::null(), user(), comp, buf.len(), buf.as_mut_ptr(), &mut used),
+                S_OK
+            );
+            assert_eq!(used, 5); // "Play\0"
+            assert_eq!(&buf[..4], b"Play");
+            assert_eq!(buf[4], 0);
+        }
+        // Component 2 (ModernSuffix) stays empty.
+        buf.fill(0xAA);
+        let mut used = 0usize;
+        assert_eq!(
+            get_gamertag(std::ptr::null(), user(), 2, buf.len(), buf.as_mut_ptr(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 1); // "\0"
+        assert_eq!(buf[0], 0);
+    }
+}

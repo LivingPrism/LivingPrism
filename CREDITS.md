@@ -3,36 +3,44 @@
 **LivingPrism** is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**.
 
 ## Upstream & Ported Open-Source Code (`GPL-3.0-or-later`)
-- **`larp` (`larpcity/larp`)** — Upstream `GPL-3.0-or-later` Xbox Series X|S D3D12/DXIL compatibility layer. `engine/` is a direct fork of `larp`, and all upstream authors and license headers are preserved in `engine/`. Additional upstream fixes integrated in `v1.0.0-beta.4`:
+- **`larp` (`larpcity/larp`)** — Upstream `GPL-3.0-or-later` Xbox Series X|S D3D12/DXIL compatibility layer. `engine/` is a direct fork of `larp`, and all upstream authors and license headers are preserved in `engine/`. Additional upstream fixes integrated in `v1.0.0-beta.4` / `v1.0.0-beta.5`:
   - `5bbbfdb6` (`#6659`): Pager refusal `yield_now()` default (`LARP_REFUSAL_PARK`).
   - `7ad8040b` (`#6652`): Lock-free `buffer_held` bitset replacing `WAITING` mutex contention and `picks.slots` races.
   - `62785bee` (with `retrorehab/GimzzyLarp-RR@5966f3b0`): Four local-shadow denoise `-O3` `WaveActiveBallot` flicker fixes (`002e93a6cc2aa355`, `0e64f14fae060d04`, `96ccb14ef981fd85`, `dbdbf36298727135`).
+  - `729379e1` (`#6794`): Warm-manifest `RUNTIME_ONLY` env exemptions so display/overlay/input toggles keep warm PSO caches.
 - **`Project-Kovak` (`wagnur/Project-Kovak`)** — Upstream `GPL-3.0-or-later` `larp` fork from which `v1.0.0-beta.3` ported lossless GPU/VRAM/CPU/streaming optimizations (adapted cleanly for LivingPrism's wide-heap, UMA, 4-tier residency, and frame-generation architecture), including:
   - **Wave 1 (Shaders, Stability & RAM):** Lossless `-O3` replacement shaders (`191ecaed`, `7c649c42`, `456f02b5`), C SEH shader compiler crash guard (`seh_guard.c` / `compiler_guard.rs`), `LARP_TILES_AFTER_COPIES`, `LARP_PLAIN_INTS`, `parachute_guard.rs`, `LARP_PATCH_CLZERO`, pre-cast `IUnknown` / `FastMap` (`#4234` / `#4404`), `LARP_SHED_DXIL` + `mimalloc` tuning, and in-world PSO worker capping.
   - **Wave 2 (VRAM & Residency):** 5 size-segregated D3D12MA texture pools + allocation-info cache + TLSF narrow search + live GPU-copy texture compaction (`#5691`), dedicated `4 MiB` `CardTilesFixed` RT BVH heaps (`#5692`), Tier-2 reserved/tiled alias pool & prompt reset view release (`#5693`), and async committed texture residency (`LARP_ASYNC_RESIDENT`).
   - **Wave 3 (CPU, Streaming & Audio):** Concurrent deferred D3D12 command-list translation (`list/thin.rs` + `adapt.rs`, `LARP_DEFER_LISTS`), GPU compute BC detiling (`detile_gpu.rs`), `128 MiB` `MIPS_READ_POOL`, precreate/burst texture preparation (`#3092` / `#5698`), shared upload arenas (`#5399`) + bounded heap refill (`refill.rs`), DirectStorage decoded zlib cache (`inflate_cache.rs`, `#820` / `#827`), XMA `PacketCursor` (`#3828`), async APU/DSP audio workers (`LARP_AUDIO_ASYNC`, `#3858`), hybrid E-core/priority placement, and compute-queue barrier validation fix (`#206`).
-- **`Bad3r/larp`** (`GPL-3.0-or-later`) — Shader compiler performance & soundness improvements ported in `v1.0.0-beta.4`:
-  - `d53f67d9`: Per-barrier CFG `uav_fences` (hardened with `s_buffer_load*` and `image_sample*`/`image_gather*` read tracking for RDNA split-L0 WGP coherence).
-  - `49e5bb34`: Dynamic CBV load batching (`cbuffer_dwords`) and `is_aligned_16` predicate elision (preserving `#433` NVIDIA `USER_ZERO` handling).
-  - `97bcf338`: Dead write-only compute LDS elimination (`dead_lds`).
-  - `f1960eab`: Shared entry-block `allocateRayQuery` handle across CFG-disjoint identical-flag ray-query sites.
-  - `dbdb39de`: `TranslateVariant::MeshDepthOnly` stripping non-system vertex/primitive outputs on depth-only mesh pipelines without a pixel stage.
-- **`VODKA` (`skuza-oss/vodka`) & `vodka-rdna` (`VGLALALA/vodka-rdna`)** (`GPL-3.0-or-later`) — Fixes ported in `v1.0.0-beta.4`:
+- **`Bad3r/larp`** (`GPL-3.0-or-later`) — Shader compiler, HLSL replacement, and GPU/RT/barrier optimizations ported in `v1.0.0-beta.4` / `v1.0.0-beta.5`:
+  - `d53f67d9`, `49e5bb34`, `97bcf338`, `f1960eab`, `dbdb39de`: Per-barrier CFG `uav_fences`, dynamic `cbuffer_dwords` + `is_aligned_16`, `dead_lds`, shared `allocateRayQuery` handles, and `TranslateVariant::MeshDepthOnly`.
+  - `f417eadf` & Wave 5 lossless HLSL replacements: 17 new replacement shaders (deferred lighting, foliage mesh/gbuffer, alpha-cutout depth, ray-traced shadow/reflection passes), upgraded SSR wave32 (`f417eadf`), and `trace_shadow_rays` / `prop_foliage_gbuffer` optimizations (validated with `dxil.dll`).
+  - Wave 5 GPU/RT/barrier wins: Split/twin UAV barrier consolidation, BLAS/TLAS scratch reuse, indirect dispatch batching, and zero-overhead frame-pacing cleanup.
+- **`VODKA` (`skuza-oss/vodka`) & `vodka-rdna` (`VGLALALA/vodka-rdna`)** (`GPL-3.0-or-later`) — Fixes ported in `v1.0.0-beta.4` / `v1.0.0-beta.5`:
   - `skuza-oss/vodka@a3afc7a9` (`#663` / `#675`): Retired broken volumetric fog shader `6697dff15287e544.compute` fixing Nightclub white/pink 16x16 light blocks across all GPU vendors.
-  - `VGLALALA/vodka-rdna@098203d4` (`#78` Part A): Off-lock `ID3D12Heap` drop in `ownedslab.rs`.
-  - `VGLALALA/vodka-rdna@ff63505b` (`#80`): DirectStorage `64/128 MiB` adaptive staging floor, 8-worker cap, sharded `LARP_TEXEVENT_THREADS`, and `MAX_IDLE_ARENAS = 4` staging VRAM guard.
-  - `VGLALALA/vodka-rdna@20b03d55`: FSR dispatch alias resolution before `barriers::title_transition`.
+  - `skuza-oss/vodka` `v0.7.3`: `PriorityMode::Demand`, off-lock `back_list()` flushing, 16 MiB detile scratch pool, and `descriptor/stage.rs` eviction race fix.
+  - `VGLALALA/vodka-rdna@098203d4`, `ff63505b`, `20b03d55`: Off-lock `ID3D12Heap` drop (`ownedslab.rs`), DirectStorage `64/128 MiB` adaptive staging floor + sharded `LARP_TEXEVENT_THREADS` + `MAX_IDLE_ARENAS = 4`, and FSR dispatch alias resolution.
+- **`Voidopcode/Vilocity` (`fb8666a9`)** (`GPL-3.0-or-later`):
+  - Live `t253` `listed_shift_bounded` fix resolving stale `t252` descriptor shifts under 8 GB VRAM slot recycling (fixes distant NPC dark-spot / "chickenpox" corruption on 8 GB GPUs).
+- **`Golden Hour`** (`GPL-3.0-or-later`):
+  - `LARP_FMA_SPLIT` (NVIDIA default ON / AMD default OFF) and `Module::pin_strict` preserving `pinned_strict` across CSE/hoisting (`opt.rs`) to eliminate NVIDIA FMA-contraction shading artifacts.
+- **`GimzzyLarp-RR` (`retrorehab/GimzzyLarp-RR`, `4.8`)** (`GPL-3.0-or-later`):
+  - `cube_lod_gradients` shader lowering and `point_1x` sampler accuracy fix.
 - **`clancy-larp` (`ka1qux/clancy-larp`)** (`GPL-3.0-or-later`):
   - `d2050385`: Program-scoped `LARP_HEAP_NONUNIFORM` (`0x3e28ebd6128bd351` on AMD RDNA 2, excluding Navi 33 `0x73F0`), hardened to keep promoted `nonUniform=true` through `bitcode::opt` with isolated cache keys.
 - **`MiniVI` (`Androtim/MiniVI`)** (`GPL-3.0-or-later`):
   - `2b6a2ae0` (`#6555`, credit `owsware`): AVX2 `MOVNTDQA` streaming write-combined mip upload (`tight_upload_avx2`) and `LARP_RT_DEFER_UNMAP=never` for live RT chunks.
   - `4265fff9` (`#695`): `LARP_SWEEP_STALE_KEPT` standing-slot VRAM sweep (hardened with 3-frame + `submitahead` + GPU fence `PendingSweepQueue` and `Views::forgotten` tracking).
+  - `4ff2fa3e`: Wave 5 shader/compiler precision refinement.
+- **`VIctoryLarp2077` (`DeV2047real/VIctoryLarp2077`)** (`GPL-3.0-or-later`):
+  - `af8e9407` (`#6271`): Alias-pool texture zero-fill on 8–12 GB GPUs (`barriers.rs`, `poolheap.rs`, `resource.rs`, hardened with `list.noted_barrier()` and `!list.is_compute()` guards; zero cost on 16+ GB GPUs).
+  - `7a4397f7`: Sun-shadow rounding accuracy fix eliminating distant shadow speckling.
+- **`Native-Runtime-AMD` (`BosequiousBohai/Native-Runtime-AMD@2cdb36a6`) & `ScaryMerge` (`sheazywi/ScaryMerge@762cd27c`)** (`GPL-3.0-or-later`):
+  - `LARP_DISABLE_BG_WORK` pacing option and `LARP_DPI_AWARE` high-DPI windowing support.
 - **`sousanamain/larp` (`c973e548`) & `PengVIn` (`7ae3cb1`)** (`GPL-3.0-or-later`):
   - Bounded 8,192-entry `Arc<texture::Texture>` console texture layout cache (`resource.rs`).
 - **`larp-RT` (`zeldapkmn/larp-RT`)** (`GPL-3.0-or-later`):
   - `c40787ca` (`#3845`): GFX10 addrlib slab-major thick-3D volume mip-chain layout (`larp-formats/src/texture.rs`).
-- **`VIctoryLarp2077` (`DeV2047real/VIctoryLarp2077`)** (`GPL-3.0-or-later`):
-  - `af8e9407` (`#6271`): Alias-pool texture zero-fill on 8–12 GB GPUs (`barriers.rs`, `poolheap.rs`, `resource.rs`, hardened with `list.noted_barrier()` and `!list.is_compute()` guards; zero cost on 16+ GB GPUs).
 
 ## External Tooling & Optional Third-Party Runtimes (Not Bundled)
 None of the following proprietary binaries are committed to this repository or bundled in release archives:

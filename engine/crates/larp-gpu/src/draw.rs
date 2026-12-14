@@ -8203,19 +8203,20 @@ impl State {
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
-        // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
+        // in parts when `crate::indirect::split_parts` exceeds one part at
+        // the current frame size, else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
             group_base(p)
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let stage_hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
+        let split_n = stage_hash.and_then(crate::indirect::split_parts);
+        #[cfg(feature = "diagnostics")]
+        let exempt = stage_hash.filter(|_| split_n.is_none()).map(crate::indirect::exempt_bound);
+        let parts = based.zip(split_n).and_then(|(base, n_parts)| {
+            host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (base, n_parts, sig))
+        });
         let (bounded, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -8359,8 +8360,8 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         list.mark_gpu_work();
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+            if let Some(((param, dword), n_parts, signature)) = &parts {
+                for part in 0..*n_parts {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);

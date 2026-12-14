@@ -158,7 +158,8 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
             uint _11798 = c.primitive; // triangle +52 / +56 by the pointer's kind (0x3538): CandidatePrimitiveIndex
             float _11805 = 1.0f - c.i;
             float _11829 = _11805 - c.j;
-            uint _11832 = min(min(((rec_buf.Load<uint>(add_shift((min(_11682 + 12u, 2147483584u) >> 2u) * 4u, rec_shift)) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+            uint2 _r12_16 = rec_buf.Load2(add_shift((min(_11682 + 12u, 2147483584u) >> 2u) * 4u, rec_shift));
+            uint _11832 = min(min(((_r12_16.x << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
             ByteAddressBuffer b11832 = heap_srv_raw(NonUniformResourceIndex(_11832));
             uint s11832 = view_shift_of(_11832);
             float2 _11842 = asfloat(b11832.Load2(add_shift(0u, s11832)));
@@ -176,7 +177,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
             uint _11923 = b11832.Load<uint>(add_shift((min(2147483644u & _11914, 2147483584u) >> 2u) * 4u, s11832));
             uint _11932 = (1u == (1u & (_11914 >> 1u))) ? (_11923 >> 16u) : (65535u & _11923);
             bool _11933 = 1u == (1u & (rec_buf.Load<uint>(add_shift((min(_11682 + 4u, 2147483584u) >> 2u) * 4u, rec_shift)) >> 6u));
-            uint _11938 = min(min(((rec_buf.Load<uint>(add_shift((min(_11682 + 16u, 2147483584u) >> 2u) * 4u, rec_shift)) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+            uint _11938 = min(min(((_r12_16.y << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
             ByteAddressBuffer b11938 = heap_srv_raw(NonUniformResourceIndex(_11938));
             uint s11938 = view_shift_of(_11938);
             uint _11944 = b11938.Load<uint>(add_shift(12u, s11938));
@@ -184,6 +185,11 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
             uint _11947 = 15u & _11944;
             uint _11948 = 33554428u & (_11944 >> 7u);
             bool _11950 = 2u == _11947;
+            float uv_scale_124 = 0.0f;
+            if (!_11950)
+            {
+                uv_scale_124 = asfloat(b11938.Load<uint>(add_shift(124u, s11938)));
+            }
             uint _11952 = ((_11933 ? _11932 : _11900) << 8u) >> 8u;
             uint _11954 = ((60u & _11946) << 8u) >> 8u;
             uint _11956 = (_11952 * _11954) + _11948;
@@ -202,7 +208,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
             }
             else
             {
-                float uv_scale = asfloat(b11938.Load<uint>(add_shift(124u, s11938)));
+                float uv_scale = uv_scale_124;
                 uint _11982 = b11938.Load<uint>(add_shift((min(_11956, 2147483584u) >> 2u) * 4u, s11938));
                 float _11987 = float(int(uint(int((_11982 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
                 float _11995 = float(int(uint(int(((_11982 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
@@ -289,7 +295,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 }
                 else
                 {
-                    float uv2_scale = asfloat(b11938.Load<uint>(add_shift(124u, s11938)));
+                    float uv2_scale = !_11950 ? uv_scale_124 : asfloat(b11938.Load<uint>(add_shift(124u, s11938)));
                     uint _12432 = b11938.Load<uint>(add_shift((min(_12356, 2147483584u) >> 2u) * 4u, s11938));
                     float _12437 = float(int(uint(int((_12432 & 65535u) << 16u) >> int(16u)))) / 32767.0f;
                     float _12445 = float(int(uint(int(((_12432 >> 16u) & 65535u) << 16u) >> int(16u)))) / 32767.0f;
@@ -379,12 +385,20 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   let one go on that the console would have ended.
 // - The LDS stack and the walk's registers are gone with the walk.
 // - `kind` and `bound`: the hit kind the walk is entered with and the matched path's bound (shadow_rays_body_at).
+bool finite_f32(float v)
+{
+    return (asuint(v) & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
 ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3 origin, float tmin, float3 direction,
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
     float t0 = max(tmin, 0.0f);
-    if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
+    bool tmax_bad = (asuint(tmax) & 0x7FFFFFFFu) > 0x7F800000u || asuint(tmax) == 0xFF800000u;
+    if (!(t0 < tmax) || tmax_bad || !finite_f32(tmin)
+        || !finite_f32(origin.x) || !finite_f32(origin.y) || !finite_f32(origin.z)
+        || !finite_f32(direction.x) || !finite_f32(direction.y) || !finite_f32(direction.z))
     {
         return h;
     }
@@ -418,7 +432,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
             q.Abort();
         }
     }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         h.hit = true;
         h.t = q.CommittedRayT();

@@ -69,6 +69,14 @@ std::wstring avTestSourcePath(const wchar_t* relPath) {
             }
         }
     }
+#ifdef AV_TEST_SOURCE_DIR
+    {
+        const std::wstring srcCandidate = std::wstring(AV_TEST_SOURCE_DIR) + L"/" + relPath;
+        if (GetFileAttributesW(srcCandidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return srcCandidate;
+        }
+    }
+#endif
     return std::wstring(relPath);
 }
 
@@ -3251,6 +3259,411 @@ void testV051RootCauseFixes() {
     }
 }
 
+// ---- 18. v0.5.2 Story-Cutscene & Shaper Root-Cause Fixes --------------------------------------
+void testV052StoryCutsceneAndShaperFixes() {
+    // 18a. [P1] FullGameTableDumper mid-wave pack mount (story000 mounts while StreamingWave is in flight)
+    //      MUST preserve scannedDiag_ at finishAndCommit() and trigger immediate follow-up delta pass!
+    {
+        full_dump_mock::g_st = full_dump_mock::MockStreamState{};
+        full_dump_mock::g_st.poolCap = 6u;
+
+        dump_mock::MockTextEntry eBase0{dump_mock::kMockTextEntryVtbl, "Base Resident 0"};
+        dump_mock::MockTextEntry eWave1{dump_mock::kMockTextEntryVtbl, "Initial Unloaded 1"};
+        dump_mock::MockTextEntry eStory4{dump_mock::kMockTextEntryVtbl, "Story000 MidWave Meta 4"};
+        dump_mock::MockTextEntry eStory5{dump_mock::kMockTextEntryVtbl, "Story000 MidWave Map 5"};
+
+        auto mkGrp = [](uint32_t h, dump_mock::MockTextEntry* e) {
+            dump_mock::MockSwissGroup g{};
+            std::memset(g.ctrl, 0x80, sizeof(g.ctrl));
+            g.ctrl[0] = static_cast<uint8_t>(h & 0x7Fu);
+            g.entries[0] = {h, 0u, e};
+            return g;
+        };
+        dump_mock::MockSwissGroup g0 = mkGrp(0x61000000u, &eBase0);
+        dump_mock::MockSwissGroup g1 = mkGrp(0x61000001u, &eWave1);
+        dump_mock::MockSwissGroup g4 = mkGrp(0x61000004u, &eStory4);
+        dump_mock::MockSwissGroup g5 = mkGrp(0x61000005u, &eStory5);
+
+        dump_mock::MockTextMap m0{1u, 0u, &g0};
+        dump_mock::MockTextMap m1{1u, 0u, &g1};
+        dump_mock::MockTextMap m4{1u, 0u, &g4};
+        dump_mock::MockTextMap m5{1u, 0u, &g5};
+        dump_mock::MockDef d0{&m0};
+
+        full_dump_mock::g_st.maps[0] = &m0; full_dump_mock::g_st.loaded[0] = true;
+        full_dump_mock::g_st.maps[1] = &m1; full_dump_mock::g_st.loaded[1] = false;
+        full_dump_mock::g_st.maps[4] = &m4; full_dump_mock::g_st.loaded[4] = false;
+        full_dump_mock::g_st.maps[5] = &m5; full_dump_mock::g_st.loaded[5] = false;
+
+        dump_mock::MockPoolSlot pool[6]{};
+        pool[0] = {&d0,     0x70000000u, 0u, {}};
+        pool[1] = {nullptr, 0x70000001u, 0u, {}};
+        pool[4] = {nullptr, 0x57087004u, 0u, {}};  // story000 metaStore slot mounted mid-wave!
+        pool[5] = {nullptr, 0x57087005u, 0u, {}};  // story000 g_TableNameMap slot mounted mid-wave!
+        uint8_t allocBits[2] = {static_cast<uint8_t>((1u << 0) | (1u << 1)), 0u};
+
+        alignas(16) uint8_t storeMem[0xA8]{};
+        static const uint64_t kV052Vt = 0xCAFE0520CAFE0520ull;
+        *reinterpret_cast<const void**>(storeMem + 0x00)    = &kV052Vt;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x08)       = full_dump_mock::g_st.baseIndex;
+        *reinterpret_cast<const void**>(storeMem + 0x38)    = pool;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x40)       = static_cast<uint32_t>(sizeof(dump_mock::MockPoolSlot));
+        *reinterpret_cast<uint32_t*>(storeMem + 0x44)       = 6u;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x48)       = 2u;  // allocatedCount = 2 at scan time
+        *reinterpret_cast<const uint8_t**>(storeMem + 0x60) = allocBits;
+        *reinterpret_cast<uint32_t*>(storeMem + 0x88)       = 0u;
+        *reinterpret_cast<uint32_t*>(storeMem + 0xA0)       = 2u;  // liveHashCount = 2 at scan time
+
+        uint32_t mountedPacks = 1u;
+        uint32_t tableMapCnt  = 1u;
+        full_dump_mock::MockTableNameGroup tgrp{};
+        std::memset(tgrp.ctrl, 0x80, sizeof(tgrp.ctrl));
+        tgrp.ctrl[0]  = static_cast<uint8_t>(0xBB000000u & 0x7Fu);
+        tgrp.slots[0] = {0xBB000000u, 0xAA000000u, 0u};  // Resident slot 0
+        uint32_t numMapGroups = 1u;
+        const uint8_t* mapGroupsPtr = reinterpret_cast<const uint8_t*>(&tgrp);
+
+        av::dumper::StreamingRuntimeFns srt{};
+        srt.storeBaseIndexPtr              = &full_dump_mock::g_st.baseIndex;
+        srt.storePoolCapPtr                = &full_dump_mock::g_st.poolCap;
+        srt.tableMapNumGroupsPtr           = &numMapGroups;
+        srt.tableMapGroupsPtr              = &mapGroupsPtr;
+        srt.textMetaDataStorePtr           = storeMem;
+        srt.textMetaDataStoreVtable        = &kV052Vt;
+        srt.textMetaDataStoreHasHashes     = true;
+        srt.textMetaDataStoreHasLiveHashes = true;
+        srt.mountedPacksCountPtr           = &mountedPacks;
+        srt.tableMapCountPtr               = &tableMapCnt;
+        srt.resolveStrIndex                = &full_dump_mock::mResolve;
+        srt.request                        = &full_dump_mock::mRequest;
+        srt.hasLoaded                      = &full_dump_mock::mHasLoaded;
+        srt.release                        = &full_dump_mock::mRelease;
+        srt.getSlotObject                  = &full_dump_mock::mGetSlotObject;
+
+        const std::wstring outPath = avTestTempPath(L"av_test_v052_midwave_delta.tsv");
+        DeleteFileW(outPath.c_str());
+
+        av::dumper::FullGameTableDumper dumper;
+        CHECK(dumper.init(srt, outPath, nullptr, 0ull, 0ull, 2u));
+
+        uint64_t fakeClock = GetTickCount64();
+        // Tick 1: scans g_TableNameMap (dumps resident slot 0), then enqueueExtraMetaStoreSlots() scans store
+        // (latches metaStoreScanned_ = true and queues unloaded slot 1!).
+        dumper.tick(fakeClock);
+        CHECK(dumper.state() == av::dumper::FullGameTableDumper::State::StreamingWave);
+        // Tick 2: pollCurrentWave starts wave for slot 1 (strRequest::Request called; still pending!)
+        fakeClock += 25ull;
+        dumper.tick(fakeClock);
+        CHECK(dumper.state() == av::dumper::FullGameTableDumper::State::StreamingWave);
+        CHECK(full_dump_mock::g_st.activeReqs == 1);
+
+        // MID-WAVE PACK MOUNT (simulates story000 mounting AFTER scan while StreamingWave is still streaming slot 1!):
+        allocBits[0] |= static_cast<uint8_t>((1u << 4) | (1u << 5));
+        *reinterpret_cast<uint32_t*>(storeMem + 0x48) = 4u;  // allocatedCount 2 -> 4
+        *reinterpret_cast<uint32_t*>(storeMem + 0xA0) = 4u;  // liveHashCount  2 -> 4
+        mountedPacks = 2u;                                   // mountedPacks   1 -> 2
+        tableMapCnt  = 2u;                                   // tableMapCount  1 -> 2
+        tgrp.ctrl[1]  = static_cast<uint8_t>(0x57087005u & 0x7Fu);
+        tgrp.slots[1] = {0x57087005u, 0xAA000005u, 0u};
+
+        // Finish initial wave -> finishAndCommit() MUST commit scannedDiag_ (NOT post-wave counts!).
+        for (int step = 0; step < 32 && !dumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            dumper.tick(fakeClock);
+        }
+        CHECK(dumper.isFinished() && dumper.stats().ok);
+        CHECK(dumper.stats().tablesDumped == 2u);
+        CHECK(dumper.stats().deltaPasses == 0u);
+        CHECK(dumper.stats().allocatedCount == 2u);
+        CHECK(dumper.stats().liveHashCount == 2u);
+        CHECK(dumper.stats().mountedPacksCount == 1u);
+        CHECK(dumper.stats().tableNameMapCount == 1u);
+
+        // Very next delta check MUST immediately detect story000 (cur != last*) and stream BOTH new tables!
+        fakeClock += 25ull;
+        dumper.tick(fakeClock);
+        CHECK(dumper.state() == av::dumper::FullGameTableDumper::State::StreamingWave);
+        CHECK(dumper.stats().deltaPasses == 1u);
+
+        for (int step = 0; step < 64 && !dumper.isFinished(); ++step) {
+            fakeClock += 25ull;
+            dumper.tick(fakeClock);
+        }
+        CHECK(dumper.isFinished() && dumper.stats().ok);
+        CHECK(dumper.stats().deltaPasses == 1u);
+        CHECK(dumper.stats().tablesDumped == 4u);
+        CHECK(dumper.stats().uniqueHashes == 4u);
+        CHECK(dumper.stats().allocatedCount == 4u);
+        CHECK(dumper.stats().liveHashCount == 4u);
+        CHECK(dumper.stats().mountedPacksCount == 2u);
+        CHECK(dumper.stats().tableNameMapCount == 2u);
+        CHECK(full_dump_mock::g_st.activeReqs == 0);
+
+        // Steady-state tick after delta completion MUST NOT fire a redundant Delta Pass #2!
+        fakeClock += 5000ull;
+        dumper.tick(fakeClock);
+        CHECK(dumper.state() == av::dumper::FullGameTableDumper::State::Done);
+        CHECK(dumper.stats().deltaPasses == 1u);
+
+        {
+            std::ifstream in(outPath, std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            const std::string tsv = ss.str();
+            CHECK(tsv.find("0xBB000000\t0xAA000000\t0x61000000\tBase Resident 0\n") != std::string::npos);
+            CHECK(tsv.find("0x70000001\t0x70000001\t0x61000001\tInitial Unloaded 1\n") != std::string::npos);
+            CHECK(tsv.find("0x57087004\t0x57087004\t0x61000004\tStory000 MidWave Meta 4\n") != std::string::npos);
+            CHECK(tsv.find("0x57087005\t0xAA000005\t0x61000005\tStory000 MidWave Map 5\n") != std::string::npos);
+        }
+        CHECK(DeleteFileW(outPath.c_str()) != FALSE);
+    }
+
+    // 18b. [P1] ~lr:...~ Speech-Split Tag Support (VisualRtl, Logical, wrapRtlLogical, containsRageSpeechSplitTag)
+    {
+        const std::string c1 = "لا تتحرك من مكانك";
+        const std::string c2 = "الشرطة تحاصر المبنى!";
+        const std::string c3 = "لنخرج من الباب الخلفي.";
+        const std::string s1 = av::shaper::shapeVisualRtlUtf8(c1);
+        const std::string s2 = av::shaper::shapeVisualRtlUtf8(c2);
+        const std::string s3 = av::shaper::shapeVisualRtlUtf8(c3);
+
+        const std::string lrDialogue = "~lr:0:2.5~" + c1 + "~sl:0.15~" + c2 + "~LR:0.4:1.8~" + c3;
+        const std::string visLr = av::shaper::shapeUtf8(lrDialogue, av::shaper::ShapingMode::VisualRtl);
+        CHECK(visLr == ("~lr:0:2.5~" + s1 + "~sl:0.15~" + s2 + "~LR:0.4:1.8~" + s3));
+        CHECK(visLr.rfind("~lr:0:2.5~", 0) == 0u);  // Zero text before leading ~lr:!
+
+        const std::string logLr = av::shaper::shapeUtf8(lrDialogue, av::shaper::ShapingMode::Logical);
+        CHECK(logLr == ("~lr:0:2.5~" + av::shaper::shapeLogicalUtf8(c1) +
+                        "~sl:0.15~" + av::shaper::shapeLogicalUtf8(c2) +
+                        "~LR:0.4:1.8~" + av::shaper::shapeLogicalUtf8(c3)));
+
+        // Unclosed color inside ~lr: chunk MUST NOT bleed across next ~lr: / ~sl: / ~rp~ chunk!
+        const std::string lrColor = "~lr:0:1.0~~r~" + c1 + "~lr:0.3~" + c2;
+        CHECK(av::shaper::shapeVisualRtlUtf8(lrColor) == ("~lr:0:1.0~~r~" + s1 + "~lr:0.3~" + s2));
+
+        // 1-char color tag ~l~ MUST remain a color tag (NOT a speech split tag!)
+        const std::string blackTag = "نص ~l~أسود~s~ هنا";
+        const std::string visBlack = av::shaper::shapeVisualRtlUtf8(blackTag);
+        CHECK(visBlack.find("~l~" + av::shaper::shapeVisualRtlUtf8("أسود") + "~s~") != std::string::npos);
+
+        // containsRageSpeechSplitTag exact classification
+        CHECK(av::shaper::containsRageSpeechSplitTag("~lr:0:2.5~مرحبا"));
+        CHECK(av::shaper::containsRageSpeechSplitTag("نص ~LR:0.1~ نص"));
+        CHECK(av::shaper::containsRageSpeechSplitTag("~sl:0:1.0~مرحبا"));
+        CHECK(av::shaper::containsRageSpeechSplitTag("أول~rp~ثاني"));
+        CHECK(!av::shaper::containsRageSpeechSplitTag("~l~لون أسود~s~"));
+        CHECK(!av::shaper::containsRageSpeechSplitTag("~lr_not_split~ نص"));
+        CHECK(!av::shaper::containsRageSpeechSplitTag("~rptinshpshftr~ نص"));
+        CHECK(!av::shaper::containsRageSpeechSplitTag("~t~نص مترجم"));
+
+        // wrapRtlLogical wraps each ~lr:...~ chunk independently without crossing boundaries!
+        const std::string long1 = "السطر الأول من الحوار الطويل يظهر في الأعلى والسطر الثاني يظهر في الأسفل";
+        const std::string long2 = "وهذه الجملة الثانية تبدأ بعد وسم الانقسام وتلتف لوحدها بشكل سليم تمامًا";
+        const std::string wrappedLr = av::shaper::wrapRtlLogical(
+            "~lr:0:4.0~" + long1 + "~lr:0.25~" + long2, 36u);
+        CHECK(wrappedLr.rfind("~lr:0:4.0~", 0) == 0u);
+        const size_t lr2Pos = wrappedLr.find("~lr:0.25~");
+        CHECK(lr2Pos != std::string::npos && lr2Pos > 10u);
+        CHECK(wrappedLr.substr(10u, lr2Pos - 10u).find("~n~") != std::string::npos);
+        CHECK(wrappedLr.substr(lr2Pos + 9u).find("~n~") != std::string::npos);
+        const std::string visWrappedLr = av::shaper::shapeVisualRtlUtf8(wrappedLr);
+        CHECK(visWrappedLr.rfind("~lr:0:4.0~", 0) == 0u);
+        const size_t visLr2 = visWrappedLr.find("~lr:0.25~");
+        CHECK(visLr2 != std::string::npos);
+        CHECK(visWrappedLr.find(av::shaper::shapeVisualRtlUtf8("الأول")) < visLr2);
+        CHECK(visWrappedLr.find(av::shaper::shapeVisualRtlUtf8("الثانية")) > visLr2);
+    }
+
+    // 18c. [P1] General Non-Hardcoded Dialogue Table Wrapping (50 cols) vs UI Exclusion (0 cols)
+    {
+        const std::string longDialogue =
+            "اسمعني كويس يا جيسون، لازم نتحرك دحين قبل ما تقفل الشرطة كل مخارج مدينة فايس سيتي.";
+        const std::string shortMenu = "إعدادات الصوت";
+        CHECK(av::shaper::maxVisualLineWidth(longDialogue) > 50u);
+        CHECK(av::shaper::maxVisualLineWidth(shortMenu) <= 20u);
+
+        // Non-hardcoded story000 & ambient tables infer 50 cols for long dialogue & dialogue-like tables!
+        CHECK(av::shaper::inferWrapColsForTable(0x57087000u, longDialogue, false) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0x57087000u, shortMenu, true) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0x57087000u, shortMenu, false) == 0u);  // Short non-dialogue untouched!
+        CHECK(av::shaper::inferWrapColsForTable(0x91234567u, "~lr:0:2.0~قصير", false) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0u, "~sl:0:2.0~" + longDialogue, false) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0u, "~lr:0:2.0~" + longDialogue, false) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0u, "أول~rp~ثاني", false) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0u, shortMenu, false) == 0u);
+
+        // Known UI / item / vehicle / cosmetic tables MUST stay excluded (0 cols, except WhatUp=32 & global=40/0)!
+        const uint32_t excludedUiTables[13] = {
+            0x990CAFBCu, 0x8868DE77u, 0xA6D93246u, 0xFA0954F4u, 0xDE34EE24u,
+            0x59CA1380u, 0x85B6FB16u, 0xE8232C08u, 0x19992A8Bu, 0xB0382EFCu,
+            0x12721E70u, 0xB5C5CBEAu, 0xA4FEB6F7u,
+        };
+        for (uint32_t uiHash : excludedUiTables) {
+            CHECK(av::shaper::isExcludedNonDialogueTable(uiHash));
+            CHECK(av::shaper::inferWrapColsForTable(uiHash, longDialogue, false) == 0u);
+        }
+        CHECK(av::shaper::isExcludedNonDialogueTable(0xDB982272u));
+        CHECK(av::shaper::isExcludedNonDialogueTable(0xB72C255Cu));
+        CHECK(av::shaper::inferWrapColsForTable(0xB72C255Cu, longDialogue) == 32u);
+        CHECK(av::shaper::inferWrapColsForTable(0xDB982272u, shortMenu) == 0u);
+        CHECK(av::shaper::inferWrapColsForTable(0xDB982272u, "اضغط ~INPUT_CONTEXT~ للتفاعل") == 40u);
+        CHECK(av::shaper::inferWrapColsForTable(0x257E5BACu, shortMenu) == 50u);
+        CHECK(av::shaper::inferWrapColsForTable(0x63D0BDFEu, shortMenu) == 50u);
+
+        // End-to-end avpack_builder.exe --wrap-by-table CLI verification for story000 + UI exclusion + ~lr:
+        wchar_t exePath[MAX_PATH]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        if (exeLen > 0 && exeLen < MAX_PATH) {
+            std::wstring dir(exePath, exeLen);
+            const size_t slash = dir.find_last_of(L"\\/");
+            dir = (slash == std::wstring::npos) ? L".\\" : dir.substr(0, slash + 1);
+            const std::wstring builderExe = dir + L"avpack_builder.exe";
+            if (GetFileAttributesW(builderExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                const std::wstring tmpLbl = dir + L"_avpack_v052_lbl.tsv";
+                const std::wstring tmpOut = dir + L"_avpack_v052_out.bin";
+                DeleteFileW(tmpLbl.c_str());
+                DeleteFileW(tmpOut.c_str());
+                {
+                    std::ofstream lf(tmpLbl, std::ios::binary | std::ios::trunc);
+                    // Newly dumped story000 table (0x57087000, NOT hardcoded!): long line wraps, short line stays intact!
+                    lf << "0x71000001\t" << longDialogue << "\t0x57087000\n";
+                    lf << "0x71000002\tتمام يا صاحبي.\t0x57087000\n";
+                    // Excluded UI tables (0xA4FEB6F7 settings & 0x85B6FB16 vehicles): long text MUST NOT wrap!
+                    lf << "0x71000003\t" << longDialogue << "\t0xA4FEB6F7\n";
+                    lf << "0x71000004\t" << longDialogue << "\t0x85B6FB16\n";
+                    // Untagged 2-col entry with ~lr: speech tag: MUST wrap at 50 cols & keep leading ~lr: at index 0!
+                    lf << "0x71000005\t~lr:0:3.5~" << longDialogue << "\n";
+                    // Short menu item with no table hash: MUST NOT wrap!
+                    lf << "0x71000006\t" << shortMenu << "\n";
+                }
+                std::wstring cmd = L"\"" + builderExe + L"\" --labels \"" + tmpLbl +
+                                   L"\" --wrap-by-table --out \"" + tmpOut + L"\"";
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi{};
+                std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+                cmdBuf.push_back(L'\0');
+                const BOOL okSpawn = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                                                    CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                CHECK(okSpawn != FALSE);
+                if (okSpawn) {
+                    WaitForSingleObject(pi.hProcess, 15000);
+                    DWORD exitCode = 999;
+                    GetExitCodeProcess(pi.hProcess, &exitCode);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    CHECK(exitCode == 0u);
+                }
+                av::TextPack built;
+                CHECK(built.loadBinary(tmpOut));
+                CHECK(built.labelCount() == 6u);
+
+                // story000 long dialogue wrapped top-to-bottom: "اسمعني" on Line 1 (before ~n~), "سيتي." on Line 2!
+                const std::string storyLong(built.findLabelText(0x71000001u));
+                const size_t storyNl = storyLong.find("~n~");
+                CHECK(storyNl != std::string::npos);
+                CHECK(storyLong.find(av::shaper::shapeVisualRtlUtf8("اسمعني")) < storyNl);
+                CHECK(storyLong.find(av::shaper::shapeVisualRtlUtf8("سيتي")) > storyNl);
+
+                // story000 short reply NOT needlessly split
+                CHECK(std::string(built.findLabelText(0x71000002u)).find("~n~") == std::string::npos);
+
+                // Excluded UI tables NEVER wrapped
+                CHECK(std::string(built.findLabelText(0x71000003u)).find("~n~") == std::string::npos);
+                CHECK(std::string(built.findLabelText(0x71000004u)).find("~n~") == std::string::npos);
+
+                // Untagged ~lr: speech entry wrapped at 50 cols with leading ~lr:0:3.5~ intact!
+                const std::string lrBuilt(built.findLabelText(0x71000005u));
+                CHECK(lrBuilt.rfind("~lr:0:3.5~", 0) == 0u);
+                CHECK(lrBuilt.find("~n~") != std::string::npos);
+
+                // Short menu untouched
+                CHECK(std::string(built.findLabelText(0x71000006u)) == av::shaper::shapeVisualRtlUtf8(shortMenu));
+
+                DeleteFileW(tmpLbl.c_str());
+                DeleteFileW(tmpOut.c_str());
+            }
+        }
+    }
+
+    // 18d. [P2] Harvester Buffer Size (4096B) & Clean Subtitle Speaker Prefix Stripping
+    {
+        static_assert(av::AsyncHarvester::kTextCap == 4096u);
+        CHECK(av::AsyncHarvester::kTextCap == 4096u);
+
+        const std::string visJason = av::shaper::shapeVisualRtlUtf8("جيسون");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~HC_0xFFAA00~" + visJason + ":~s~ Hold on, Lucia!") ==
+              "Hold on, Lucia!");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~HC_0x00CCFF~Jason:~s~ Watch out!") == "Watch out!");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~y~Guard:~S~ Stop right there!") == "Stop right there!");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~HUD_COLOUR_NET_PLAYER10_DARK_ALT~Lucia:~s~ Let's move.") ==
+              "Let's move.");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~r~Cop:~s~NoSpaceBody") == "NoSpaceBody");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("Plain English line.") == "Plain English line.");
+
+        // Invalid / structural / empty-body prefixes stay untouched (fail-closed)
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~n~Header:~s~ Body") == "~n~Header:~s~ Body");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~s~Reset:~s~ Body") == "~s~Reset:~s~ Body");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~sl:0:1~Chunk:~s~ Body") == "~sl:0:1~Chunk:~s~ Body");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~lr:0:1~Chunk:~s~ Body") == "~lr:0:1~Chunk:~s~ Body");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~r~Two~n~Lines:~s~ Body") == "~r~Two~n~Lines:~s~ Body");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~bad space~Spk:~s~ Body") == "~bad space~Spk:~s~ Body");
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix("~HC_0xFFAA00~Jason:~s~ ") == "~HC_0xFFAA00~Jason:~s~ ");
+        const std::string overSpk = "~r~" + std::string(129u, 'X') + ":~s~ Body";
+        CHECK(av::hooks::stripSubtitleSpeakerPrefix(overSpk) == overSpk);
+
+        // End-to-end AsyncHarvester test: clean stripped English subtitle + >1500B multi-chunk ~sl:/~lr: label!
+        const std::wstring harvLbl = avTestTempPath(L"av_test_v052_harv_lbl.tsv");
+        const std::wstring harvSub = avTestTempPath(L"av_test_v052_harv_sub.tsv");
+        DeleteFileW(harvLbl.c_str());
+        DeleteFileW(harvSub.c_str());
+
+        std::string longSpeechLabel = "~sl:0:2.5~First chunk of a long multi-part cutscene dialogue line.";
+        for (int i = 0; i < 20; ++i) {
+            longSpeechLabel += "~lr:0.15~Chunk #" + std::to_string(i) +
+                               " continues the mission briefing with zero truncation at 512 bytes.";
+        }
+        CHECK(longSpeechLabel.size() > 1500u && longSpeechLabel.size() < 4000u);
+
+        const std::string pollutedSub = "~HC_0xFFAA00~" + visJason + ":~s~ Stay down, Lucia!";
+        const std::string alreadyArSub = "~HC_0xFFAA00~" + visJason + ":~s~ " + av::shaper::shapeVisualRtlUtf8("انبطح!");
+
+        {
+            av::AsyncHarvester harv;
+            CHECK(harv.start(harvLbl, harvSub));
+            CHECK(harv.tryPush(av::AsyncHarvester::Kind::Label, 0xCAFE0520u, longSpeechLabel.c_str()));
+            CHECK(av::hooks::harvestUntranslatedSubtitle(harv, pollutedSub.c_str()));
+            CHECK(av::hooks::harvestUntranslatedSubtitle(harv, "Plain missed subtitle."));
+            CHECK(!av::hooks::harvestUntranslatedSubtitle(harv, alreadyArSub.c_str()));
+            CHECK(!av::hooks::harvestUntranslatedSubtitle(harv, av::shaper::shapeVisualRtlUtf8("ترجمة جاهزة").c_str()));
+            harv.stop(false);
+            CHECK(harv.writtenCount() == 3u);
+        }
+        {
+            std::ifstream lf(harvLbl, std::ios::binary);
+            std::ostringstream ss;
+            ss << lf.rdbuf();
+            const std::string lblOut = ss.str();
+            CHECK(lblOut.find("0xCAFE0520\t" + longSpeechLabel + "\n") != std::string::npos);
+        }
+        {
+            std::ifstream sf(harvSub, std::ios::binary);
+            std::ostringstream ss;
+            ss << sf.rdbuf();
+            const std::string subOut = ss.str();
+            char expHash[32]{};
+            std::snprintf(expHash, sizeof(expHash), "0x%016llX\t",
+                          static_cast<unsigned long long>(av::fnv1a64("Stay down, Lucia!")));
+            CHECK(subOut.find(std::string(expHash) + "Stay down, Lucia!\n") != std::string::npos);
+            CHECK(subOut.find("Plain missed subtitle.\n") != std::string::npos);
+            CHECK(subOut.find(visJason) == std::string::npos);  // Zero VisualRtl Arabic speaker pollution!
+            CHECK(subOut.find("~HC_0xFFAA00~") == std::string::npos);
+        }
+        DeleteFileW(harvLbl.c_str());
+        DeleteFileW(harvSub.c_str());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3271,6 +3684,7 @@ int main() {
     testLayer2RamEncryptionAndHostBinding();
     testSubstitutionsAndSubRingCap();
     testV051RootCauseFixes();
+    testV052StoryCutsceneAndShaperFixes();
     std::printf("ArabicVice v%s unit tests: %d passed, %d failed\n", av::kVersion, g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

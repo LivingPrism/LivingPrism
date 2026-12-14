@@ -1941,7 +1941,9 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    let view_words = words(desc);
+    crate::resource::note_twin_uav_asked(resource, view_words.as_ref());
+    let view = View::Unordered(resource as usize, counter as usize, view_words);
     record(handle, view);
 }
 

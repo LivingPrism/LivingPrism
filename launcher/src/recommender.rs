@@ -483,6 +483,10 @@ pub fn recommend(
             ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
             ps1.push(kv("LARP_PROMPTS", "auto"));
             ps1.push(kv("LARP_DS_TRIGGERS", "1"));
+            // Leave LARP_TRUE_ASYNC_COMPUTE unset by default so subrender::default_workers()
+            // scales recording threads to 6-8 on desktop CPUs (live RX 9070 XT Downtown A/B:
+            // +3.5 to +5.0 FPS & -7.5 ms p99 vs ACE=1's 5-worker cap; also safe on RDNA 2 & UMA).
+            let _ = specs.gpu.is_amd_uma_apu();
 
             // HARD SAFETY INVARIANT: NEVER spoof DXGI on AMD.
             opti.push(s("Spoofing", "Dxgi", "false"));
@@ -1134,6 +1138,7 @@ mod tests {
         let rec_at_14k = recommend(&at_14k, Preset::Balanced, &amdnr);
         assert_eq!(ps1_val(&rec_at_14k, "LARP_PACK_COPIES"), Some("0"));
         assert_eq!(ps1_val(&rec_at_14k, "LARP_ALIAS_SHARE"), Some("0"));
+        assert_eq!(ps1_val(&rec_at_14k, "LARP_TRUE_ASYNC_COMPUTE"), None);
 
         // Handheld UMA APUs (RDNA 3.5) ALWAYS keep PACK_COPIES=1 and ALIAS_SHARE=1, even with 16 GB shared allocation
         let handheld_8gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 8_192);
@@ -1154,6 +1159,7 @@ mod tests {
             let rec_16gb = recommend(&rx9070xt_16gb, preset, &amdnr);
             assert_eq!(ps1_val(&rec_16gb, "LARP_PACK_COPIES"), Some("0"));
             assert_eq!(ps1_val(&rec_16gb, "LARP_ALIAS_SHARE"), Some("0"));
+            assert_eq!(ps1_val(&rec_16gb, "LARP_TRUE_ASYNC_COMPUTE"), None);
             assert_eq!(ini_val(&rec_16gb, "untested", "vrs_enabled"), Some("off"));
             assert!(
                 rec_16gb.reasons_en.iter().all(|r| !r.contains("VRS ON") && !r.contains("ALIAS_SHARE=1")),

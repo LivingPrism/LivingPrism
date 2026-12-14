@@ -5360,8 +5360,15 @@ impl Module {
                     };
                     match known.get_or_insert(&ctx, i) {
                         Lookup::Hit(first) if !kinds_apart(&cache.index_kinds, i, first) => {
-                            if let V::Inst(f) = first && !cache.index_kinds.is_empty() {
-                                cache.index_kinds[f as usize] |= cache.index_kinds[i as usize];
+                            if let V::Inst(f) = first {
+                                if !cache.index_kinds.is_empty() {
+                                    cache.index_kinds[f as usize] |= cache.index_kinds[i as usize];
+                                }
+                                if self.pinned_strict.contains(&i)
+                                    && !self.pinned_strict.contains(&f)
+                                {
+                                    self.pinned_strict.push(f);
+                                }
                             }
                             cache.repl[i as usize] = Some(first);
                             changed = true;
@@ -10177,6 +10184,11 @@ impl Module {
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);
                 for &(_, other) in &occs[1..] {
+                    if self.pinned_strict.contains(&other)
+                        && !self.pinned_strict.contains(&rep)
+                    {
+                        self.pinned_strict.push(rep);
+                    }
                     repl[other as usize] = Some(V::Inst(rep));
                 }
                 round_changed = true;

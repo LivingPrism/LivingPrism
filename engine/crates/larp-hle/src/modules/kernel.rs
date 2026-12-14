@@ -457,6 +457,35 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+/// Host `VirtualFree` wrapper used when `LARP_TITLE_MEMORY=process` (the
+/// default): forwards to the host and prunes released title reservations from
+/// `larp_gpu::regions` so reused virtual addresses never inherit stale GPU
+/// read-only protection metadata.
+pub extern "system" fn VirtualFree(
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+) -> windows_sys::core::BOOL {
+    const MEM_RELEASE: u32 = 0x8000;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+    let is_full_release = kind & MEM_RELEASE != 0
+        && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
+    let seq = if is_full_release {
+        larp_gpu::regions::snapshot_seq(address as usize)
+    } else {
+        None
+    };
+    // SAFETY: the host's own export, with the arguments it takes.
+    let freed = unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) };
+    if freed != 0
+        && let Some(seq) = seq
+    {
+        larp_gpu::regions::released_if(address as usize, seq);
+    }
+    freed
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -496,6 +525,17 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
         ],
+    }
+}
+
+/// `VirtualFree` release hook for `LARP_TITLE_MEMORY=process` (when
+/// `xmem::release_module()` is not active), keeping `larp_gpu::regions` pruned
+/// on `MEM_RELEASE`.
+pub(crate) fn release_module() -> HleModule {
+    HleModule {
+        name: "kernel release",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![hle_export!(VirtualFree)],
     }
 }
 
