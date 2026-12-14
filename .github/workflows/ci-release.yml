@@ -157,10 +157,10 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'beta') }}
           body: |
             ### Highlights
-            - **VRAM Trilogy (`~8.45 GB` on 16 GB RX 9070 XT, Series X RT ON, VRS OFF):** 5 size-segregated D3D12MA pools + live GPU-copy compaction (`#5691`), `4 MiB` `CardTilesFixed` RT BVH heaps (`#5692`), Tier-2 tiled alias pool & reset view cleanup (`#5693`, auto-off on AMD/Wine), and `LARP_ASYNC_RESIDENT`.
-            - **CPU, Streaming & FPS Boost (Zero Quality Loss):** 8-thread deferred D3D12 command lists (`LARP_DEFER_LISTS` + `adapt.rs`, FG-safe via `dlssfg::submitted_as`), GPU compute BC detiling (`detile_gpu.rs`), `128 MiB` `MIPS_READ_POOL`, shared upload arenas (`#5399`), `768 MiB` DirectStorage inflate cache, async APU/DSP audio + XMA `PacketCursor`, 3 lossless `-O3` shaders, and `LARP_SHED_DXIL` (`~658 MB` RAM freed).
-            - **Crash-Safety & UX Fixes:** Disabled VRS across all launcher presets and scoped `LARP_ALIAS_SHARE` to `< 14 GB`/UMA (fixing building flicker & `0x887A0006`), hardened all 49 settings against live GPU-teardown TDRs, fixed `mvfg.rs` UAF, added C SEH AMD compiler guard, and replaced Landing `[Y]` Account Picker with `[Y] Settings` (`الإعدادات`).
-            - **Plain Portable ZIP** (`LivingPrism-${{ github.ref_name }}-win64.zip`) + per-binary `SHA256SUMS.txt` (zero SFX/packers).
+            - **AMD + NVIDIA Visual & Compatibility Fixes:** Fixed Nightclub white/pink 16x16 volumetric fog blocks across all GPUs (`6697dff15287e544`), 4 local-shadow denoise `WaveActiveBallot` flicker shaders, thick-3D volume mip layouts (`#3845`), 8–12 GB alias-pool zero-fill (`#6271`), and pre-spoof RDNA 2 (`LARP_HEAP_NONUNIFORM`) / RDNA 4 (`amd_wave32="safe"`) detection under OptiScaler/AMDNR DXGI spoofing.
+            - **Shader, GPU & Streaming Gains (Zero Quality Loss):** Per-barrier CFG `uav_fences`, `cbuffer_dwords` + `is_aligned_16`, `dead_lds`, shared `allocateRayQuery` handles, `MeshDepthOnly`, lock-free `buffer_held` (`#6652`), pager `yield_now()` (`#6659`), off-lock heap drops, 8,192-entry texture layout cache, DirectStorage 64/128 MiB floor + sharded `texevents`, AVX2 `MOVNTDQA` uploads (`#6555`), and GPU-fenced `LARP_SWEEP_STALE_KEPT` (`#695`).
+            - **RX 9070 XT 1080p RT ON (VRS OFF):** FSR 4.1.2 UQ NO-FG **`63.7–67.1 FPS`** (`~65.3` avg), Perf + FG 2x **`64.1–65.2` base (`~128–130 FPS` FG)**, OptiScaler + NeuralHub 0.9.0 DLSS RR **`49.8–51.0 FPS`**.
+            - **ArabicVice v0.5.1 & Plain ZIP:** Race-free `ArabicVice_WaitReady` startup barrier, `~sl:/~rp~` speech-chunk subtitle exporter (`3,625/3,625` tests), and inspectable CI portable ZIP + `SHA256SUMS.txt`.
 
             ### How to Update
             1. Download `LivingPrism-${{ github.ref_name }}-win64.zip` and verify `SHA256SUMS.txt`.
@@ -168,7 +168,7 @@ jobs:
             3. Optional SDK DLLs (Agility / FSR / DLSS / XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
 
             ### Credits
-            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with lossless VRAM/CPU/streaming optimizations ported from **`Project-Kovak`** (`wagnur/Project-Kovak`, `GPL-3.0-or-later`). See `CREDITS.md` and `LICENSE`. Zero game files or proprietary SDKs included.
+            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with upstream fixes ported with attribution from `Project-Kovak`, `Bad3r/larp`, `VODKA`/`vodka-rdna`, `clancy-larp`, `MiniVI`, `sousanamain/larp`/`PengVIn`, `larp-RT`, `VIctoryLarp2077`, and `GimzzyLarp-RR`. See `CREDITS.md` and `LICENSE`.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt
