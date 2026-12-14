@@ -65,12 +65,16 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
-/// `LARP_OBJECT_DIRECT` (default `auto`: ON when card-mapped buffers are
-/// supported AND 4:1 copy packing `#3169` is NOT active on 8–12 GB AMD GPUs;
-/// set `1`/`on`/`true` to force ON or `0`/`off`/`false` to disable; LarpCity
-/// #5707): an object's copy in CPU-mapped card memory
-/// (`D3D12_HEAP_TYPE_GPU_UPLOAD` / NVAPI CVV), written in place at a write
-/// lock's close where safe (`crate::shadow::objdirect`). Read once.
+/// `LARP_OBJECT_DIRECT` (default `auto` = OFF on all GPUs; set `1`/`on`/`true`
+/// to opt in or `0`/`off`/`false` to force OFF): an object's copy in CPU-mapped
+/// card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD` / NVAPI CVV), written in place at
+/// a write lock's close where safe (`crate::shadow::objdirect`).
+///
+/// Default OFF aligns with Project-Kovak & `cixx/LarpRTX`: fixed-address buffer
+/// objects can be read by any in-flight GPU submission via bindless
+/// `ResourceDescriptorHeap` slots without touching upload marks, and keeping
+/// them in `DEFAULT` VRAM (`copyheaps`) preserves 4:1 packing and 256-byte
+/// dirty-span copy-queue diffing with zero GPU-read / CPU-write race. Read once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DirectSetting {
     Auto,
@@ -105,19 +109,19 @@ pub(crate) fn direct_setting() -> DirectSetting {
 }
 
 /// Decides whether `Shadow::uploaded_copy` should allocate an object directly
-/// in CPU-mapped `GPU_UPLOAD` memory. Under default `Auto`, 8–12 GB AMD ReBAR
-/// GPUs with `cardmem::pack_copies()` active keep `copyheaps` 4:1 packing
-/// (saving ~1.0 GiB VRAM), while 16+ GB GPUs get direct placement.
+/// in CPU-mapped `GPU_UPLOAD` memory. Under default `Auto`, returns `false` on
+/// all GPUs (keeping `DEFAULT` VRAM + `copyheaps` packing + ordered copy-queue
+/// diff uploads); explicit `LARP_OBJECT_DIRECT=1` (`ForceOn`) opts in when
+/// `may_place` allows it.
 #[inline]
 pub(crate) fn should_use_object_direct(
     setting: DirectSetting,
-    pack_copies: bool,
+    _pack_copies: bool,
     may_place: bool,
 ) -> bool {
     match setting {
-        DirectSetting::ForceOff => false,
+        DirectSetting::Auto | DirectSetting::ForceOff => false,
         DirectSetting::ForceOn => may_place,
-        DirectSetting::Auto => !pack_copies && may_place,
     }
 }
 
@@ -2059,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn object_direct_respects_copy_packing_under_auto_and_honors_explicit_overrides() {
+    fn object_direct_defaults_off_under_auto_and_honors_explicit_overrides() {
         assert_eq!(parse_direct_setting(None), DirectSetting::Auto);
         assert_eq!(parse_direct_setting(Some("")), DirectSetting::Auto);
         assert_eq!(parse_direct_setting(Some(" auto ")), DirectSetting::Auto);
@@ -2069,15 +2073,16 @@ mod tests {
         assert_eq!(parse_direct_setting(Some("off")), DirectSetting::ForceOff);
         assert_eq!(parse_direct_setting(Some("false")), DirectSetting::ForceOff);
 
-        // Default Auto: 8–12 GB AMD GPUs with pack_copies=true keep 4:1 copyheaps packing;
-        // 16+ GB GPUs with pack_copies=false use direct GPU_UPLOAD placement.
+        // Default Auto: OFF on all GPUs (both 8–12 GB pack_copies=true and 16+ GB pack_copies=false)
+        // to preserve DEFAULT VRAM residency and prevent bindless GPU-read / CPU-write races.
         assert!(!should_use_object_direct(DirectSetting::Auto, true, true));
-        assert!(should_use_object_direct(DirectSetting::Auto, false, true));
+        assert!(!should_use_object_direct(DirectSetting::Auto, false, true));
         assert!(!should_use_object_direct(DirectSetting::Auto, false, false));
 
-        // Explicit overrides: ForceOn bypasses pack_copies (still gated by may_place);
+        // Explicit overrides: ForceOn opts in (still gated by may_place);
         // ForceOff always disables.
         assert!(should_use_object_direct(DirectSetting::ForceOn, true, true));
+        assert!(should_use_object_direct(DirectSetting::ForceOn, false, true));
         assert!(!should_use_object_direct(DirectSetting::ForceOn, true, false));
         assert!(!should_use_object_direct(DirectSetting::ForceOff, false, true));
     }

@@ -50,6 +50,17 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Feeds an optional effective `LARP_HEAP_NONUNIFORM` cache key into `hash`.
+/// When `None` (RDNA 3/3.5/4, NVIDIA, and Intel with no env override), hashes
+/// zero bytes so existing shader-cache and warm-manifest keys stay unchanged.
+pub(crate) fn feed_heap_nonuniform_key(hash: &mut blake3::Hasher, value: Option<&str>) {
+    if let Some(value) = value {
+        hash.update(b"LARP_HEAP_NONUNIFORM=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+}
+
 /// Host GPU & shader-emission config flags hashed into [`build`] so switching
 /// GPUs or toggling emission modes never serves incompatible cached DXIL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +178,10 @@ fn build() -> &'static [u8; 32] {
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }
+        // And `LARP_HEAP_NONUNIFORM` as it comes out on this host (active by default only
+        // on RDNA 2 for `0x3e28ebd6128bd351`, or via explicit env override): nothing when
+        // `None`, so RDNA 3/3.5/4, NVIDIA, and Intel keep their existing cache keys.
+        feed_heap_nonuniform_key(&mut hash, larp_shader::emit::heap_nonuniform_cache_key().as_deref());
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
@@ -188,6 +203,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, bool), String
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, bool), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Depth-only / no-PS mesh shader variant (`larp_shader::emit::translate_mesh_depth_only`),
+/// cached beside the full translation under its own converter id.
+pub(crate) fn host_shader_mesh_depth_only(container: &[u8]) -> Result<(HostShader, bool), String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_depth_only(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-depth.dxil", translate)
 }
 
 fn translation(
@@ -681,4 +703,85 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
             "larp_shader::SWITCHES missing {required}"
         );
     }
+
+    // `feed_heap_nonuniform_key(None)` hashes zero bytes (no churn on RDNA 3/3.5/4,
+    // NVIDIA, Intel); `Some(...)` perturbs the key cleanly on RDNA 2 or override.
+    let with_nonuniform = |value: Option<&str>| {
+        let mut h = blake3::Hasher::new();
+        base.feed(&mut h);
+        feed_heap_nonuniform_key(&mut h, value);
+        *h.finalize().as_bytes()
+    };
+    assert_eq!(with_nonuniform(None), base_d, "None must leave cache key byte-for-byte identical");
+    let rdna2_d = with_nonuniform(Some("3e28ebd6128bd351"));
+    let extra_d = with_nonuniform(Some("3e28ebd6128bd351,3e7c51f5a390d0f0"));
+    assert_ne!(rdna2_d, base_d, "RDNA 2 non-uniform key must perturb shader cache key");
+    assert_ne!(extra_d, rdna2_d, "distinct non-uniform program lists must isolate cache keys");
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_depth_only_variant_is_isolated_from_normal_and_quad_on_disk() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _counts = COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-mesh-depth-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open variant cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Ms,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    };
+
+    let build_digest = [0x55u8; 32];
+    let rules = [0x11u8; 32];
+    let container = b"same-mesh-container-bytes";
+    let misses = AtomicUsize::new(0);
+    for (id, tag) in [
+        ("shader.dxil", 1u8),
+        ("shader-quad-mask.dxil", 2u8),
+        ("shader-mesh-depth.dxil", 3u8),
+    ] {
+        let (got, persisted) = cached(&cache, id, &build_digest, true, false, &rules, container, |_| {
+            misses.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(tag))
+        })
+        .expect("cold variant lookup");
+        assert!(persisted);
+        assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+    }
+    assert_eq!(misses.load(Ordering::Relaxed), 3);
+
+    // Replaying every variant hits its own isolated on-disk entry with 0 misses.
+    for (id, tag) in [
+        ("shader.dxil", 1u8),
+        ("shader-quad-mask.dxil", 2u8),
+        ("shader-mesh-depth.dxil", 3u8),
+    ] {
+        let (got, persisted) = cached(&cache, id, &build_digest, true, false, &rules, container, |_| {
+            panic!("variant {id} should have hit disk cache");
+        })
+        .expect("warm variant lookup");
+        assert!(persisted);
+        assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+    }
+    std::fs::remove_dir_all(dir).expect("remove test variant cache");
 }

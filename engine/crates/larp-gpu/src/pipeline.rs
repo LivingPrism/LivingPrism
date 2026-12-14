@@ -69,6 +69,8 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program's depth-only (no-PS) variant ([`Shader::mesh_depth_translated`]).
+    mesh_depth: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,18 +117,19 @@ fn shed_dxil_enabled() -> bool {
 }
 
 /// Reloads translated DXIL from the on-disk shader cache for `container`.
-fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
+fn reload_dxil(container: &[u8], variant: larp_shader::emit::TranslateVariant) -> Option<Arc<[u8]>> {
+    use larp_shader::emit::TranslateVariant;
+    let reloaded = match variant {
+        TranslateVariant::Normal => crate::shader_cache::host_shader(container),
+        TranslateVariant::QuadMasked => crate::shader_cache::host_shader_quad_masked(container),
+        TranslateVariant::MeshDepthOnly => crate::shader_cache::host_shader_mesh_depth_only(container),
     };
     match reloaded {
         Ok((host, _)) => Some(Arc::from(host.dxil)),
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                quad,
+                ?variant,
                 "shader: shed DXIL could not be reloaded from shader cache"
             );
             None
@@ -140,6 +143,7 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 /// Strictly O(1) cache-only: never invokes `translate`, never reads disk during
 /// menu release, and never mutates `shader_cache::counts()`.
 pub(crate) fn shed_dxil() {
+    use larp_shader::emit::TranslateVariant;
     if !shed_dxil_enabled() || !crate::shader_cache::is_available() {
         return;
     }
@@ -150,8 +154,12 @@ pub(crate) fn shed_dxil() {
     let mut count = 0u64;
     let mut freed = 0u64;
     for s in &snapshot {
-        for quad in [false, true] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad) {
+        for variant in [
+            TranslateVariant::Normal,
+            TranslateVariant::QuadMasked,
+            TranslateVariant::MeshDepthOnly,
+        ] {
+            if let Some(bytes) = s.shed_dxil_if_safe(variant) {
                 count += 1;
                 freed += bytes;
             }
@@ -192,6 +200,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                mesh_depth: OnceLock::new(),
             })
         })
         .clone()
@@ -239,22 +248,29 @@ impl Shader {
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader
     /// cache once shed (without re-pinning). `unreplaced` mirrors `host::translation`'s
     /// unreplaced fallback selection.
-    pub(crate) fn dxil_bytes(&self, quad: bool, unreplaced: bool) -> Option<Arc<[u8]>> {
-        self.dxil_bytes_with(quad, unreplaced, &reload_dxil)
+    pub(crate) fn dxil_bytes(
+        &self,
+        variant: larp_shader::emit::TranslateVariant,
+        unreplaced: bool,
+    ) -> Option<Arc<[u8]>> {
+        self.dxil_bytes_with(variant, unreplaced, &reload_dxil)
     }
 
     fn dxil_bytes_with(
         &self,
-        quad: bool,
+        variant: larp_shader::emit::TranslateVariant,
         unreplaced: bool,
-        reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>,
+        reload: &dyn Fn(&[u8], larp_shader::emit::TranslateVariant) -> Option<Arc<[u8]>>,
     ) -> Option<Arc<[u8]>> {
-        let t = if quad {
-            self.quad_translated()?
-        } else if unreplaced {
+        use larp_shader::emit::TranslateVariant;
+        let t = if unreplaced {
             self.unreplaced_translated()?
         } else {
-            self.translated()?
+            match variant {
+                TranslateVariant::Normal => self.translated()?,
+                TranslateVariant::QuadMasked => self.quad_translated()?,
+                TranslateVariant::MeshDepthOnly => self.mesh_depth_translated()?,
+            }
         };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
@@ -262,20 +278,30 @@ impl Shader {
         if t.replaced || self.container.is_empty() {
             return None;
         }
-        reload(&self.container, quad)
+        reload(&self.container, if unreplaced { TranslateVariant::Normal } else { variant })
     }
 
     /// Sheds held DXIL when safely persisted in the on-disk cache; returns bytes freed.
     /// Never sheds `container`, never invokes `translate`, and never mutates `shader_cache::counts()`.
-    pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), crate::shader_cache::is_available())
+    pub(crate) fn shed_dxil_if_safe(&self, variant: larp_shader::emit::TranslateVariant) -> Option<u64> {
+        self.shed_dxil_if_safe_with(variant, shed_dxil_enabled(), crate::shader_cache::is_available())
     }
 
-    fn shed_dxil_if_safe_with(&self, quad: bool, enabled: bool, cache_ready: bool) -> Option<u64> {
+    fn shed_dxil_if_safe_with(
+        &self,
+        variant: larp_shader::emit::TranslateVariant,
+        enabled: bool,
+        cache_ready: bool,
+    ) -> Option<u64> {
+        use larp_shader::emit::TranslateVariant;
         if !enabled || !cache_ready || self.container.is_empty() {
             return None;
         }
-        let slot = if quad { &self.quad } else { &self.translated };
+        let slot = match variant {
+            TranslateVariant::Normal => &self.translated,
+            TranslateVariant::QuadMasked => &self.quad,
+            TranslateVariant::MeshDepthOnly => &self.mesh_depth,
+        };
         shed_slot(slot, cache_ready)
     }
 
@@ -297,7 +323,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, larp_shader::emit::TranslateVariant::Normal);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -428,7 +454,7 @@ impl Shader {
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
         timed(&self.unreplaced, || {
             let zone = larp_tracy::zone!("shader translation (unreplaced)", "{} {}", self.stage, self.hash);
-            let mut done = translate(&self.container, false);
+            let mut done = translate(&self.container, larp_shader::emit::TranslateVariant::Normal);
             drop(zone);
             if let Ok(t) = &mut done {
                 t.store_dxil();
@@ -447,6 +473,38 @@ impl Shader {
                 ),
             }
             done.ok()
+        })
+    }
+
+    /// A mesh program's depth-only variant (no pixel stage): strips non-system
+    /// vertex and primitive outputs so dead attribute math is eliminated
+    /// (`larp_shader::emit::translate_mesh_depth_only`). None for non-mesh
+    /// stages, for a program that does not translate, and for a replaced mesh
+    /// shader.
+    pub(crate) fn mesh_depth_translated(&self) -> Option<&Translated> {
+        timed(&self.mesh_depth, || {
+            if self.stage != "mesh" || self.translated()?.replaced {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (mesh depth-only)", "{}", self.hash);
+            let done = translate(&self.container, larp_shader::emit::TranslateVariant::MeshDepthOnly);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    tracing::trace!(hash = %self.hash, "mesh depth-only variant: translated");
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "mesh depth-only variant: does not translate"
+                    );
+                    None
+                }
+            }
         })
     }
 
@@ -472,7 +530,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, larp_shader::emit::TranslateVariant::QuadMasked);
                 drop(zone);
                 match done {
                     Ok(mut t) => {
@@ -567,7 +625,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false, false)?;
+    let first_dxil = first.dxil_bytes(larp_shader::emit::TranslateVariant::Normal, false)?;
     let host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -598,6 +656,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        mesh_depth: OnceLock::new(),
     }))
 }
 
@@ -614,10 +673,12 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs, false))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
+/// The translation of `container` for the requested [`larp_shader::emit::TranslateVariant`].
+fn translate(
+    container: &[u8],
+    variant: larp_shader::emit::TranslateVariant,
+) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC, emit::TranslateVariant};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -625,10 +686,10 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let (host, persisted) = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let (host, persisted) = match variant {
+        TranslateVariant::Normal => crate::shader_cache::host_shader(container)?,
+        TranslateVariant::QuadMasked => crate::shader_cache::host_shader_quad_masked(container)?,
+        TranslateVariant::MeshDepthOnly => crate::shader_cache::host_shader_mesh_depth_only(container)?,
     };
     Ok(native_half(host, programs, persisted))
 }
@@ -1479,10 +1540,22 @@ mod shed_tests {
         normal: Option<Translated>,
         quad: Option<Translated>,
     ) -> Shader {
+        shader_with_variants(stage, container, normal, quad, None)
+    }
+
+    fn shader_with_variants(
+        stage: &'static str,
+        container: &[u8],
+        normal: Option<Translated>,
+        quad: Option<Translated>,
+        mesh_depth: Option<Translated>,
+    ) -> Shader {
         let translated = OnceLock::new();
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
+        let mesh_depth_lock = OnceLock::new();
+        let _ = mesh_depth_lock.set(mesh_depth);
         Shader {
             stage,
             hash: "0123456789abcdef".to_owned(),
@@ -1491,6 +1564,7 @@ mod shed_tests {
             translated,
             unreplaced: OnceLock::new(),
             quad: quad_lock,
+            mesh_depth: mesh_depth_lock,
         }
     }
 
@@ -1536,7 +1610,8 @@ mod shed_tests {
     }
 
     #[test]
-    fn shed_and_reload_round_trip_normal_and_quad_masked() {
+    fn shed_and_reload_round_trip_normal_quad_and_mesh_depth_only() {
+        use larp_shader::emit::TranslateVariant;
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let _counts = crate::shader_cache::COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let counts_before = crate::shader_cache::counts();
@@ -1546,11 +1621,11 @@ mod shed_tests {
             Some(translated(vec![1, 2, 3, 4], false, true)),
             None,
         );
-        let reload = |_: &[u8], quad: bool| {
-            assert!(!quad);
+        let reload = |_: &[u8], variant: TranslateVariant| {
+            assert_eq!(variant, TranslateVariant::Normal);
             Some(Arc::from(&[1u8, 2, 3, 4][..]))
         };
-        assert_eq!(s.shed_dxil_if_safe_with(false, true, true), Some(4));
+        assert_eq!(s.shed_dxil_if_safe_with(TranslateVariant::Normal, true, true), Some(4));
         assert_eq!(
             crate::shader_cache::counts(),
             counts_before,
@@ -1558,50 +1633,86 @@ mod shed_tests {
         );
         assert_eq!(&*s.container, b"fake-container-normal", "container must never be shed");
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
-        assert_eq!(s.dxil_bytes_with(false, false, &reload).as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(
+            s.dxil_bytes_with(TranslateVariant::Normal, false, &reload).as_deref(),
+            Some(&[1u8, 2, 3, 4][..])
+        );
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
+
         let q = shader(
             "pixel",
             b"fake-container-quad",
             None,
             Some(translated(vec![5, 6, 7], false, true)),
         );
-        let reload_q = |_: &[u8], quad: bool| {
-            assert!(quad);
+        let reload_q = |_: &[u8], variant: TranslateVariant| {
+            assert_eq!(variant, TranslateVariant::QuadMasked);
             Some(Arc::from(&[5u8, 6, 7][..]))
         };
-        assert_eq!(q.shed_dxil_if_safe_with(true, true, true), Some(3));
+        assert_eq!(q.shed_dxil_if_safe_with(TranslateVariant::QuadMasked, true, true), Some(3));
         assert_eq!(
             crate::shader_cache::counts(),
             counts_before,
             "quad shedding must never mutate shader_cache HITS/MISSES"
         );
         assert_eq!(&*q.container, b"fake-container-quad", "container must never be shed");
-        assert_eq!(q.dxil_bytes_with(true, false, &reload_q).as_deref(), Some(&[5u8, 6, 7][..]));
+        assert_eq!(
+            q.dxil_bytes_with(TranslateVariant::QuadMasked, false, &reload_q).as_deref(),
+            Some(&[5u8, 6, 7][..])
+        );
         assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
+
+        let m = shader_with_variants(
+            "mesh",
+            b"fake-container-mesh-depth",
+            None,
+            None,
+            Some(translated(vec![8, 9, 10, 11, 12], false, true)),
+        );
+        let reload_m = |_: &[u8], variant: TranslateVariant| {
+            assert_eq!(variant, TranslateVariant::MeshDepthOnly);
+            Some(Arc::from(&[8u8, 9, 10, 11, 12][..]))
+        };
+        assert_eq!(m.shed_dxil_if_safe_with(TranslateVariant::MeshDepthOnly, true, true), Some(5));
+        assert_eq!(
+            crate::shader_cache::counts(),
+            counts_before,
+            "mesh depth-only shedding must never mutate shader_cache HITS/MISSES"
+        );
+        assert_eq!(&*m.container, b"fake-container-mesh-depth", "container must never be shed");
+        assert!(m.mesh_depth_translated().unwrap().dxil.lock().unwrap().is_none());
+        assert_eq!(
+            m.dxil_bytes_with(TranslateVariant::MeshDepthOnly, false, &reload_m).as_deref(),
+            Some(&[8u8, 9, 10, 11, 12][..])
+        );
+        assert!(
+            m.mesh_depth_translated().unwrap().dxil.lock().unwrap().is_none(),
+            "mesh depth-only reload must not re-pin"
+        );
     }
 
     #[test]
     fn shed_dxil_opt_out_replaced_unavailable_and_unpersisted_are_not_shed() {
+        use larp_shader::emit::TranslateVariant;
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let _counts = crate::shader_cache::COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let counts_before = crate::shader_cache::counts();
 
         // Opt-out (`LARP_SHED_DXIL=0`) keeps DXIL intact.
         let s = shader("pixel", b"fake-container-optout", Some(translated(vec![1, 2], false, true)), None);
-        assert_eq!(s.shed_dxil_if_safe_with(false, false, true), None);
+        assert_eq!(s.shed_dxil_if_safe_with(TranslateVariant::Normal, false, true), None);
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_some());
         rebalance(s.translated().unwrap());
 
         // Replaced shaders are never shed (on-disk cache stores translated, not replaced DXIL).
         let r = shader("pixel", b"fake-container-replaced", Some(translated(vec![1, 2], true, true)), None);
-        assert_eq!(r.shed_dxil_if_safe_with(false, true, true), None);
+        assert_eq!(r.shed_dxil_if_safe_with(TranslateVariant::Normal, true, true), None);
         assert!(r.translated().unwrap().dxil.lock().unwrap().is_some());
         rebalance(r.translated().unwrap());
 
         // Unpersisted entry (cache missed or disk write failed) keeps DXIL intact.
         let u = shader("pixel", b"fake-container-unpersisted", Some(translated(vec![9, 9], false, false)), None);
-        assert_eq!(u.shed_dxil_if_safe_with(false, true, true), None);
+        assert_eq!(u.shed_dxil_if_safe_with(TranslateVariant::Normal, true, true), None);
         assert!(u.translated().unwrap().dxil.lock().unwrap().is_some());
         rebalance(u.translated().unwrap());
 
@@ -1609,7 +1720,7 @@ mod shed_tests {
         // nor `shed_dxil()` drops DXIL, translates, or increments `HITS`/`MISSES`.
         assert!(!crate::shader_cache::is_available());
         let no_cache = shader("pixel", b"fake-container-no-cache", Some(translated(vec![7, 8], false, true)), None);
-        assert_eq!(no_cache.shed_dxil_if_safe(false), None);
+        assert_eq!(no_cache.shed_dxil_if_safe(TranslateVariant::Normal), None);
         assert!(no_cache.translated().unwrap().dxil.lock().unwrap().is_some());
         shed_dxil();
         assert_eq!(

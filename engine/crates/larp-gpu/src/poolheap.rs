@@ -61,6 +61,10 @@
 //! reservation the title freed is dropped here and its heap goes with the
 //! last resource in it.
 //!
+//! The memory of a texture taken into use holds what the member before it
+//! left: `crate::barriers` gives it zeros where the title's shaders may read
+//! it unwritten.
+//!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
@@ -338,12 +342,51 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a placed or tiled resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether host resource `resource` was placed or mapped in a pool's heap ([`hold`]):
+/// its memory is other members' too, so what it held before the title took
+/// it into use again is not what it was left with.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    held(&asked, size)
+}
+
+/// Whether a size query of private data ([`pooled`]) found some: the runtime
+/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
+/// contract of a buffer too small) with a size is taken as found too, so the
+/// answer does not hang on which of the two a runtime gives.
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::held;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+
+    /// A size query that found data says so by either answer, with a size; none
+    /// found (DXGI_ERROR_NOT_FOUND, or no size) is not held.
+    #[test]
+    fn found_by_either_answer_with_a_size() {
+        assert!(held(&Ok(()), 8));
+        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), 8));
+        assert!(!held(&Ok(()), 0));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {

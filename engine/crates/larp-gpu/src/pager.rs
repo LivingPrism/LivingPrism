@@ -1156,8 +1156,17 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
+    if !note_refusal(kind, epoch) {
+        return;
+    }
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+}
+
+/// Counts one refusal of `kind` against this thread's streak at `epoch`,
+/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let past_threshold = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1170,18 +1179,43 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return;
-    }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    past_threshold
 }
 
 fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
+fn parse_refusal_park(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): the in-game refusal path
+/// parks past the burst as it did before, for hosts where the yield's core
+/// use shows. Read once.
+fn refusal_park() -> bool {
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| parse_refusal_park(std::env::var("LARP_REFUSAL_PARK").ok().as_deref()))
+}
+
+/// The in-game refusal path: past the burst, give the core away
+/// ([`std::thread::yield_now`]) instead of parking, unless
+/// [`refusal_park`] asks for the park.
+///
+/// A timed park is rounded up to the OS timer tick, about 15.6 ms on Windows
+/// at the default resolution, not [`REFUSAL_BACKOFF`]. When the title's own
+/// frame thread waits on a texture while the pool is full, every refusal then
+/// costs a tick, causing 0.5-4 s freezes (`larpcity/larp` #6659). Yielding
+/// returns at once when nothing else is ready to run and hands the core to the
+/// threads that free memory when something is.
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if refusal_park() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
+        std::thread::yield_now();
+    }
 }
 
 /// A chunk of a resource map, 24 bytes from +16: `{source, destination,
@@ -2109,6 +2143,45 @@ mod tests {
         notify_freed(true, FreedSlots::default());
         let waited = handle.join().unwrap();
         assert!(waited < Duration::from_secs(1), "notify_freed should wake waiter promptly (waited {waited:?})");
+    }
+
+    #[test]
+    fn refusal_streak_thresholds_reset_on_epoch_and_parse_park_flag() {
+        reset_refusal_spin();
+        let epoch = 42;
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert!(!note_refusal(RefusalKind::Budget, epoch));
+        }
+        assert!(note_refusal(RefusalKind::Budget, epoch));
+        assert!(note_refusal(RefusalKind::Budget, epoch));
+        // Advancing epoch resets the streak back to 1.
+        assert!(!note_refusal(RefusalKind::Budget, epoch + 1));
+        reset_refusal_spin();
+        assert!(!note_refusal(RefusalKind::Budget, epoch));
+
+        assert!(!parse_refusal_park(None));
+        assert!(!parse_refusal_park(Some("")));
+        assert!(!parse_refusal_park(Some("0")));
+        assert!(!parse_refusal_park(Some("off")));
+        assert!(!parse_refusal_park(Some("false")));
+        assert!(!parse_refusal_park(Some("no")));
+        assert!(parse_refusal_park(Some("1")));
+        assert!(parse_refusal_park(Some("on")));
+        assert!(parse_refusal_park(Some("true")));
+        assert!(parse_refusal_park(Some(" YES ")));
+
+        // Default in-game path yields rather than sleeping 15.6 ms OS ticks.
+        if !refusal_park() {
+            reset_refusal_spin();
+            let t0 = Instant::now();
+            for _ in 0..(2 * REFUSAL_SPIN_THRESHOLD + 16) {
+                backoff_refusal(RefusalKind::Budget);
+            }
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "yield path must not sleep OS timer ticks across refusal streaks"
+            );
+        }
     }
 
     #[test]

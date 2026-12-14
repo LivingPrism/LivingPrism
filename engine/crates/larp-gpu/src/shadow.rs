@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-/// `LARP_OBJECT_DIRECT` (default ON when card-mapped buffers are supported): buffer objects written in place.
+/// `LARP_OBJECT_DIRECT` (default OFF; set `1` to opt in): buffer objects written in place.
 mod objdirect;
 
 /// Whether any buffer object is using in-place `GPU_UPLOAD` writes.
@@ -3132,11 +3132,11 @@ impl Shadow {
         let (buffer, data, direct, object_direct) = match uma_direct {
             Some((buffer, data, kind)) => (buffer, data, kind, None),
             None => {
-                // `LARP_OBJECT_DIRECT` (default `auto`: ON when card-mapped buffers are
-                // supported AND `#3169` copy packing is not active on 8–12 GB AMD GPUs):
-                // in card memory the CPU maps, written in place at closes ([`objdirect`]);
-                // else, or where it cannot be made, falls back to copy-queue `DEFAULT` heap
-                // (preserving `copyheaps` 4:1 packing on VRAM-constrained AMD GPUs).
+                // `LARP_OBJECT_DIRECT` (default `auto` = OFF on all GPUs; opt-in via `1`):
+                // when explicitly opted in, allocates in CPU-mapped `GPU_UPLOAD` memory
+                // written in place when no GPU work is in flight ([`objdirect`]);
+                // by default keeps copy-queue `DEFAULT` heap (preserving `copyheaps`
+                // 4:1 packing, 256-byte dirty-span diffing, and zero GPU-read races).
                 let use_direct = crate::bufobj::should_use_object_direct(
                     crate::bufobj::direct_setting(),
                     crate::cardmem::pack_copies(),

@@ -131,7 +131,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// write-combined heap and the graphics heap's region 3 commit, and the
 /// latter with flags 0x27. Write-combined, GPU read-write memory that only
 /// physical pages ever back.
-const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+pub(crate) const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

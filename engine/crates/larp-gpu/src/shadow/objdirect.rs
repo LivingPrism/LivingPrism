@@ -1,25 +1,16 @@
-//! `LARP_OBJECT_DIRECT` (default ON when card-mapped buffers are supported; set
-//! `0`/`off`/`false` to disable; LarpCity #5707, after Nipeno's
-//! `RicerBoy/DropItLikeItsHot#289` design): a buffer object's copy in card
-//! memory the CPU maps (`Shadow::uploaded_copy`), and the whole object
-//! written there in place at a write lock's close, where that is as safe as
-//! the queued upload it replaces.
+//! `LARP_OBJECT_DIRECT` (default OFF; set `1`/`on`/`true` to opt in; LarpCity
+//! #5707, after Nipeno's `RicerBoy/DropItLikeItsHot#289` design): a buffer
+//! object's copy in card memory the CPU maps (`Shadow::uploaded_copy`), and the
+//! whole object written there in place at a write lock's close, where that is
+//! as safe as the queued upload it replaces.
 //!
-//! The rule is the fed heap's (`crate::heapfeed::direct_may_write`), with
-//! the object as its one stripe: the newest submission whose take of the
-//! queued uploads (`owned_sends`) took an upload of the copy, or pending
-//! while one waits for a take; and the first submission that can see the
-//! newest write in place, numbered by the host submissions' cut
-//! (`crate::heapfeed::direct_cut`). A close's upload is queued as before
-//! while a queued upload of the copy has not run, while a submission in
-//! flight is the first to see the copy's newest write in place, or while a
-//! cut submission has not been handed to the card yet (`post_cut`). The
-//! decision is made under `OWNED_SENDS` (so in order with the uploads queued
-//! around it); the close enters the shared write epoch under it too, and the
-//! bytes are written under the copy's own lock with `OWNED_SENDS` let go,
-//! inside the close's call, so before any title submission that comes after
-//! the close. `heapfeed::cut` waits for the epoch, bumping it under the same
-//! lock, so it cannot miss an in-flight close.
+//! Safety rule ([`objdirect_may_write`]): in addition to the fed heap's write
+//! marks (`crate::heapfeed::direct_may_write`) and `!post_cut()`, fixed-address
+//! buffer objects may be read by ANY in-flight GPU submission via bindless
+//! `ResourceDescriptorHeap` slots without updating `marks[0]` (`copy`) or
+//! `marks[1]` (`direct`). Therefore an in-place CPU overwrite is permitted ONLY
+//! when no GPU submission is in flight (`cut.max(started) <= finished`); while
+//! GPU work is in flight, closes safely fall back to the ordered copy queue.
 //!
 //! PCIe safety: the copy's mapping is write-combined card memory. It is only
 //! ever written (title memory is read beside it, never the card back, not
@@ -91,18 +82,34 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
     }
 }
 
+/// Whether an in-place CPU write into a `GPU_UPLOAD` buffer object is safe.
+///
+/// Unlike ring-allocated fed-heap stripes (`crate::heapfeed::direct_may_write`),
+/// buffer objects live at fixed addresses and can be read by ANY in-flight GPU
+/// submission through bindless `ResourceDescriptorHeap` slots without updating
+/// `marks[0]` (`copy`) or `marks[1]` (`direct`). An in-place overwrite is only
+/// race-free when BOTH `direct_may_write` holds AND no GPU submission is in
+/// flight (`cut.max(started) <= finished`); otherwise the close falls back to
+/// the copy queue, which orders the upload strictly between submissions.
+fn objdirect_may_write(copy: u64, direct: u64, started: u64, finished: u64, cut: u64) -> bool {
+    crate::heapfeed::direct_may_write(copy, direct, finished, cut) && cut.max(started) <= finished
+}
+
 /// The close of a write lock on the buffer object whose copy `shadow` is in
 /// card memory the CPU maps. If no queued upload of the copy is still to run
-/// and no submission in flight is the first to see its newest write in place
-/// (`crate::heapfeed::direct_may_write`), the write's mark is set under
-/// `OWNED_SENDS`, the copy's own lock taken, `OWNED_SENDS` let go and title
-/// memory's bytes written into the copy: true. False (nothing done): the
-/// caller queues the upload as before.
+/// and no GPU submission is in flight ([`objdirect_may_write`]), the write's
+/// mark is set under `OWNED_SENDS`, the copy's own lock taken, `OWNED_SENDS`
+/// let go and title memory's bytes written into the copy: true. False (nothing
+/// done): the caller queues the upload as before.
 pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
     let len = shadow.len as usize;
     let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
+    let (started, finished, cut) = (
+        crate::host::started(),
+        crate::host::finished(),
+        crate::heapfeed::direct_cut(),
+    );
     // A cut submission not yet handed to the card: a write stamped `cut + 1`
     // now would land in card memory ahead of that submission's GPU reads.
     if crate::heapfeed::post_cut() {
@@ -111,7 +118,7 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
         COUNTS[3].fetch_add(len as u64, Relaxed);
         return false;
     }
-    if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
+    if !objdirect_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), started, finished, cut) {
         drop(sends);
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(len as u64, Relaxed);
@@ -248,4 +255,40 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fixed-address buffer objects may be read by any in-flight submission
+    /// (e.g. Subs 11..=13 reading a buffer last uploaded at Sub 10) without
+    /// updating `marks`. `objdirect_may_write` must forbid in-place CPU writes
+    /// whenever any submission is still in flight (`cut > finished` or
+    /// `started > finished`), while still allowing them once drained.
+    #[test]
+    fn objdirect_forbids_in_place_overwrite_while_gpu_reads_may_be_in_flight() {
+        // Sub 10 finished uploading `B`; Subs 11..=13 are still running on GPU
+        // and may be reading `B` through bindless ResourceDescriptorHeap slots.
+        assert!(
+            !objdirect_may_write(10, 0, 13, 10, 13),
+            "must reject in-place overwrite while Subs 11..=13 may still read the buffer"
+        );
+        assert!(
+            !objdirect_may_write(10, 10, 13, 10, 13),
+            "must reject even when direct mark already retired at finished=10"
+        );
+        // Started ahead of cut (submission handed to GPU before cut caught up).
+        assert!(
+            !objdirect_may_write(10, 0, 14, 13, 13),
+            "must reject when started > finished"
+        );
+        // Queued copy still pending/in-flight is always rejected.
+        assert!(!objdirect_may_write(PENDING, 0, 13, 13, 13));
+        assert!(!objdirect_may_write(14, 0, 13, 13, 13));
+        // Once all started and cut submissions have finished and copy landed,
+        // in-place overwrite is race-free.
+        assert!(objdirect_may_write(10, 0, 13, 13, 13));
+        assert!(objdirect_may_write(10, 10, 13, 13, 13));
+    }
 }

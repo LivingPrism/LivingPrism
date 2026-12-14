@@ -4697,6 +4697,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            mesh_depth: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4740,6 +4741,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            mesh_depth: OnceLock::new(),
         })
     }
 

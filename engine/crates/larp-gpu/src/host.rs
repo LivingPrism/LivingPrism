@@ -3745,29 +3745,43 @@ fn create() -> windows::core::Result<Host> {
                     amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
                 })
         });
+        let real_device_id = selected_device_id().or_else(|| {
+            adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .map(|d| d.DeviceId)
+        });
+        let is_rdna2 = is_amd
+            && real_vendor == Some(0x1002)
+            && real_device_id.is_some_and(larp_shader::emit::rdna2_device);
         let is_rdna4 = is_amd
             && wave_min == 32
             && wave_max == 64
-            && adapter
-                .as_ref()
-                .and_then(|a| a.GetDesc1().ok())
-                .is_some_and(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    let desc = String::from_utf16_lossy(&d.Description[..end]);
-                    rdna4_adapter(real_vendor.unwrap_or(d.VendorId), d.DeviceId, &desc)
-                });
+            && selected_adapter_is_rdna4().unwrap_or_else(|| {
+                adapter
+                    .as_ref()
+                    .and_then(|a| a.GetDesc1().ok())
+                    .is_some_and(|d| {
+                        let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                        let desc = String::from_utf16_lossy(&d.Description[..end]);
+                        rdna4_adapter(real_vendor.unwrap_or(d.VendorId), real_device_id.unwrap_or(d.DeviceId), &desc)
+                    })
+            });
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_amd_rdna2(is_rdna2);
         larp_shader::emit::set_host_amd_rdna4(is_rdna4);
-        if is_amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
-            crate::pipeline::set_glass_safe_device(d.DeviceId);
-            crate::amdgen::set_host(real_vendor.unwrap_or(d.VendorId), d.DeviceId);
+        if is_amd && let Some(dev_id) = real_device_id {
+            crate::pipeline::set_glass_safe_device(dev_id);
+            crate::amdgen::set_host(real_vendor.unwrap_or(0x1002), dev_id);
         }
         if is_amd {
             tracing::info!(
+                rdna2 = is_rdna2,
                 rdna4 = is_rdna4,
                 amd_wave32 = larp_shader::emit::amd_wave32_cache_tag(),
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_cache_key(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
@@ -3914,11 +3928,19 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 /// loads proxy DLLs (e.g. OptiScaler `[Spoofing] Dxgi = true`), so AMD GPUs
 /// never lose AMD workarounds or accidentally activate NVIDIA-only paths.
 static SELECTED_ADAPTER_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Pre-spoof physical PCI DeviceId observed alongside [`SELECTED_ADAPTER_VENDOR`]
+/// before `D3D12CreateDevice` loads DXGI-spoofing proxy DLLs (e.g. OptiScaler).
+static SELECTED_ADAPTER_DEVICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Pre-spoof [`amd_adapter`] classification captured alongside
 /// [`SELECTED_ADAPTER_VENDOR`] before `D3D12CreateDevice`: `0` = unknown,
 /// `1` = false, `2` = true. Prevents Wine/DXVK-hidden NVIDIA adapters
 /// reporting `0x1002` + `"NVIDIA GeForce ..."` from activating AMD paths.
 static SELECTED_ADAPTER_AMD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Pre-spoof [`rdna4_adapter`] classification captured alongside
+/// [`SELECTED_ADAPTER_VENDOR`] before `D3D12CreateDevice`: `0` = unknown,
+/// `1` = false, `2` = true. Prevents OptiScaler `[Spoofing] Dxgi = true` from
+/// stripping RDNA 4 Wave32 / fast-math optimizations or splitting the shader cache.
+static SELECTED_ADAPTER_RDNA4: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Returns the pre-spoof physical PCI VendorId when known.
 pub(crate) fn selected_vendor_id() -> Option<u32> {
@@ -3928,9 +3950,26 @@ pub(crate) fn selected_vendor_id() -> Option<u32> {
     }
 }
 
+/// Returns the pre-spoof physical PCI DeviceId when known.
+pub(crate) fn selected_device_id() -> Option<u32> {
+    match SELECTED_ADAPTER_DEVICE_ID.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(v),
+    }
+}
+
 /// Returns the pre-spoof [`amd_adapter`] result when known.
 pub(crate) fn selected_adapter_is_amd() -> Option<bool> {
     match SELECTED_ADAPTER_AMD.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Returns the pre-spoof [`rdna4_adapter`] result when known.
+pub(crate) fn selected_adapter_is_rdna4() -> Option<bool> {
+    match SELECTED_ADAPTER_RDNA4.load(Ordering::Relaxed) {
         1 => Some(false),
         2 => Some(true),
         _ => None,
@@ -4008,8 +4047,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                         if vendor != 0 {
                             SELECTED_ADAPTER_VENDOR.store(vendor, Ordering::Relaxed);
                         }
-                        if desc.is_some() {
+                        if let Some(ref d) = desc {
+                            if d.DeviceId != 0 {
+                                SELECTED_ADAPTER_DEVICE_ID.store(d.DeviceId, Ordering::Relaxed);
+                            }
                             SELECTED_ADAPTER_AMD.store(if amd_adapter(vendor, &name) { 2 } else { 1 }, Ordering::Relaxed);
+                            SELECTED_ADAPTER_RDNA4.store(
+                                if rdna4_adapter(vendor, d.DeviceId, &name) { 2 } else { 1 },
+                                Ordering::Relaxed,
+                            );
                         }
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
@@ -4066,9 +4112,16 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
         if d.VendorId != 0 {
             SELECTED_ADAPTER_VENDOR.store(d.VendorId, Ordering::Relaxed);
         }
+        if d.DeviceId != 0 {
+            SELECTED_ADAPTER_DEVICE_ID.store(d.DeviceId, Ordering::Relaxed);
+        }
         let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
         let name = String::from_utf16_lossy(&d.Description[..end]);
         SELECTED_ADAPTER_AMD.store(if amd_adapter(d.VendorId, &name) { 2 } else { 1 }, Ordering::Relaxed);
+        SELECTED_ADAPTER_RDNA4.store(
+            if rdna4_adapter(d.VendorId, d.DeviceId, &name) { 2 } else { 1 },
+            Ordering::Relaxed,
+        );
         crate::amdgen::set_host(d.VendorId, d.DeviceId);
     }
     Ok(device)
@@ -17681,6 +17734,7 @@ impl Meter {
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        let _ = crate::descriptor::sweep_stale_kept_slice();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;

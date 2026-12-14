@@ -246,9 +246,17 @@ pub(crate) fn mirror_now(handle: u64) {
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`
 /// `slot_freed`), told before the free because the pool gives the slot to
-/// the next view made on any thread.
+/// the next view made on any thread. While `crate::slotfree` holds frees
+/// back from the pool, a slot holding a buffer view keeps it until the
+/// slot goes back ([`view_slot_returning`]; `host::HostHeap::buffer_slot_freeing`).
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freeing(index);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -256,20 +264,23 @@ pub fn view_slot_freeing(handle: u64) {
 /// of the slot's record, where our tag is, was cleared for it
 /// (`crate::slotfree`, which holds the slot back from the pool and lets the
 /// title's function store the free list's link there later). Always counted
-/// in `FREED_SLOTS`; when `slotfree` is active, queuing the slot as changed
-/// for `crate::draw`'s heap-buffer pass is deferred until
-/// [`view_slot_returning`] so in-flight GPU work keeps reading the live
-/// descriptor and stride entry.
+/// in `FREED_SLOTS`; what keeps, from pass to pass, what a slot holding a
+/// buffer view reads (`crate::draw`'s pass over the buffer views shaders
+/// pick by index) is told the slot changed, at once or, for a slot held
+/// back from the pool ([`view_slot_freeing`]), when it goes back.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index, !crate::slotfree::active());
+        host.buffer_slot_freed(index);
     }
 }
 
 /// `crate::slotfree` is about to give the view slot at `handle` back to
-/// the title's pool: a host slot that still holds a host resource, a made
+/// the title's pool: a buffer view slot's hold ends first
+/// (`host::HostHeap::buffer_slot_returning`), so the making finds it over
+/// and the next pass over the buffer views picked by index finds the slot
+/// changed; then any host slot that still holds a host resource, a made
 /// descriptor, or a buffer-slot registration is made from its record, which
 /// names no view (null), and lets the resource go.
 /// The lists that could pick the slot by an index have run by then, which
@@ -282,9 +293,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
     {
-        mirror_now(handle);
+        host.buffer_slot_returning(index);
+        if host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -299,6 +312,72 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     if let Some(Some(host)) = heap.host.get() {
         host.remake(index, handle, by);
     }
+}
+
+/// Whether `key` (`generation << 32 | entry_index`) stored in `HostHeap::made`
+/// names a table-entry view of a `Resource` object (`View::Shader` /
+/// `View::Unordered`, whose generation lives in `VIEWS` and bumps on
+/// `Resource::drop`), rather than a placed/constant/mip view or sentinel.
+pub(super) fn is_table_entry_key(key: u64) -> bool {
+    key != 0 && key != host::REMADE_AWAY && ((key >> 32) as u32 >> KIND_SHIFT) == 0
+}
+
+/// Retains only `(slot_index, key)` candidates whose `VIEWS` table entry was
+/// explicitly ended by [`forget`] (`Resource::drop`), NEVER entries evicted by
+/// [`Views::free_ownerless`] (whose host descriptors remain live until the
+/// title overwrites them).
+pub(super) fn filter_ended_table_entries(candidates: &mut Vec<(u32, u64)>) {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    if views.forgotten.is_empty() {
+        candidates.clear();
+        return;
+    }
+    candidates.retain(|&(_, key)| views.is_forgotten_key(key));
+}
+
+fn parse_sweep_stale_kept(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn sweep_stale_kept_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sweep_stale_kept(std::env::var("LARP_SWEEP_STALE_KEPT").ok().as_deref());
+        tracing::debug!(
+            on,
+            "descriptors: incremental stale standing-slot VRAM sweep (LARP_SWEEP_STALE_KEPT)"
+        );
+        on
+    })
+}
+
+/// Incrementally sweeps one deterministic slice (`1 / SWEEP_SLICES`) per
+/// presented frame across live shader-visible view heaps, nulling and
+/// GPU-retiring standing descriptor slots whose underlying `Resource` was
+/// already destroyed via [`forget`] (`LARP_SWEEP_STALE_KEPT=0` disables).
+pub(crate) fn sweep_stale_kept_slice() -> usize {
+    if !sweep_stale_kept_enabled() {
+        return 0;
+    }
+    static SLICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let slice = SLICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % host::SWEEP_SLICES;
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut reclaimed = 0usize;
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed on drop under write lock).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND {
+            continue;
+        }
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            reclaimed += host.sweep_stale_kept_slice(slice, |index| {
+                start + u64::from(index) * u64::from(step)
+            });
+        }
+    }
+    reclaimed
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -606,7 +685,17 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    /// Table keys (`generation << 32 | entry_index`) explicitly ended by
+    /// [`forget`] (`Resource::drop`), bounded FIFO by [`FORGOTTEN_CAP`].
+    /// Entries evicted by [`Views::free_ownerless`] are NEVER recorded here,
+    /// preventing stale-slot sweeps from nulling live ownerless descriptors.
+    forgotten: std::collections::BTreeSet<u64>,
+    forgotten_order: std::collections::VecDeque<u64>,
 }
+
+/// Cap on [`Views::forgotten`] keys kept for stale standing-slot sweeps so
+/// memory remains strictly bounded across multi-hour sessions.
+const FORGOTTEN_CAP: usize = 1 << 18;
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
@@ -615,6 +704,8 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
+    forgotten: std::collections::BTreeSet::new(),
+    forgotten_order: std::collections::VecDeque::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1022,6 +1113,29 @@ impl Views {
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+    }
+
+    /// Records a `(entry_index, generation)` key ended specifically by
+    /// [`forget`] (`Resource::drop`), never [`free_ownerless`].
+    fn note_forgotten(&mut self, i: u32, generation: u32) {
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if self.forgotten.insert(key) {
+            self.forgotten_order.push_back(key);
+            while self.forgotten_order.len() > FORGOTTEN_CAP {
+                if let Some(oldest) = self.forgotten_order.pop_front() {
+                    self.forgotten.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Whether `key` (`generation << 32 | entry_index`) was explicitly ended by
+    /// [`forget`] (and is no longer live at that generation).
+    fn is_forgotten_key(&self, key: u64) -> bool {
+        let entry = key as u32 as usize;
+        let generation = (key >> 32) as u32;
+        self.list.get(entry).is_some_and(|&(_, current)| current != generation)
+            && self.forgotten.contains(&key)
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
@@ -1634,6 +1748,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        views.note_forgotten(i, generation);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -2259,6 +2374,8 @@ mod tests {
             free: Default::default(),
             ownerless: Default::default(),
             shapes: 0,
+            forgotten: Default::default(),
+            forgotten_order: Default::default(),
         }
     }
 
@@ -2283,5 +2400,92 @@ mod tests {
         assert_ne!(generation, next);
         assert!(views.pool_view_keys(resource).is_empty());
         assert_eq!(views.pool_view_keys(300), [u64::from(next) << 32 | u64::from(index)]);
+    }
+
+    #[test]
+    fn stale_kept_filter_catches_only_forgotten_table_entries() {
+        use super::{
+            CONSTANT, KIND_SHIFT, MIP, PLACED, View, filter_ended_table_entries, forget, host,
+            is_table_entry_key, parse_sweep_stale_kept, words_for,
+        };
+
+        // Flag defaults on; only explicit off values disable it.
+        assert!(parse_sweep_stale_kept(None));
+        assert!(parse_sweep_stale_kept(Some("")));
+        assert!(parse_sweep_stale_kept(Some("1")));
+        assert!(parse_sweep_stale_kept(Some("on")));
+        assert!(!parse_sweep_stale_kept(Some("0")));
+        assert!(!parse_sweep_stale_kept(Some("off")));
+        assert!(!parse_sweep_stale_kept(Some("FALSE")));
+        assert!(!parse_sweep_stale_kept(Some(" no ")));
+
+        // Sentinels and non-table kinds (constant, placed, mip) are never table-entry keys.
+        assert!(!is_table_entry_key(0));
+        assert!(!is_table_entry_key(host::REMADE_AWAY));
+        assert!(!is_table_entry_key(u64::from(CONSTANT << KIND_SHIFT) << 32 | 1));
+        assert!(!is_table_entry_key(u64::from(PLACED << KIND_SHIFT) << 32 | 2));
+        assert!(!is_table_entry_key(u64::from(MIP << KIND_SHIFT) << 32 | 3));
+
+        // Unique synthetic resource pointers so concurrent unit tests cannot collide.
+        let live_res = 0xDEAD_BEEF_1001_usize;
+        let dead_res = 0xDEAD_BEEF_1002_usize;
+        let [live_i, live_gen] = words_for(View::Shader(live_res, None));
+        let [dead_i, dead_gen] = words_for(View::Shader(dead_res, None));
+        let live_key = u64::from(live_gen) << 32 | u64::from(live_i);
+        let dead_key = u64::from(dead_gen) << 32 | u64::from(dead_i);
+        assert!(is_table_entry_key(live_key));
+        assert!(is_table_entry_key(dead_key));
+
+        // Neither is ended before `forget`.
+        let mut before = vec![(10, live_key), (11, dead_key)];
+        filter_ended_table_entries(&mut before);
+        assert!(before.is_empty());
+
+        // After `forget(dead_res)`, only `dead_key` is reported ended.
+        forget(dead_res);
+        let mut after = vec![(10, live_key), (11, dead_key)];
+        filter_ended_table_entries(&mut after);
+        assert_eq!(after, vec![(11, dead_key)]);
+
+        // Clean up `live_res`.
+        forget(live_res);
+    }
+
+    #[test]
+    fn free_ownerless_eviction_is_never_matched_as_forgotten() {
+        let mut views = empty_views();
+        // Two ownerless constant views with cap=1: inserting the second evicts
+        // the first via `free_ownerless` (bumping its generation without calling `forget`).
+        let [evicted_i, evicted_gen] = views.entry_kept(super::View::Constant(0x1_0000, 256), 1);
+        let evicted_key = u64::from(evicted_gen) << 32 | u64::from(evicted_i);
+        let [kept_i, kept_gen] = views.entry_kept(super::View::Constant(0x2_0000, 256), 1);
+        let kept_key = u64::from(kept_gen) << 32 | u64::from(kept_i);
+
+        // Confirm `free_ownerless` bumped the evicted slot's generation.
+        assert_ne!(views.list[evicted_i as usize].1, evicted_gen);
+        // Neither the evicted ownerless view nor the still-live one may be matched!
+        assert!(
+            !views.is_forgotten_key(evicted_key),
+            "free_ownerless()-evicted entry must NEVER be matched as forgotten"
+        );
+        assert!(!views.is_forgotten_key(kept_key));
+
+        // Reuse the evicted table slot for a resource-owned view, then simulate `forget`.
+        let res = 0xDEAD_BEEF_9901_usize;
+        let [reused_i, reused_gen] = views.entry_kept(super::View::Shader(res, None), 1);
+        assert_eq!(reused_i, evicted_i, "freed slot is reused");
+        let reused_key = u64::from(reused_gen) << 32 | u64::from(reused_i);
+        assert!(!views.is_forgotten_key(reused_key), "live resource view is not forgotten");
+
+        views.list[reused_i as usize].1 = ((reused_gen + 1) & super::GENERATIONS).max(1);
+        views.note_forgotten(reused_i, reused_gen);
+        assert!(
+            views.is_forgotten_key(reused_key),
+            "resource view ended by forget() MUST be matched"
+        );
+        assert!(
+            !views.is_forgotten_key(evicted_key),
+            "earlier free_ownerless() generation on the same index must STILL not be matched"
+        );
     }
 }

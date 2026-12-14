@@ -277,9 +277,22 @@ pub(crate) struct HostHeap {
     /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
     /// views skip locking `buffers` and `changed`.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// View heaps: 1 bit per title slot, set while a buffer view slot the
+    /// title freed is held back from its pool (`crate::slotfree`): lists in
+    /// flight may still pick it by an index from before the free, so no
+    /// making lets go of its host slot or its stride until the hold ends
+    /// ([`HostHeap::buffer_slot_freeing`], [`HostHeap::buffer_slot_returning`]).
+    buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// Standing slots whose `VIEWS` entry was observed forgotten by
+    /// [`HostHeap::sweep_stale_kept_slice`], waiting behind the same
+    /// 3-frame + `submitahead` + GPU fence as `crate::slotfree` before
+    /// [`HostHeap::unmake`] may touch the live shader-visible descriptor.
+    pending_sweep: Mutex<PendingSweepQueue>,
+    /// Lock-free fast-path mirror of `!pending_sweep.entries.is_empty()`.
+    pending_sweep_nonempty: std::sync::atomic::AtomicBool,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -292,7 +305,197 @@ pub(crate) struct HostHeap {
 /// no record has (generation 0, which no record of a table entry carries
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
-const REMADE_AWAY: u64 = u32::MAX as u64;
+pub(super) const REMADE_AWAY: u64 = u32::MAX as u64;
+
+/// Number of deterministic per-frame slices partitioning a shader-visible
+/// view heap during incremental stale standing-slot VRAM sweeps.
+pub(super) const SWEEP_SLICES: usize = 256;
+
+/// Frames the submit thread must have begun since a forgotten standing slot was
+/// first observed before latching its GPU completion stamp (matches
+/// `crate::slotfree::FRAMES`).
+const SWEEP_FRAMES: u64 = 3;
+
+/// Cap on pending stale standing slots awaiting GPU fence completion so bursts
+/// cannot grow memory unboundedly; overflow candidates are rediscovered on the
+/// next 256-frame cycle.
+const SWEEP_PENDING_LIMIT: usize = 65_536;
+
+/// One forgotten standing slot waiting behind the GPU completion fence before
+/// [`HostHeap::unmake`] clears its live shader-visible descriptor.
+struct PendingSweep {
+    index: u32,
+    expected_key: u64,
+    /// Submit-thread frame count (`crate::frame::current()`) when first observed.
+    seen_frame: u64,
+    /// Monotonic `submitahead::pushed()` target that must drain before latching `stamp`.
+    ahead_target: u64,
+    /// Whether `ahead_target` has already been latched at `seen_frame + SWEEP_FRAMES`.
+    ahead_latched: bool,
+    /// Last GPU submission started (`host::started().max(1)`) latched once
+    /// `frame >= seen_frame + SWEEP_FRAMES && ahead_done >= ahead_target`; 0 until then.
+    stamp: u64,
+}
+
+/// FIFO GPU-fence gate for stale standing-slot reclamation, mirroring
+/// `crate::slotfree::Queue` so no live shader-visible descriptor or `t255`/`t253`
+/// stride/shift entry is ever overwritten while in-flight GPU submissions may
+/// still read it.
+#[derive(Default)]
+struct PendingSweepQueue {
+    entries: std::collections::VecDeque<PendingSweep>,
+    /// Slot indices currently present in `entries` to prevent duplicate queueing
+    /// across successive sweep passes.
+    queued: std::collections::HashSet<u32>,
+    /// Length of the stamped prefix `entries[0..stamped]` whose entries all have
+    /// `stamp != 0`; every entry at `stamped..` still has `stamp == 0`.
+    stamped: usize,
+}
+
+impl PendingSweepQueue {
+    fn enqueue(&mut self, index: u32, expected_key: u64, frame: u64, ahead_pushed: u64) -> bool {
+        if self.entries.len() >= SWEEP_PENDING_LIMIT || !self.queued.insert(index) {
+            return false;
+        }
+        self.entries.push_back(PendingSweep {
+            index,
+            expected_key,
+            seen_frame: frame,
+            ahead_target: ahead_pushed,
+            ahead_latched: false,
+            stamp: 0,
+        });
+        true
+    }
+
+    /// Stamps newly eligible entries starting at `self.stamped` and pops all
+    /// front entries whose GPU completion fence (`finished >= stamp`) has passed.
+    fn take_ready(
+        &mut self,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        ahead_pushed: u64,
+        ahead_done: u64,
+    ) -> Vec<(u32, u64)> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let stamp_value = started.max(1);
+        while let Some(w) = self.entries.get_mut(self.stamped) {
+            if frame < w.seen_frame.saturating_add(SWEEP_FRAMES) {
+                break;
+            }
+            if !w.ahead_latched && ahead_done < ahead_pushed {
+                w.ahead_target = w.ahead_target.max(ahead_pushed);
+                w.ahead_latched = true;
+            }
+            if w.ahead_target > ahead_done {
+                break;
+            }
+            w.ahead_target = 0;
+            w.stamp = stamp_value;
+            self.stamped += 1;
+        }
+        let mut ready = Vec::new();
+        while let Some(w) = self.entries.front() {
+            if w.stamp == 0 || finished < w.stamp {
+                break;
+            }
+            let popped = self.entries.pop_front().expect("checked front");
+            self.stamped -= 1;
+            self.queued.remove(&popped.index);
+            ready.push((popped.index, popped.expected_key));
+        }
+        ready
+    }
+}
+
+/// Deterministic `[start, end)` slot range for slice `slice_idx` (`0..SWEEP_SLICES`)
+/// of a heap with `limit` title slots.
+fn sweep_slice_range(limit: usize, slice_idx: usize) -> std::ops::Range<usize> {
+    if limit == 0 {
+        return 0..0;
+    }
+    let slice = slice_idx % SWEEP_SLICES;
+    let start = limit.saturating_mul(slice) / SWEEP_SLICES;
+    let end = limit.saturating_mul(slice + 1) / SWEEP_SLICES;
+    start..end
+}
+
+/// Decides under a slot's stripe lock whether a candidate standing slot is
+/// genuinely stale and safe to reclaim.
+fn should_reclaim_stale_slot(
+    current_made: u64,
+    expected_key: u64,
+    live_record_has_view: bool,
+    waits_in_slotfree: bool,
+    held_in_texevents: bool,
+) -> bool {
+    current_made == expected_key
+        && !live_record_has_view
+        && !waits_in_slotfree
+        && !held_in_texevents
+}
+
+/// Lock-free slice scan + `VIEWS` forgotten-entry filter returning `(index, key)`
+/// candidates whose `VIEWS` entry was explicitly ended by [`super::forget`].
+fn collect_forgotten_stale_slots(
+    made: &[std::sync::atomic::AtomicU64],
+    limit: usize,
+    slice_idx: usize,
+) -> Vec<(u32, u64)> {
+    let range = sweep_slice_range(limit.min(made.len()), slice_idx);
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for index in range {
+        let key = made[index].load(std::sync::atomic::Ordering::Relaxed);
+        if super::is_table_entry_key(key) {
+            candidates.push((index as u32, key));
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    super::filter_ended_table_entries(&mut candidates);
+    candidates
+}
+
+/// Drives one GPU-fence-gated sweep tick over `pending` + `made[slice]`, shared
+/// between [`HostHeap::sweep_stale_kept_slice`] and unit tests.
+///
+/// Never reclaims a slot on first sight: newly observed forgotten entries are
+/// enqueued into `pending`, and only entries drained after `SWEEP_FRAMES`
+/// frames, `submitahead` drain, and GPU `finished >= stamp` are passed to
+/// `reclaim`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn step_fenced_stale_sweep(
+    pending: &mut PendingSweepQueue,
+    made: &[std::sync::atomic::AtomicU64],
+    limit: usize,
+    slice_idx: usize,
+    frame: u64,
+    started: u64,
+    finished: u64,
+    ahead_pushed: u64,
+    ahead_done: u64,
+    mut reclaim: impl FnMut(u32, u64) -> bool,
+) -> usize {
+    let ready = pending.take_ready(frame, started, finished, ahead_pushed, ahead_done);
+    let mut reclaimed = 0usize;
+    for (index, expected_key) in ready {
+        if reclaim(index, expected_key) {
+            reclaimed += 1;
+        }
+    }
+    for (index, key) in collect_forgotten_stale_slots(made, limit, slice_idx) {
+        pending.enqueue(index, key, frame, ahead_pushed);
+    }
+    reclaimed
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,7 +947,12 @@ impl HostHeap {
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             changed: Mutex::default(),
+            pending_sweep: Mutex::default(),
+            pending_sweep_nonempty: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1547,11 +1755,7 @@ impl HostHeap {
         if self.sampler {
             return false;
         }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        self.is_buffer
-            .get(word)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+        is_buffer_slot_set(&self.is_buffer, index)
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1594,6 +1798,80 @@ impl HostHeap {
         );
     }
 
+    /// Incrementally reclaims standing title slots in deterministic slice
+    /// `slice_idx` (`0..SWEEP_SLICES`) whose `VIEWS` table entry was explicitly
+    /// ended via [`super::forget`] (`Resource::drop`) and whose GPU completion
+    /// fence (`SWEEP_FRAMES` frames + `submitahead` drain + `host::finished() >= stamp`)
+    /// has passed.
+    ///
+    /// Never overwrites a live shader-visible descriptor on first sight:
+    /// 1. Drains previously queued forgotten slots whose GPU fence has passed
+    ///    (0 locks when `pending_sweep` is empty), acquires each slot's stripe
+    ///    lock, re-verifies `made`, live record, `buffer_held`/`slotfree::waits`,
+    ///    and `texevents::freed_held`/`linger_over`, then calls [`HostHeap::unmake`].
+    /// 2. Scans the next `1/256`th slice of `self.made` lock-free, filters via
+    ///    `VIEWS::forgotten`, and enqueues newly observed forgotten entries
+    ///    behind the GPU fence.
+    pub(crate) fn sweep_stale_kept_slice(&self, slice_idx: usize, handle: impl Fn(u32) -> u64) -> usize {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.sampler || self.count == 0 || self.made.is_empty() {
+            return 0;
+        }
+        let frame = crate::frame::current();
+        let (ahead_pushed, ahead_done) = (crate::submitahead::pushed(), crate::submitahead::done());
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+
+        let ready = if self.pending_sweep_nonempty.load(Acquire) {
+            let mut q = self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            let ready = q.take_ready(frame, started, finished, ahead_pushed, ahead_done);
+            self.pending_sweep_nonempty.store(!q.entries.is_empty(), Release);
+            ready
+        } else {
+            Vec::new()
+        };
+
+        let mut reclaimed = 0usize;
+        for (index, expected_key) in ready {
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_made = self.made[index as usize].load(Relaxed);
+            if current_made != expected_key {
+                continue;
+            }
+            let slot_handle = handle(index);
+            let [tag, i, generation] = super::read_record::<3>(slot_handle);
+            let live_record_has_view = tag == VIEW_TAG && view_at(i, generation).is_some();
+            let waits_in_slotfree = self.buffer_slot_held(index) || crate::slotfree::waits(slot_handle);
+            let held_in_texevents = crate::texevents::freed_held(slot_handle, None, false)
+                || !crate::texevents::linger_over(slot_handle);
+            if !should_reclaim_stale_slot(
+                current_made,
+                expected_key,
+                live_record_has_view,
+                waits_in_slotfree,
+                held_in_texevents,
+            ) {
+                continue;
+            }
+            self.unmake(index);
+            crate::texevents::not_shown(slot_handle);
+            reclaimed += 1;
+        }
+
+        let candidates = collect_forgotten_stale_slots(&self.made, self.count as usize, slice_idx);
+        if !candidates.is_empty() {
+            let mut q = self.pending_sweep.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, key) in candidates {
+                q.enqueue(index, key, frame, ahead_pushed);
+            }
+            self.pending_sweep_nonempty.store(!q.entries.is_empty(), Release);
+        }
+
+        reclaimed
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1629,30 +1907,84 @@ impl HostHeap {
     }
 
     /// The title gave title slot `index` back to its view pool
-    /// (`super::view_slot_freed`): counted in `FREED_SLOTS`. When
-    /// `queue_change` is true (i.e. `slotfree` is not active) and the slot
-    /// holds a buffer view, the next [`HostHeap::buffer_changes`] gives it so
-    /// the pass over heap buffers clears it; when `queue_change` is false,
-    /// `slotfree` defers clearing until `view_slot_returning`.
-    pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
+    /// (`super::view_slot_freed`): if the slot is among those holding
+    /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
+    /// does a slot written, and whatever looks at it then finds no view
+    /// there; a slot held back from the pool ([`HostHeap::buffer_slot_freeing`])
+    /// is given when its hold ends instead. Counted.
+    pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.sampler {
+        if self.sampler || !self.is_buffer_slot(index) {
             return;
         }
-        if crate::perf_flags::opt_view_mirror() && !is_buffer_slot_set(&self.is_buffer, index) {
-            return;
-        }
-        let in_buffers = if queue_change {
-            self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
-        } else {
-            self.is_buffer_slot(index)
-        };
-        if in_buffers {
+        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            if queue_change {
+            if !self.buffer_slot_held(index) {
                 self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
             }
+        }
+    }
+
+    /// Whether title slot `index` is a buffer view slot the title freed that
+    /// is held back from its pool ([`HostHeap::buffer_slot_freeing`]).
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        // `make_from` and `buffer_slot_freeing` both hold `made_locks` for
+        // `index`'s stripe, so a making that runs after `buffer_slot_freeing`
+        // (and after `defer` clears the tag) sees the bit under that mutex.
+        // Acquire pairs with `set_buffer_held`'s Release for the heap pass's
+        // unlocked pre-check (`crate::draw`, which also rechecks after `mirror`
+        // takes the stripe lock).
+        self.buffer_held
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    /// Sets or clears the hold of title slot `index`; whether it was set.
+    fn set_buffer_held(&self, index: u32, held: bool) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let bit = 1u64 << (index & 63);
+        let Some(w) = self.buffer_held.get((index as usize) >> 6) else {
+            return false;
+        };
+        // AcqRel: Release pairs with `buffer_slot_held`'s Acquire; Acquire on
+        // return pairs with the Release of the free that set the bit.
+        let was = if held { w.fetch_or(bit, AcqRel) } else { w.fetch_and(!bit, AcqRel) };
+        was & bit != 0
+    }
+
+    /// The title is about to free title slot `index`, and the free is held
+    /// back from its pool until no list in flight can pick the slot
+    /// (`crate::slotfree`; told by `super::view_slot_freeing`): a slot that
+    /// holds a buffer view keeps its host slot, its stride and its place
+    /// among the buffer slots until [`HostHeap::buffer_slot_returning`],
+    /// as a slot that showed a texture keeps it (`crate::texevents::freed_held`).
+    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        // Acquire the slot's stripe lock so any in-progress making updates
+        // `is_buffer` before we check it, and every later making observes the
+        // hold bit through the same mutex rather than relying on fence
+        // ordering. (`note_buffer` updates `is_buffer` only under this lock.)
+        let _stripe = self.made_locks[self.stripes.at(index)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_buffer_slot(index) {
+            self.set_buffer_held(index, true);
+        }
+    }
+
+    /// `crate::slotfree` is about to give title slot `index` back to the
+    /// title's pool: a hold of [`HostHeap::buffer_slot_freeing`] ends, and a
+    /// buffer view slot is given by the next [`HostHeap::buffer_changes`],
+    /// whose look at it finds no view there and makes it null.
+    pub(crate) fn buffer_slot_returning(&self, index: u32) {
+        let was_held = self.set_buffer_held(index, false);
+        if was_held || self.is_buffer_slot(index) {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
 
@@ -2126,6 +2458,15 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // A buffer view slot the title freed keeps what it shows, and its
+        // stride, until the title's pool has it back, for the lists that may
+        // pick it by an index from before the free
+        // ([`HostHeap::buffer_slot_freeing`]; made null after the hold ends).
+        // (A record that still names the view, read between the hold and the
+        // clearing of its tag, is made as it is.)
+        if view.is_none() && self.buffer_slot_held(index) {
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -2136,9 +2477,9 @@ impl HostHeap {
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
-        // Keep freed buffer and non-registry slots showing their valid host
-        // descriptor, kept resource, and stride entry while waiting in
-        // `slotfree` for in-flight GPU submissions to finish.
+        // Keep freed non-registry texture object slots showing their valid
+        // host descriptor and kept resource while waiting in `slotfree` for
+        // in-flight GPU submissions to finish.
         if view.is_none() && crate::slotfree::waits(handle) {
             return None;
         }
@@ -6271,5 +6612,302 @@ mod tests {
 
         bits[1].fetch_and(!(1u64 << 1), std::sync::atomic::Ordering::Release);
         assert!(!is_buffer_slot_set(&bits, 65));
+    }
+
+    #[test]
+    fn sweep_slice_range_partitions_heaps_of_all_sizes_without_gaps_or_overlap() {
+        for limit in [0usize, 1, 10, 255, 256, 257, 1_000_000] {
+            let mut covered = 0usize;
+            let mut cursor = 0usize;
+            for slice in 0..SWEEP_SLICES {
+                let r = sweep_slice_range(limit, slice);
+                assert_eq!(r.start, cursor, "limit={limit} slice={slice}");
+                assert!(r.end <= limit, "limit={limit} slice={slice}");
+                covered += r.len();
+                cursor = r.end;
+            }
+            assert_eq!(covered, limit, "limit={limit}");
+            assert_eq!(cursor, limit, "limit={limit}");
+        }
+    }
+
+    #[test]
+    fn stale_kept_sweep_reclaims_only_ended_and_drained_standing_slots() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Allocate synthetic resource views in `VIEWS`.
+        let live_res = 0xDEAD_BEEF_2001_usize;
+        let ended_drained_res = 0xDEAD_BEEF_2002_usize;
+        let ended_slotfree_res = 0xDEAD_BEEF_2003_usize;
+        let ended_texheld_res = 0xDEAD_BEEF_2004_usize;
+        let ended_rewritten_res = 0xDEAD_BEEF_2005_usize;
+
+        let make_key = |res| {
+            let [i, g] = super::super::words_for(View::Shader(res, None));
+            u64::from(g) << 32 | u64::from(i)
+        };
+        let live_key = make_key(live_res);
+        let drained_key = make_key(ended_drained_res);
+        let slotfree_key = make_key(ended_slotfree_res);
+        let texheld_key = make_key(ended_texheld_res);
+        let rewritten_key = make_key(ended_rewritten_res);
+
+        // Forget all four ended resources while leaving `live_res` alive.
+        super::super::forget(ended_drained_res);
+        super::super::forget(ended_slotfree_res);
+        super::super::forget(ended_texheld_res);
+        super::super::forget(ended_rewritten_res);
+
+        let made: Vec<AtomicU64> = vec![
+            AtomicU64::new(0),              // 0: empty
+            AtomicU64::new(live_key),       // 1: live view -> NEVER swept
+            AtomicU64::new(drained_key),    // 2: ended + drained -> MUST be reclaimed
+            AtomicU64::new(slotfree_key),   // 3: ended + waits in slotfree -> NEVER swept
+            AtomicU64::new(texheld_key),    // 4: ended + held in texevents -> NEVER swept
+            AtomicU64::new(rewritten_key),  // 5: ended + title overwrote live record -> NEVER swept
+            AtomicU64::new(REMADE_AWAY),    // 6: sentinel -> NEVER swept
+        ];
+
+        let mut pending = PendingSweepQueue::default();
+        let mut reclaimed_indices = Vec::new();
+        let mut try_reclaim = |index: u32, expected_key: u64| {
+            let current_made = made[index as usize].load(Ordering::Relaxed);
+            let live_record_has_view = index == 5;
+            let waits_in_slotfree = index == 3;
+            let held_in_texevents = index == 4;
+            if should_reclaim_stale_slot(
+                current_made,
+                expected_key,
+                live_record_has_view,
+                waits_in_slotfree,
+                held_in_texevents,
+            ) {
+                made[index as usize].store(0, Ordering::Relaxed);
+                reclaimed_indices.push(index);
+                true
+            } else {
+                false
+            }
+        };
+
+        // Pass 1 (frame 10): scanning all 256 slices enqueues forgotten slots
+        // behind the GPU fence — NOTHING may be reclaimed on first sight!
+        let mut immediate = 0usize;
+        for slice in 0..SWEEP_SLICES {
+            immediate += step_fenced_stale_sweep(
+                &mut pending,
+                &made,
+                made.len(),
+                slice,
+                10, // frame
+                50, // started
+                50, // finished
+                5,  // ahead_pushed
+                5,  // ahead_done
+                &mut try_reclaim,
+            );
+        }
+        assert_eq!(immediate, 0, "must NEVER reclaim a standing slot on first sight before GPU fence");
+        assert_eq!(made[2].load(Ordering::Relaxed), drained_key, "slot 2 still intact before fence");
+
+        // Frame 12 (< 10 + 3): still too early; nothing reclaimed.
+        assert_eq!(
+            step_fenced_stale_sweep(&mut pending, &made, made.len(), 0, 12, 60, 60, 5, 5, &mut try_reclaim),
+            0
+        );
+
+        // Frame 13 (10 + 3), but submitahead still has detached calls pending (ahead_pushed=7 > ahead_done=5):
+        // latches ahead_target=7 without stamping yet.
+        assert_eq!(
+            step_fenced_stale_sweep(&mut pending, &made, made.len(), 0, 13, 65, 65, 7, 5, &mut try_reclaim),
+            0
+        );
+
+        // Frame 13, submitahead drained (ahead_done=7 >= 7), started=70 > finished=69:
+        // latches stamp=70, still waiting for GPU finished >= 70.
+        assert_eq!(
+            step_fenced_stale_sweep(&mut pending, &made, made.len(), 0, 13, 70, 69, 8, 7, &mut try_reclaim),
+            0
+        );
+        assert_eq!(made[2].load(Ordering::Relaxed), drained_key, "slot 2 still intact while GPU < stamp");
+
+        // GPU finishes submission 70: now ONLY ended + drained slot 2 is reclaimed!
+        let drained_now =
+            step_fenced_stale_sweep(&mut pending, &made, made.len(), 0, 13, 72, 70, 8, 7, &mut try_reclaim);
+        assert_eq!(drained_now, 1);
+
+        assert_eq!(reclaimed_indices, vec![2], "only ended + drained slot 2 may be reclaimed");
+        assert_eq!(made[1].load(Ordering::Relaxed), live_key, "live view must never be swept");
+        assert_eq!(made[2].load(Ordering::Relaxed), 0, "reclaimed slot must be cleared");
+        assert_eq!(made[3].load(Ordering::Relaxed), slotfree_key, "slotfree-waiting slot must not be swept");
+        assert_eq!(made[4].load(Ordering::Relaxed), texheld_key, "texevents-held slot must not be swept");
+        assert_eq!(made[5].load(Ordering::Relaxed), rewritten_key, "rewritten live-record slot must not be swept");
+
+        // Second full pass + fence drain finds nothing more to reclaim.
+        let mut second_reclaim = |index: u32, expected_key: u64| {
+            let current_made = made[index as usize].load(Ordering::Relaxed);
+            should_reclaim_stale_slot(current_made, expected_key, index == 5, index == 3, index == 4)
+        };
+        let mut second_pass = 0usize;
+        for slice in 0..SWEEP_SLICES {
+            second_pass += step_fenced_stale_sweep(
+                &mut pending,
+                &made,
+                made.len(),
+                slice,
+                20,
+                80,
+                80,
+                8,
+                8,
+                &mut second_reclaim,
+            );
+        }
+        second_pass +=
+            step_fenced_stale_sweep(&mut pending, &made, made.len(), 0, 23, 90, 90, 8, 8, &mut second_reclaim);
+        assert_eq!(second_pass, 0);
+
+        // Clean up `live_res`.
+        super::super::forget(live_res);
+    }
+
+    #[test]
+    fn fenced_stale_sweep_skips_slot_whose_made_key_changed_before_fence_passed_and_dedups() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let mut pending = PendingSweepQueue::default();
+        let old_res = 0xDEAD_BEEF_3001_usize;
+        let new_res = 0xDEAD_BEEF_3002_usize;
+        let [old_i, old_g] = super::super::words_for(View::Shader(old_res, None));
+        let [new_i, new_g] = super::super::words_for(View::Shader(new_res, None));
+        let old_key = u64::from(old_g) << 32 | u64::from(old_i);
+        let new_key = u64::from(new_g) << 32 | u64::from(new_i);
+        super::super::forget(old_res);
+
+        let made = [AtomicU64::new(old_key)];
+
+        // Enqueue on frame 100 (for limit=1, slot 0 lies in the final slice `SWEEP_SLICES - 1`);
+        // repeated scans before drain must deduplicate.
+        let slot_slice = SWEEP_SLICES - 1;
+        assert_eq!(
+            step_fenced_stale_sweep(&mut pending, &made, 1, slot_slice, 100, 10, 10, 0, 0, |_, _| panic!("too early")),
+            0
+        );
+        assert_eq!(pending.entries.len(), 1);
+        assert_eq!(
+            step_fenced_stale_sweep(&mut pending, &made, 1, slot_slice, 101, 11, 11, 0, 0, |_, _| panic!("too early")),
+            0
+        );
+        assert_eq!(pending.entries.len(), 1, "duplicate index must not be enqueued twice");
+
+        // Before the GPU fence passes, the title reuses slot 0 for a brand-new live resource.
+        made[0].store(new_key, Ordering::Relaxed);
+
+        // At frame 103, fence completes and drains `(0, old_key)` — current_made != expected_key, so skip!
+        let mut reclaimed = 0usize;
+        let n = step_fenced_stale_sweep(&mut pending, &made, 1, slot_slice, 103, 15, 15, 0, 0, |index, expected_key| {
+            let current = made[index as usize].load(Ordering::Relaxed);
+            if should_reclaim_stale_slot(current, expected_key, false, false, false) {
+                made[index as usize].store(0, Ordering::Relaxed);
+                reclaimed += 1;
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(n, 0);
+        assert_eq!(reclaimed, 0);
+        assert_eq!(made[0].load(Ordering::Relaxed), new_key, "reused slot must never be nulled");
+        assert!(pending.entries.is_empty());
+        assert!(pending.queued.is_empty());
+
+        super::super::forget(new_res);
+    }
+
+    /// A buffer view slot the title frees while `crate::slotfree` holds it
+    /// back from the pool keeps its host slot, its stride and its place
+    /// among the buffer slots, whatever makes it, until the hold ends; then
+    /// the next look at it finds it changed and makes it null. A slot freed
+    /// with no hold (the detour not placed) is a change at once, and a
+    /// buffer slot nobody freed is left alone.
+    #[test]
+    fn a_held_freed_buffer_slot_keeps_its_view_until_it_returns() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let stride = |index: u32| {
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            // SAFETY: inside the table's mapping, which the heap owns.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+        };
+        let listed = |index: u32| heap.buffer_slots().contains(&index);
+        let made = |index: u32| heap.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        // A typed unordered buffer view of R32_FLOAT (format 41, buffer
+        // dimension): 4 bytes an element, by the format.
+        let view = View::Unordered(0, 0, Some([41, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        // Slot 5 is freed and held, 9 freed with no hold, 7 never freed.
+        let (held, unheld, kept) = (5u32, 9u32, 7u32);
+        let mut records = [[0u32; 8]; 3];
+        let handles: Vec<u64> = records.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
+        for (&index, &handle) in [held, unheld, kept].iter().zip(&handles) {
+            assert!(super::super::write_record(handle, view.clone()));
+            assert!(heap.make_from(index, handle, By::Draw, false).is_some());
+            assert_ne!(made(index), 0, "slot {index} host descriptor made");
+            assert_eq!(stride(index), 4, "slot {index} made");
+            assert!(listed(index), "slot {index} made");
+        }
+        let (held_made, kept_made) = (made(held), made(kept));
+        let _ = heap.buffer_changes();
+
+        // The title's free, as the detour of its pool's free tells it: told
+        // the slot goes, the record's tag cleared, told it went.
+        let free = |index: u32, handle: u64, hold: bool| {
+            if hold {
+                heap.buffer_slot_freeing(index);
+            }
+            // SAFETY: the record's first word, the tag, of a live array.
+            unsafe { (handle as *mut u32).write_volatile(0) };
+            heap.buffer_slot_freed(index);
+        };
+        free(held, handles[0], true);
+        free(unheld, handles[1], false);
+        let changes = heap.buffer_changes();
+        assert!(!changes.contains(&held), "a held slot is no change while held: {changes:?}");
+        assert!(changes.contains(&unheld), "a slot freed with no hold is a change: {changes:?}");
+        assert!(!changes.contains(&kept), "{changes:?}");
+        assert!(heap.buffer_slot_held(held));
+        assert!(!heap.buffer_slot_held(unheld) && !heap.buffer_slot_held(kept));
+
+        // Held: no making lets go of the host descriptor, stride or buffer membership.
+        for (by, again) in [(By::Draw, false), (By::Drain, false), (By::Drain, true), (By::Write, true)] {
+            assert!(heap.make_from(held, handles[0], by, again).is_none());
+            assert_eq!(made(held), held_made, "held host descriptor nulled by {by:?}");
+            assert_eq!(stride(held), 4, "held slot made by {by:?}");
+            assert!(listed(held), "held slot made by {by:?}");
+        }
+        // The control: the same making of the slot freed with no hold makes it null.
+        assert!(heap.make_from(unheld, handles[1], By::Draw, false).is_none());
+        assert_eq!(made(unheld), 0, "unheld host descriptor must be nulled");
+        assert_eq!(stride(unheld), 0);
+        assert!(!listed(unheld));
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
+
+        // The hold ends: a change, and the next making makes the slot null.
+        heap.buffer_slot_returning(held);
+        assert!(!heap.buffer_slot_held(held));
+        let changes = heap.buffer_changes();
+        assert!(changes.contains(&held), "a slot whose hold ended is a change: {changes:?}");
+        assert!(!changes.contains(&kept), "{changes:?}");
+        assert!(heap.make_from(held, handles[0], By::Drain, false).is_none());
+        assert_eq!(made(held), 0, "returned host descriptor must be nulled");
+        assert_eq!(stride(held), 0);
+        assert!(!listed(held));
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
     }
 }

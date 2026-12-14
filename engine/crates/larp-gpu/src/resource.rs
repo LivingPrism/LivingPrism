@@ -156,10 +156,67 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Layouts worked out so far, by their description (see [`texture_layout`]).
+type KnownLayouts = std::collections::HashMap<texture::TextureDesc, Option<std::sync::Arc<texture::Texture>>>;
+
+/// At most this many layouts are kept; the cache starts over past it.
+const LAYOUTS_KEPT: usize = 8192;
+
+static LAYOUTS: std::sync::LazyLock<std::sync::RwLock<KnownLayouts>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(KnownLayouts::new()));
+
+/// A layout of `desc` from the cache, or worked out and kept. A texture's layout follows from its
+/// description alone, and the title asks again and again for the same few (each streamed texture's
+/// allocation size, its events, its placed views): every ask worked out every mip's layout anew.
+/// (PengVIn 7ae3cb1 / sousa c973e548, "aim stutter improvement": aiming streams textures in bursts.)
+fn cached_layout(desc: &texture::TextureDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    if let Some(known) = LAYOUTS.read().unwrap_or_else(|e| e.into_inner()).get(desc) {
+        return known.clone();
+    }
+    let made = texture::Texture::new(desc).ok().map(std::sync::Arc::new);
+    let mut layouts = LAYOUTS.write().unwrap_or_else(|e| e.into_inner());
+    if layouts.len() >= LAYOUTS_KEPT {
+        layouts.clear();
+    }
+    layouts.entry(*desc).or_insert(made).clone()
+}
+
+#[cfg(test)]
+mod layout_cache_tests {
+    use super::{cached_layout, texture};
+
+    #[test]
+    fn a_kept_layout_is_the_one_worked_out_and_is_shared() {
+        let desc = |width, swizzle| texture::TextureDesc {
+            dimension: texture::Dimension::Tex2d,
+            width,
+            height: 256,
+            depth_or_array: 1,
+            mips: 0,
+            format: 28, // RGBA8
+            samples: 1,
+            swizzle,
+        };
+        let a = desc(512, texture::Swizzle::SW_4KB_S);
+        let first = cached_layout(&a).expect("a layout");
+        assert_eq!(*first, texture::Texture::new(&a).unwrap(), "the same as worked out anew");
+        let again = cached_layout(&a).expect("a layout");
+        assert!(std::sync::Arc::ptr_eq(&first, &again), "asked again: the kept one");
+        let other = cached_layout(&desc(1024, texture::Swizzle::SW_4KB_S)).expect("a layout");
+        assert_ne!(first.size, other.size, "another description, its own layout");
+        let linear = desc(512, texture::Swizzle::LINEAR);
+        assert_eq!(*cached_layout(&linear).unwrap(), texture::Texture::new(&linear).unwrap());
+        // A description the library refuses is kept as refused.
+        let bad = texture::TextureDesc { format: 0, ..a };
+        assert!(cached_layout(&bad).is_none() && cached_layout(&bad).is_none());
+    }
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+/// Kept by its description ([`cached_layout`]).
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,7 +237,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    cached_layout(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -190,7 +247,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -1265,6 +1321,8 @@ pub(crate) struct HostTexture {
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
+    /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
+    pooled: bool,
     /// The bytes the host gives it.
     bytes: u64,
     /// The host texture's resource flags, as made (a description never
@@ -2126,6 +2184,7 @@ impl HostTexture {
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
+            pooled: crate::poolheap::pooled(&texture),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2163,6 +2222,12 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// The layout each of its subresources has after the lists submitted

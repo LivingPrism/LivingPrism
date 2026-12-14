@@ -568,6 +568,8 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's depth-only mesh variant (`Shader::mesh_depth_translated`).
+    pub(crate) depth_only: bool,
     /// The stage runs its program's unreplaced translation (`Shader::unreplaced_translated`)
     /// because a 6-vertex zero-GS rectangle replacement was ineligible for this pipeline.
     pub(crate) unreplaced: bool,
@@ -725,6 +727,8 @@ impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
             self.shader.quad_translated()
+        } else if self.depth_only {
+            self.shader.mesh_depth_translated()
         } else if self.unreplaced {
             self.shader.unreplaced_translated()
         } else {
@@ -732,6 +736,19 @@ impl Stage {
         }
         .expect("host pipelines are made from translated shaders")
     }
+}
+
+/// Whether a graphics pipeline should select [`larp_shader::emit::TranslateVariant::MeshDepthOnly`]
+/// for its mesh stage: strictly requires a mesh shader, no pixel shader, no synthetic
+/// quad-mask pixel stage, and an unreplaced mesh translation.
+#[inline]
+fn should_use_mesh_depth_only(
+    has_mesh: bool,
+    has_pixel: bool,
+    has_quad_stage: bool,
+    mesh_replaced: bool,
+) -> bool {
+    has_mesh && !has_pixel && !has_quad_stage && !mesh_replaced
 }
 
 pub(crate) struct HostPipeline {
@@ -856,41 +873,65 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        // Depth-only / shadow-only mesh pipeline (no pixel stage, no synthetic
+        // quad pixel stage, and mesh shader is not replaced): strip non-system
+        // vertex/primitive attributes when the depth-only variant translates.
+        let mesh_depth_only = mesh.is_some_and(|ms| {
+            ms.translated().is_some_and(|t| {
+                should_use_mesh_depth_only(true, find("pixel").is_some(), quad_stage.is_some(), t.replaced)
+            }) && ms.mesh_depth_translated().is_some()
+        });
+        use larp_shader::emit::TranslateVariant;
+        // Each stage, and its translation variant (Normal, QuadMasked, or MeshDepthOnly).
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, TranslateVariant::Normal)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (
+                    ms,
+                    D3D12_SHADER_VISIBILITY_MESH,
+                    if mesh_depth_only {
+                        TranslateVariant::MeshDepthOnly
+                    } else {
+                        TranslateVariant::Normal
+                    },
+                ),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, TranslateVariant::Normal),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            let ps_variant = if quad {
+                TranslateVariant::QuadMasked
+            } else {
+                TranslateVariant::Normal
+            };
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, ps_variant)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, TranslateVariant::Normal)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, unreplaced: bool) -> Option<&Translated> {
-            if quad {
-                s.quad_translated()
-            } else if unreplaced {
+        fn translation(s: &Shader, variant: TranslateVariant, unreplaced: bool) -> Option<&Translated> {
+            if unreplaced {
                 s.unreplaced_translated()
             } else {
-                s.translated()
+                match variant {
+                    TranslateVariant::Normal => s.translated(),
+                    TranslateVariant::QuadMasked => s.quad_translated(),
+                    TranslateVariant::MeshDepthOnly => s.mesh_depth_translated(),
+                }
             }
         }
         let mut dxils: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(stages.len());
-        for &(s, _, quad) in &stages {
-            translation(s, quad, false)?;
-            dxils.push(Some(s.dxil_bytes(quad, false)?));
+        for &(s, _, variant) in &stages {
+            translation(s, variant, false)?;
+            dxils.push(Some(s.dxil_bytes(variant, false)?));
         }
         let rect_plan = if compute.is_none() && mesh.is_none() {
             match stages.first() {
-                Some(&(vs_shader, _, vs_quad)) => {
-                    let vs_t = translation(vs_shader, vs_quad, false)?;
+                Some(&(vs_shader, _, vs_variant)) => {
+                    let vs_t = translation(vs_shader, vs_variant, false)?;
                     let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
                     resolve_zero_gs_rect_plan(
                         g.map(|g| g.topology.0),
@@ -917,7 +958,7 @@ impl HostPipeline {
                     shaders,
                 );
             }
-            dxils[0] = Some(vs_shader.dxil_bytes(false, true)?);
+            dxils[0] = Some(vs_shader.dxil_bytes(TranslateVariant::Normal, true)?);
             tracing::debug!(
                 ?shaders,
                 topology = g.map(|g| g.topology.0),
@@ -946,17 +987,17 @@ impl HostPipeline {
             let wanted = stages
                 .iter()
                 .enumerate()
-                .map(|(k, &(shader, visibility, quad))| {
-                    Some((translation(shader, quad, k == 0 && vs_unreplaced)?.host.user_data_dwords(), visibility))
+                .map(|(k, &(shader, visibility, variant))| {
+                    Some((translation(shader, variant, k == 0 && vs_unreplaced)?.host.user_data_dwords(), visibility))
                 })
                 .collect::<Option<Vec<_>>>()?;
             hoist_user_data(&mut params, &wanted)
         } else {
             vec![None; stages.len()]
         };
-        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
+        for (k, &(shader, visibility, variant)) in stages.iter().enumerate() {
             let unreplaced = k == 0 && vs_unreplaced;
-            let translated = translation(shader, quad, unreplaced)?;
+            let translated = translation(shader, variant, unreplaced)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -967,7 +1008,8 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-                quad,
+                quad: variant == TranslateVariant::QuadMasked,
+                depth_only: variant == TranslateVariant::MeshDepthOnly,
                 unreplaced,
                 plan: Plan::of(translated),
             };
@@ -2231,5 +2273,14 @@ mod quad_mask_tests {
             resolve_zero_gs_rect_plan(Some(RECTANGLES), "0000000000000000", true, &vs_tile, Some(&ps_uv)),
             ZeroGsRectPlan::Standard
         );
+    }
+
+    #[test]
+    fn mesh_depth_only_gate_requires_unreplaced_mesh_without_pixel_or_quad_stage() {
+        assert!(should_use_mesh_depth_only(true, false, false, false));
+        assert!(!should_use_mesh_depth_only(false, false, false, false), "non-mesh stage");
+        assert!(!should_use_mesh_depth_only(true, true, false, false), "pipeline has pixel stage");
+        assert!(!should_use_mesh_depth_only(true, false, true, false), "pipeline has synthetic quad stage");
+        assert!(!should_use_mesh_depth_only(true, false, false, true), "mesh shader is replaced");
     }
 }

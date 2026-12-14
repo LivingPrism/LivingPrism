@@ -38,15 +38,17 @@
 //!
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
-//! (`crate::texevents::freed_held`), and buffer and other non-registry slots
-//! likewise keep their host descriptor, kept resource, and stride entry while
-//! waiting (`waits`), for the lists above, which may run up to the push. Just
-//! before the push [`send`] ends both holds, and the host slot is made from
-//! its record, null (`crate::texevents::slot_returning`,
-//! `crate::descriptor::view_slot_returning`): after the push the pool may give
-//! the slot to a view on any thread at once, and that view's making must find
-//! the hold over. So no record is ever written in a slot whose hold stands,
-//! and one clock, this module's, ends both.
+//! (`crate::texevents::freed_held`), a slot freed while it held a buffer view
+//! keeps that view and its stride (`crate::descriptor::view_slot_freeing`),
+//! and non-registry texture object slots keep their host descriptor and kept
+//! resource (`waits`), for the lists above, which may run up to the push. Just
+//! before the push [`send`] ends those holds: any slot still keeping a host
+//! resource, made descriptor, or buffer registration is made from its record,
+//! null, and a buffer view slot is queued for the next pass
+//! (`crate::texevents::slot_returning`, `crate::descriptor::view_slot_returning`).
+//! After the push the pool may give the slot to a view on any thread at once,
+//! and that view's making must find the hold over. So no record is ever written
+//! in a slot whose hold stands, and one clock, this module's, ends both.
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
@@ -174,8 +176,9 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` and [`waits`] keep them
-/// until [`send`]), and of buffer views (expected 0: [`waits`] keeps freed
-/// buffer slots intact while in-flight lists may still read them).
+/// until [`send`]), and of buffer views (expected 0: `HostHeap::buffer_slot_freeing`
+/// and [`waits`] keep freed buffer slots and their strides intact while
+/// in-flight lists may still read them).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
@@ -420,7 +423,7 @@ pub(crate) fn line(frames: f64) {
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
                  on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
-                 {:.2}; now {waiting} wait, the most since the start {}",
+                 {:.2} (expected 0); now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },

@@ -33,7 +33,22 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
+const MAX_IDLE_ARENAS: usize = 4;
+/// Default idle retention window for spare upload arenas (5 s, keeping `GPU_UPLOAD`
+/// VRAM arenas from staying pinned across idle stretches; `LARP_STAGING_IDLE_MS` overrides).
 const IDLE_MS: u64 = 5_000;
+
+fn parse_idle_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(1_000, 600_000))
+        .unwrap_or(IDLE_MS)
+}
+
+fn idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_idle_ms(std::env::var("LARP_STAGING_IDLE_MS").ok().as_deref()))
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -71,9 +86,47 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn expired_with(&mut self, finished: u64, now: u64, limit_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= limit_ms
     }
+
+    #[cfg(test)]
+    fn expired(&mut self, finished: u64, now: u64) -> bool {
+        self.expired_with(finished, now, idle_ms())
+    }
+}
+
+/// Picks indices of spare arenas to release: first every expired spare, then
+/// the oldest-idle reusable spares beyond [`MAX_IDLE_ARENAS`]. Never touches
+/// `current` or non-reusable in-flight arenas.
+fn trim_spare_indices<'a>(
+    usages: impl IntoIterator<Item = (usize, Option<&'a mut Usage>)>,
+    current: Option<usize>,
+    finished: u64,
+    now: u64,
+    limit_ms: u64,
+) -> Vec<usize> {
+    let mut release = Vec::new();
+    let mut kept_idle: Vec<(u64, usize)> = Vec::new();
+    for (i, slot) in usages {
+        if Some(i) == current {
+            continue;
+        }
+        let Some(usage) = slot else {
+            continue;
+        };
+        if usage.expired_with(finished, now, limit_ms) {
+            release.push(i);
+        } else if usage.reusable(finished) {
+            kept_idle.push((usage.idle_since.unwrap_or(now), i));
+        }
+    }
+    if kept_idle.len() > MAX_IDLE_ARENAS {
+        kept_idle.sort_unstable();
+        let excess = kept_idle.len() - MAX_IDLE_ARENAS;
+        release.extend(kept_idle.into_iter().take(excess).map(|(_, i)| i));
+    }
+    release
 }
 
 /// A user's arenas.
@@ -200,14 +253,21 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas no upload has used for a while, and caps remaining
+    /// idle spare arenas to [`MAX_IDLE_ARENAS`]. Keep the current arena ready
+    /// for the next cut. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+        let to_release = trim_spare_indices(
+            self.arenas.iter_mut().enumerate().map(|(i, slot)| (i, slot.as_mut().map(|a| &mut a.usage))),
+            self.current,
+            finished,
+            now,
+            idle_ms(),
+        );
+        let mut released = Vec::with_capacity(to_release.len());
+        for i in to_release {
+            if let Some(arena) = self.arenas[i].take() {
+                released.push(arena.buffer);
             }
         }
         released
@@ -303,16 +363,57 @@ mod tests {
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
+        let limit = idle_ms();
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
+        assert!(!usage.expired(12, limit));
         usage.waiting = 0;
         usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
-        let idle_since = 3 * IDLE_MS;
+        assert!(!usage.expired(13, 2 * limit));
+        let idle_since = 3 * limit;
         assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(14, idle_since + limit - 1));
+        assert!(usage.expired(14, idle_since + limit));
+    }
+
+    #[test]
+    fn parse_idle_ms_defaults_to_5s_and_clamps() {
+        assert_eq!(IDLE_MS, 5_000);
+        assert_eq!(parse_idle_ms(None), 5_000);
+        assert_eq!(parse_idle_ms(Some("")), 5_000);
+        assert_eq!(parse_idle_ms(Some("bogus")), 5_000);
+        assert_eq!(parse_idle_ms(Some("0")), 1_000);
+        assert_eq!(parse_idle_ms(Some("500")), 1_000);
+        assert_eq!(parse_idle_ms(Some("5000")), 5_000);
+        assert_eq!(parse_idle_ms(Some(" 60000 ")), 60_000);
+        assert_eq!(parse_idle_ms(Some("9999999")), 600_000);
+    }
+
+    #[test]
+    fn trim_caps_idle_spare_arenas_at_max_idle_arenas_preserving_current_and_inflight() {
+        // 0: current (never released even if reusable)
+        // 1..=6: 6 reusable spares with staggered idle_since (not yet expired at now = 4_000)
+        // 7: in-flight spare (sent_in > finished, never released)
+        let mut slots = [
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(0) }),
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(3_000) }),
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(1_000) }),
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(3_500) }),
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(2_000) }),
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(2_500) }),
+            Some(Usage { waiting: 0, sent_in: 1, idle_since: Some(3_800) }),
+            Some(Usage { waiting: 0, sent_in: 99, idle_since: None }),
+        ];
+        let mut released = trim_spare_indices(
+            slots.iter_mut().enumerate().map(|(i, s)| (i, s.as_mut())),
+            Some(0),
+            10,
+            4_000,
+            IDLE_MS,
+        );
+        released.sort_unstable();
+        // 6 reusable spares -> 2 oldest-idle (index 2 @ 1000, index 4 @ 2000) evicted, leaving MAX_IDLE_ARENAS (4).
+        assert_eq!(released, vec![2, 4]);
     }
 
     #[test]

@@ -186,6 +186,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_TRACE_MS",
+    "LARP_REFUSAL_PARK",
+    "LARP_TEXEVENT_THREADS",
+    "LARP_STAGING_IDLE_MS",
+    "LARP_RT_DEFER_UNMAP",
+    "LARP_SWEEP_STALE_KEPT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];
@@ -607,12 +612,25 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    let heap_nonuniform = larp_shader::emit::heap_nonuniform_cache_key();
+    translation_settings_with(
+        larp_shader::emit::host_float_bits(),
+        heap_nonuniform.as_deref(),
+    )
 }
 
 /// [`translation_settings`], with the host's float bits given so a test can
 /// prove they change the identity.
+#[cfg(test)]
 fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+    let heap_nonuniform = larp_shader::emit::heap_nonuniform_cache_key();
+    translation_settings_with(float_bits, heap_nonuniform.as_deref())
+}
+
+/// [`translation_settings`], parameterized by float bits and effective
+/// `LARP_HEAP_NONUNIFORM` cache key (`None` on RDNA 3/3.5/4, NVIDIA, and Intel
+/// when unset so existing warm-manifest hashes stay byte-for-byte identical).
+fn translation_settings_with(float_bits: u32, heap_nonuniform: Option<&str>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -667,6 +685,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
             }
         }
     }
+    crate::shader_cache::feed_heap_nonuniform_key(&mut hash, heap_nonuniform);
     *hash.finalize().as_bytes()
 }
 
@@ -1118,5 +1137,48 @@ mod tests {
                 "{var} must not affect warm-manifest-v1.bin identity"
             );
         }
+    }
+
+    #[test]
+    fn wave4a_runtime_knobs_do_not_change_manifest_identity() {
+        for var in [
+            "LARP_REFUSAL_PARK",
+            "LARP_TEXEVENT_THREADS",
+            "LARP_STAGING_IDLE_MS",
+            "LARP_DSTORAGE_STAGING_MB",
+            "LARP_RT_DEFER_UNMAP",
+            "LARP_SWEEP_STALE_KEPT",
+        ] {
+            assert!(
+                RUNTIME_ONLY.contains(&var),
+                "{var} must be listed in RUNTIME_ONLY"
+            );
+            assert!(
+                !affects_blobs(OsStr::new(var)),
+                "{var} must not affect warm-manifest-v1.bin identity"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_nonuniform_preserves_rdna4_and_nvidia_manifest_when_unset_and_changes_when_active() {
+        let base = translation_settings_with(0, None);
+        // When `LARP_HEAP_NONUNIFORM` is unset on non-RDNA2 hosts (RDNA 3/3.5/4,
+        // NVIDIA, Intel), `heap_nonuniform_cache_key()` returns `None` and the
+        // manifest translation hash stays unchanged.
+        assert_eq!(translation_settings_with(0, None), base);
+        if std::env::var_os("LARP_HEAP_NONUNIFORM").is_none() && !larp_shader::emit::host_is_amd_rdna2() {
+            assert_eq!(larp_shader::emit::heap_nonuniform_cache_key(), None);
+            assert_eq!(translation_settings_for(0), base);
+        }
+        // Active RDNA 2 default or explicit override perturbs the manifest hash.
+        let rdna2 = translation_settings_with(0, Some("3e28ebd6128bd351"));
+        let override_list = translation_settings_with(0, Some("3e28ebd6128bd351,3e7c51f5a390d0f0"));
+        assert_ne!(rdna2, base, "active RDNA 2 non-uniform key must change manifest identity");
+        assert_ne!(override_list, rdna2, "distinct non-uniform override lists must change manifest identity");
+        assert!(
+            affects_blobs(OsStr::new("LARP_HEAP_NONUNIFORM")),
+            "explicit LARP_HEAP_NONUNIFORM env override must also affect blob_env"
+        );
     }
 }

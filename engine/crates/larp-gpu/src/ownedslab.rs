@@ -137,6 +137,15 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// What a placement gave: the heap, offset, and lifetime guard (`None`: commit
+/// on its own), plus any replaced heap to drop after unlocking `SLABS` so an
+/// `ID3D12Heap` release never blocks other placements
+/// (ported from `larpcity/larp` #6276 / `VictoryX-dev/Revive` #110, GPL-3.0-or-later).
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
@@ -146,6 +155,7 @@ impl<H: Clone> Slabs<H> {
         self.place_with(size, true, HEAP, SLACK, make)
     }
 
+    #[cfg(test)]
     fn place_with(
         &mut self,
         size: u64,
@@ -154,8 +164,20 @@ impl<H: Clone> Slabs<H> {
         slack: u64,
         make: impl FnOnce() -> Option<H>,
     ) -> Option<(H, u64, Placed)> {
+        self.place_with_gone(size, allow_grow, heap_size, slack, make).placed
+    }
+
+    fn place_with_gone(
+        &mut self,
+        size: u64,
+        allow_grow: bool,
+        heap_size: u64,
+        slack: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -168,15 +190,17 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            out.placed = Some((n.heap.clone(), at, placed));
+            return out;
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. Its book
+        // goes now (an atomic); the heap is dropped by the caller after unlock.
+        out.gone = self.now.take().map(|n| n.heap);
         if !allow_grow || !may_grow_with_slack(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_size, slack) {
-            return None;
+            return out;
         }
-        let heap = make()?;
-        let (at, end) = fit_in(0, bytes, heap_size)?;
+        let Some((at, end)) = fit_in(0, bytes, heap_size) else { return out };
+        let Some(heap) = make() else { return out };
         counts.kept.fetch_add(heap_size, Relaxed);
         let book = Arc::new(Book { counts, heap: heap_size });
         counts.live.fetch_add(bytes, Relaxed);
@@ -190,7 +214,8 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        out.placed = Some((heap, at, placed));
+        out
     }
 }
 
@@ -211,10 +236,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let allow_grow = !(tight && crate::cardmem::figures().is_some_and(|f| f.used >= f.target()));
     let heap = heap_bytes(uma);
     let slack = slack_bytes(uma, tight);
-    SLABS
+    let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, allow_grow, heap, slack, || make(heap))
+        .place_with_gone(size, allow_grow, heap, slack, || make(heap));
+    // Drop any replaced ID3D12Heap outside SLABS so driver release never stalls placements.
+    drop(p.gone);
+    p.placed
 }
 
 /// `LARP_OWNED_SLAB=0` (or `off`/`false`/`no`): every such copy committed
@@ -409,5 +437,45 @@ mod tests {
         assert_eq!((heap_bytes(false), slack_bytes(false, true)), (16 << 20, 16 << 20));
         assert!(LARGEST <= heap_bytes(true) / 4);
         assert!(LARGEST <= heap_bytes(false) / 16);
+    }
+
+    #[test]
+    fn replaced_heap_is_returned_for_off_lock_drop() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+
+        #[derive(Clone)]
+        struct GuardHeap(#[allow(dead_code)] Arc<DropSignal>);
+
+        let c = counts();
+        let mut slabs = Slabs::<GuardHeap> { counts: c, now: None };
+        let dropped_first = Arc::new(AtomicBool::new(false));
+        let first_heap = GuardHeap(Arc::new(DropSignal(dropped_first.clone())));
+        let p1 = slabs.place_with_gone(LARGEST, true, LARGEST, SLACK, || Some(first_heap));
+        assert!(p1.gone.is_none());
+        // Drop the caller's placement so only `slabs.now` holds `first_heap`.
+        drop(p1.placed);
+        assert!(!dropped_first.load(Relaxed));
+
+        // Next placement rolls over to a new heap and returns `first_heap` in `gone`
+        // without dropping it inside `place_with_gone`.
+        let dropped_second = Arc::new(AtomicBool::new(false));
+        let p2 = slabs.place_with_gone(LARGEST, true, LARGEST, SLACK, || {
+            Some(GuardHeap(Arc::new(DropSignal(dropped_second.clone()))))
+        });
+        assert!(p2.placed.is_some());
+        assert!(p2.gone.is_some());
+        assert!(
+            !dropped_first.load(Relaxed),
+            "replaced heap must stay alive until caller drops `gone` outside the lock"
+        );
+        drop(p2.gone);
+        assert!(dropped_first.load(Relaxed));
     }
 }

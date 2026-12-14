@@ -303,7 +303,12 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 /// dual-heap replacements from Project-Kovak and moved to `NVIDIA_RETIRED_GRAPHICS`
 /// so AMD RDNA 2/3/3.5/4 and Intel get the full speedup while NVIDIA stays on the
 /// `#2811` `USER_ZERO`-protected translator.)
-const RETIRED: &[(&str, &str)] = &[];
+const RETIRED: &[(&str, &str)] = &[
+    // Broken `volumetric_froxel_march.hlsli` local-light march produces bright
+    // white/pink 16x16 blocks in Nightclub fog across all GPU vendors
+    // (VODKA v0.6.1 `a3afc7a9`, #663/#675).
+    ("6697dff15287e544", "compute"),
+];
 
 /// Non-`USER_ZERO` hand-written graphics-stage replacement shaders retired ONLY
 /// on NVIDIA GPUs (their constant-row cbuffer reads bypass the `#2811` NVIDIA
@@ -1745,6 +1750,11 @@ mod env_tests {
     #[test]
     fn retired_shaders_skip_on_all_vendors_and_nvidia_only_stays_scoped() {
         use super::{NVIDIA_RETIRED_GRAPHICS, RETIRED, retired_for_vendor, retired_globally};
+        assert!(RETIRED.contains(&("6697dff15287e544", "compute")));
+        assert!(retired_for_vendor("6697dff15287e544", "compute", false));
+        assert!(retired_for_vendor("6697dff15287e544", "compute", true));
+        assert!(!retired_for_vendor("6697dff15287e544", "pixel", false));
+        assert!(!retired_for_vendor("6697dff15287e544", "pixel", true));
         for &(hash, stage) in RETIRED {
             assert!(retired_globally(hash, stage), "{hash}.{stage} must be globally retired");
             assert!(retired_for_vendor(hash, stage, true), "{hash}.{stage} must retire on NVIDIA");
