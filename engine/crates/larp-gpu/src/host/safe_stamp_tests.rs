@@ -463,6 +463,7 @@ mod mock_host {
                 tiles_fence: new_mock_fence(None),
                 tiles_sent: AtomicU64::new(0),
                 tiles_waited: AtomicU64::new(0),
+                pool_tiles_sent: AtomicU64::new(0),
                 event,
                 rtv_size: 32,
                 messages: None,
