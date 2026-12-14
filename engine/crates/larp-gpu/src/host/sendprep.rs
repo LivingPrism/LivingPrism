@@ -24,8 +24,26 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
-/// A call below this weight (steps and 64 KiB units of bytes) is not split.
+/// Baseline weight threshold (steps and 64 KiB units of bytes) on >12T CPUs.
+#[cfg_attr(not(test), allow(dead_code))]
 const MIN_WEIGHT: u64 = 256;
+
+fn default_min_weight(frame_threads: usize) -> u64 {
+    if frame_threads <= 12 { 512 } else { MIN_WEIGHT }
+}
+
+/// A call below this weight (steps and 64 KiB units of bytes) is not split.
+/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
+/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+fn min_weight() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| default_min_weight(crate::host::effective_frame_threads()))
+    })
+}
 
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
@@ -48,7 +66,7 @@ fn mode() -> u8 {
             tracing::info!(
                 mode = name(m),
                 parts = parts(),
-                min_weight = MIN_WEIGHT,
+                min_weight = min_weight(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -76,14 +94,21 @@ fn name(m: u8) -> &'static str {
     }
 }
 
+fn default_parts(frame_threads: usize) -> usize {
+    if frame_threads <= 12 { 2 } else { 3 }
+}
+
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
+/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
+/// still overlapping GPU work) and 3 on >12T CPUs.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
+        let default = default_parts(crate::host::effective_frame_threads());
         std::env::var("LARP_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3usize)
+            .unwrap_or(default)
             .clamp(2, 3)
     })
 }
@@ -316,14 +341,19 @@ fn plan(lists: &[This]) -> Plan {
             })
             .collect()
     };
-    let bounds = cut_bounds(&sums, parts());
+    let bounds = cut_bounds_with(&sums, parts(), min_weight());
     Plan { bounds, hosts: counts, summaries: sums }
 }
 
+#[cfg(test)]
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
+    cut_bounds_with(sums, groups, MIN_WEIGHT)
+}
+
+fn cut_bounds_with(sums: &[Summary], groups: usize, min_weight: u64) -> Vec<usize> {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < min_weight {
         add(SMALL, 1);
         return vec![0, n];
     }
@@ -784,6 +814,16 @@ mod tests {
         assert!(!should_skip_cooldown(), "must re-probe after cooldown expires");
         record_plan_outcome(true);
         assert!(!should_skip_cooldown());
+    }
+
+    #[test]
+    fn defaults_scale_for_small_vs_large_effective_frame_threads() {
+        assert_eq!(default_min_weight(8), 512);
+        assert_eq!(default_min_weight(12), 512);
+        assert_eq!(default_min_weight(16), 256);
+        assert_eq!(default_parts(8), 2);
+        assert_eq!(default_parts(12), 2);
+        assert_eq!(default_parts(16), 3);
     }
 }
 

@@ -592,6 +592,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(super) fn basename(&self) -> Option<&str> {
+        self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -1552,5 +1556,14 @@ mod tests {
         assert!(wanted2.fetch_into_from(&store, loc2, &mut untouched).is_none());
         assert!(untouched.iter().all(|&b| b == 0x5A), "corrupt header must not read payload into out");
         assert!(wanted2.find_in(&store).is_none(), "corrupt header entry evicted from index");
+    }
+
+    #[test]
+    fn file_id_basename_extracts_final_component() {
+        assert_eq!(fake_file("G:\\data\\x64\\levels.rpf").basename(), Some("levels.rpf"));
+        assert_eq!(fake_file("/mnt/game/update.rpf").basename(), Some("update.rpf"));
+        assert_eq!(fake_file("single.rpf").basename(), Some("single.rpf"));
+        assert_eq!(fake_file("G:\\trailing\\").basename(), None);
+        assert_eq!(fake_file("").basename(), None);
     }
 }

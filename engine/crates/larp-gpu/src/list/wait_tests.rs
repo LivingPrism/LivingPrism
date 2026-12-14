@@ -229,9 +229,10 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
-#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
+#[ignore = "requires LARP_DEFER_LISTS=0 and a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
     let host = host().expect("a D3D12 device with enhanced barriers");
+    assert!(!super::thin::on(), "set LARP_DEFER_LISTS=0 for direct host-list recording");
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
     assert_eq!(

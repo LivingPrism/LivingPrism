@@ -972,7 +972,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
-    let key = title_list as usize;
+    // (The list the submission will name: with calls written down, not the
+    // title's, `crate::list::thin`.)
+    let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);
@@ -995,8 +997,12 @@ pub(crate) fn discard_recording(list: This) {
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
+    let key = crate::list::submitted_as(list) as usize;
     let mut pending = held(&PENDING);
-    let _ = take_pending(&mut pending, list as usize);
+    let _ = take_pending(&mut pending, key);
+    if key != list as usize {
+        let _ = take_pending(&mut pending, list as usize);
+    }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
@@ -1009,7 +1015,8 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+        let key = crate::list::submitted_as(list) as usize;
+        if let Some(mut inputs) = take_pending(&mut pending, key) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -1026,6 +1033,32 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+#[cfg(test)]
+#[test]
+fn submitted_as_maps_front_list_to_back_list_key_consistently() {
+    crate::list::with_test_front_and_back(|front, back| {
+        assert_ne!(front, back);
+        let dispatch_key = crate::list::submitted_as(front) as usize;
+        let submit_key = crate::list::submitted_as(back) as usize;
+        assert_eq!(dispatch_key, back as usize);
+        assert_eq!(submit_key, back as usize);
+
+        // Pending entry inserted from a front-list upscaler dispatch is found
+        // when the queue submits the translated back list.
+        let mut pending = vec![(dispatch_key, "frame-gen inputs")];
+        assert_eq!(take_pending(&mut pending, submit_key), Some("frame-gen inputs"));
+        assert!(pending.is_empty());
+
+        // Discarding via either the front or back pointer clears the same key.
+        let mut pending = vec![(dispatch_key, "unsubmitted inputs")];
+        assert_eq!(
+            take_pending(&mut pending, crate::list::submitted_as(front) as usize),
+            Some("unsubmitted inputs")
+        );
+        assert!(pending.is_empty());
+    });
 }
 
 type M4 = [[f64; 4]; 4];

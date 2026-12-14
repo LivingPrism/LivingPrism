@@ -1489,11 +1489,19 @@ pub(crate) fn sanitize_compute_texture(t: Texture) -> Texture {
             access[i] = ACCESS_NO_ACCESS;
             continue;
         }
-        let (s, mut a) = compute_sync_access(t.sync[i], t.access[i]);
+        let (mut s, mut a) = compute_sync_access(t.sync[i], t.access[i]);
         if a != ACCESS_COMMON && a != ACCESS_NO_ACCESS {
             let allowed = compute_layout_allowed_access(layouts[i]);
             if a & !allowed != 0 {
-                a = ACCESS_COMMON;
+                let kept = a & allowed;
+                if kept != 0 {
+                    a = kept;
+                } else if matches!(layouts[i], LAYOUT_COMMON | 24) {
+                    a = ACCESS_COMMON;
+                } else {
+                    s = SYNC_NONE;
+                    a = ACCESS_NO_ACCESS;
+                }
             }
         }
         sync[i] = s;
@@ -2573,5 +2581,65 @@ mod tests {
         assert_eq!(srv_guard_sync_access(LAYOUT_COPY_DEST), Some((SYNC_COPY, ACCESS_COPY_DEST)));
         assert_eq!(srv_guard_sync_access(LAYOUT_DIRECT_COPY_DEST), Some((SYNC_COPY, ACCESS_COPY_DEST)));
         assert_eq!(srv_guard_sync_access(LAYOUT_RESOLVE_DEST), Some((SYNC_RESOLVE, ACCESS_RESOLVE_DEST)));
+    }
+
+    #[test]
+    fn compute_texture_sanitizer_forbids_access_common_on_non_common_layouts() {
+        // #206: Disallowed access on any non-COMMON layout must convert to
+        // SYNC_NONE + ACCESS_NO_ACCESS rather than emitting illegal ACCESS_COMMON.
+        for (layout, disallowed) in [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS),
+            (27 /* COMPUTE_QUEUE_SHADER_RESOURCE */, ACCESS_UNORDERED_ACCESS),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE),
+            (26 /* COMPUTE_QUEUE_UNORDERED_ACCESS */, ACCESS_COPY_DEST),
+            (LAYOUT_GENERIC_READ, ACCESS_UNORDERED_ACCESS),
+            (25 /* COMPUTE_QUEUE_GENERIC_READ */, ACCESS_COPY_DEST),
+            (LAYOUT_COPY_SOURCE, ACCESS_COPY_DEST),
+            (28 /* COMPUTE_QUEUE_COPY_SOURCE */, ACCESS_SHADER_RESOURCE),
+            (LAYOUT_COPY_DEST, ACCESS_SHADER_RESOURCE),
+            (29 /* COMPUTE_QUEUE_COPY_DEST */, ACCESS_UNORDERED_ACCESS),
+        ] {
+            let tex = sanitize_compute_texture(Texture {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [disallowed, disallowed],
+                layout: [layout, layout],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            });
+            assert_eq!(tex.layout, [layout, layout], "layout {layout}");
+            assert_eq!(tex.sync, [SYNC_NONE, SYNC_NONE], "layout {layout}");
+            assert_eq!(tex.access, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS], "layout {layout}");
+        }
+
+        // Mixed allowed + disallowed bits preserve the allowed subset instead
+        // of collapsing to ACCESS_COMMON or NO_ACCESS.
+        for layout in [LAYOUT_SHADER_RESOURCE, 27] {
+            let tex = sanitize_compute_texture(Texture {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST],
+                layout: [layout, layout],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            });
+            assert_eq!(tex.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+            assert_eq!(tex.access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
+        }
+
+        // COMMON layouts (LAYOUT_COMMON and COMPUTE_QUEUE_COMMON=24) still fall
+        // back to ACCESS_COMMON when no texture access bits survive.
+        for layout in [LAYOUT_COMMON, 24] {
+            let tex = sanitize_compute_texture(Texture {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_CONSTANT_BUFFER, ACCESS_CONSTANT_BUFFER],
+                layout: [layout, layout],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            });
+            assert_eq!(tex.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+            assert_eq!(tex.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        }
     }
 }

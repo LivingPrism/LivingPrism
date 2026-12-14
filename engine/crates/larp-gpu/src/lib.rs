@@ -79,6 +79,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub mod descriptor;
+mod detile_gpu;
 pub mod device;
 mod draw;
 mod drivercache;
@@ -111,6 +112,7 @@ pub mod query;
 pub mod queue;
 pub mod queues;
 mod record_stats;
+mod refill;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -154,8 +156,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_present_tick, on_presenter_message, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter,
+    on_background_thread, on_every_report, on_failure, on_frame_thread, on_present_tick,
+    on_presenter_message, on_report, set_borderless, set_frame_threads,
 };
 pub use loading_screen::set_loading_screen_active;
 pub use output_mode::{set_default_present_cap, set_present_size};

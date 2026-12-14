@@ -152,6 +152,40 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_HIT_DIRECT",
     "LARP_LOW_MEMORY",
     "LARP_LIST_KEEP_KB",
+    "LARP_COMPILER_GUARD",
+    "LARP_TILES_AFTER_COPIES",
+    "LARP_PARACHUTE_GUARD",
+    "LARP_PATCH_CLZERO",
+    "LARP_CLZERO_STATS",
+    "LARP_SHED_DXIL",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_COMPACT_TEXTURES",
+    "LARP_TEXTURE_ALLOC_INFO_CACHE",
+    "LARP_TEXHEAP_FAST_SEARCH",
+    "LARP_ALIAS_LET_GO",
+    "LARP_RESIDENCY_ALIAS_POOL",
+    "LARP_ASYNC_RESIDENT",
+    "LARP_GPU_DETILE",
+    "LARP_MIPS_READ_POOL",
+    "LARP_UPLOAD_ARENA_SHARED",
+    "LARP_UPLOAD_ARENA_AHEAD",
+    "LARP_HEAP_GROW_ONE",
+    "LARP_UPLOAD_HEAP_RETAIN",
+    "LARP_INFLATE_CACHE_MB",
+    "LARP_INFLATE_STATS",
+    "LARP_AUDIO_ASYNC",
+    "LARP_BG_ECORES",
+    "LARP_TITLE_PRIORITY_MAX",
+    "LARP_PRIORITY_BOOST",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_DEFER_LISTS",
+    "LARP_THIN_THREADS",
+    "LARP_THIN_PRIORITY",
+    "LARP_THIN_CORES",
+    "LARP_THIN_LARGEST_FIRST",
+    "LARP_THIN_EARLY_PRIORITY",
+    "LARP_THIN_TRACE_MS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];
@@ -601,6 +635,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         u8::from(larp_shader::emit::classifier_uint_enabled()),
         u8::from(larp_shader::emit::compute_wave32_enabled()),
         u8::from(larp_shader::emit::w32_barrier_opt()),
+        u8::from(larp_shader::emit::plain_ints_enabled()),
     ]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(larp_shader::emit::amd_wave32_cache_tag().as_bytes());
@@ -802,6 +837,8 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+            "LARP_DEFER_LISTS", "LARP_THIN_THREADS", "LARP_THIN_PRIORITY", "LARP_THIN_CORES",
+            "LARP_THIN_LARGEST_FIRST", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_TRACE_MS",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
@@ -1049,6 +1086,36 @@ mod tests {
             assert!(
                 RUNTIME_ONLY.contains(&var) || RUNTIME_ONLY_PREFIXES.iter().any(|p| var.starts_with(p)),
                 "{var} must be runtime-only so toggling RR never invalidates warm-manifest-v1.bin"
+            );
+        }
+    }
+
+    #[test]
+    fn wave3a_runtime_knobs_do_not_change_manifest_identity() {
+        for var in [
+            "LARP_ASYNC_RESIDENT",
+            "LARP_GPU_DETILE",
+            "LARP_MIPS_READ_POOL",
+            "LARP_UPLOAD_ARENA_SHARED",
+            "LARP_UPLOAD_ARENA_AHEAD",
+            "LARP_HEAP_GROW_ONE",
+            "LARP_UPLOAD_HEAP_RETAIN",
+            "LARP_INFLATE_CACHE_MB",
+            "LARP_INFLATE_STATS",
+            "LARP_AUDIO_ASYNC",
+            "LARP_BG_ECORES",
+            "LARP_TITLE_PRIORITY_MAX",
+            "LARP_PRIORITY_BOOST",
+            "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+            "LARP_SEND_AS_PREPARED_PARTS",
+        ] {
+            assert!(
+                RUNTIME_ONLY.contains(&var),
+                "{var} must be listed in RUNTIME_ONLY"
+            );
+            assert!(
+                !affects_blobs(OsStr::new(var)),
+                "{var} must not affect warm-manifest-v1.bin identity"
             );
         }
     }

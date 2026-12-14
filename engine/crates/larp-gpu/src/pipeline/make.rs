@@ -2143,7 +2143,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -2320,20 +2320,33 @@ pub(super) fn writer_normal_priority() -> bool {
 
 fn wake_workers() {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    AVAILABLE.notify_all();
+    for work in [InWorldWork::Any, InWorldWork::Requested, InWorldWork::Parked] {
+        work.signal().notify_all();
+    }
+}
+
+fn set_worker_phase(flag: &AtomicBool, active: bool) {
+    // Reclassify sleepers under the same lock as the eligibility check and wait
+    // (GPL-3.0-or-later, ported from Project-Kovak / MiniXS #501).
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    flag.store(active, Ordering::Relaxed);
+    for work in [InWorldWork::Any, InWorldWork::Requested, InWorldWork::Parked] {
+        work.signal().notify_all();
+    }
 }
 
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = pending_for_gate();
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
+    set_worker_phase(&AT_PHASES, true);
     while pending_for_gate() > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    set_worker_phase(&AT_PHASES, false);
     PHASES_DONE.store(true, Ordering::Release);
     wake_workers();
+    super::shed_dxil();
     tracing::info!(
         queued_at_its_start = waiting,
         prewarm_mode = ?prewarm_mode(),
@@ -2430,9 +2443,9 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
-                    wake_workers();
+                    set_worker_phase(&HOLD, false);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                    super::shed_dxil();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
                     // made" line: they run past the wall time with workers
@@ -2495,7 +2508,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        set_worker_phase(&HOLD, false);
     }
 }
 
@@ -2769,6 +2782,19 @@ impl Queue {
         Some((p, WorkKind::Queued { essential }))
     }
 
+    /// Pops only draw/dispatch-requested pipelines for in-world overflow workers
+    /// (`InWorldWork::Requested`, MiniXS #501).
+    fn pop_requested(&mut self, worker: usize) -> Option<(Arc<Pending>, WorkKind)> {
+        self.done(worker);
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        self.register_worker_keys(worker, &p);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(worker_id(worker), Ordering::Release);
+        let essential = p.essential_queued.swap(false, Ordering::Relaxed);
+        Some((p, WorkKind::Queued { essential }))
+    }
+
     /// The next Tier-2 `COLD_BG` pipeline for an idle background worker to warm.
     /// Skips stale entries that were promoted to `QUEUED`/`REQUESTED` since push.
     fn pop_cold_bg(&mut self, worker: usize) -> Option<(Arc<Pending>, WorkKind)> {
@@ -2822,7 +2848,75 @@ impl Queue {
     }
 }
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(|| Mutex::new(Queue::new()));
-static AVAILABLE: Condvar = Condvar::new();
+
+// Per-eligibility condvars so `notify_one` never wakes a parked worker that
+// cannot take the queued PSO (GPL-3.0-or-later, ported from Project-Kovak / MiniXS #501).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InWorldWork {
+    Any,
+    Requested,
+    Parked,
+}
+
+impl InWorldWork {
+    fn for_worker(worker: usize, cap: usize, requested_cap: usize, bulk: bool) -> Self {
+        if bulk || worker < cap {
+            Self::Any
+        } else if worker < requested_cap {
+            Self::Requested
+        } else {
+            Self::Parked
+        }
+    }
+
+    fn wake_targets(priority: u8) -> &'static [Self] {
+        if priority == REQUESTED {
+            &[Self::Any, Self::Requested]
+        } else {
+            &[Self::Any]
+        }
+    }
+
+    fn signal(self) -> &'static Condvar {
+        static AVAILABLE: [Condvar; 3] = [const { Condvar::new() }; 3];
+        &AVAILABLE[self as usize]
+    }
+}
+
+/// How many pipeline workers may run concurrently on non-requested PSOs during
+/// active gameplay (`!bulk_compiling()`): `(logical / 6).clamp(1, 3)`
+/// (MiniXS #501 — 2 on 6C/12T, 3 on 18T+), overrideable via
+/// `LARP_IN_WORLD_PIPELINE_WORKERS`.
+fn in_world_worker_cap_for(logical: usize, env_val: Option<&str>) -> usize {
+    let default = (logical / 6).clamp(1, 3);
+    env_val
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.max(1))
+        .unwrap_or(default)
+}
+
+fn in_world_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let env_val = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS").ok();
+        let cap = in_world_worker_cap_for(logical, env_val.as_deref());
+        tracing::info!(
+            in_world_cap = cap,
+            logical,
+            "host pipeline workers: in-world concurrency cap"
+        );
+        cap
+    })
+}
+
+fn in_world_requested_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+    })
+}
 
 /// Enqueues a non-Tier-1 cold graphics permutation for Tier-2 idle background
 /// disk-blob warming (`Smart` mode), isolated from `WAITING`/`ESSENTIAL_WAITING`/`HOLD`.
@@ -2847,7 +2941,7 @@ fn start_cold_bg(p: &Arc<Pending>) {
                 PHASES_DONE.load(Ordering::Relaxed),
             )
         {
-            AVAILABLE.notify_all();
+            InWorldWork::Any.signal().notify_all();
         }
     }
 }
@@ -2883,13 +2977,21 @@ fn start(p: &Arc<Pending>, priority: u8, essential: bool) {
         if delta.new_essential {
             ESSENTIAL_WAITING.fetch_add(1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        for work in InWorldWork::wake_targets(priority) {
+            work.signal().notify_one();
+        }
     }
 }
 
+fn worker_ordinal_for(worker: usize, hold_role: Option<(usize, usize)>) -> usize {
+    hold_role.map_or(worker, |(i, _)| i)
+}
+
 fn next(worker: usize, hold_role: Option<(usize, usize)>) -> Option<(Arc<Pending>, WorkKind)> {
-    let worker_ordinal = hold_role.map_or(worker, |(i, _)| i);
+    let worker_ordinal = worker_ordinal_for(worker, hold_role);
     let can_cold_bg = worker_ordinal < bg_cold_worker_limit();
+    let cap = in_world_worker_cap();
+    let req_cap = in_world_requested_cap();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some((i, steady)) = hold_role
@@ -2898,55 +3000,68 @@ fn next(worker: usize, hold_role: Option<(usize, usize)>) -> Option<(Arc<Pending
             queue.done(worker);
             return None;
         }
-        if let Some(item) = queue.pop_foreground(worker) {
-            return Some(item);
-        }
-        if can_cold_bg && !queue.cold_bg.is_empty() {
-            let fast_pause = !bg_cold_live_gameplay_ready(
-                bulk_compiling(),
-                PHASES_HOOKED.load(Ordering::Relaxed),
-                PHASES_DONE.load(Ordering::Relaxed),
-            ) || IN_WAIT.load(Ordering::Relaxed) > 0
-                || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
-                || super::blobs::queued_writes() >= BG_COLD_MAX_QUEUED_BLOBS;
-            if fast_pause {
-                queue.done(worker);
-                queue = AVAILABLE
-                    .wait_timeout(queue, Duration::from_millis(250))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                continue;
+        let mode = InWorldWork::for_worker(worker_ordinal, cap, req_cap, bulk_compiling());
+        match mode {
+            InWorldWork::Any => {
+                if let Some(item) = queue.pop_foreground(worker) {
+                    return Some(item);
+                }
+                if can_cold_bg && !queue.cold_bg.is_empty() {
+                    let fast_pause = !bg_cold_live_gameplay_ready(
+                        bulk_compiling(),
+                        PHASES_HOOKED.load(Ordering::Relaxed),
+                        PHASES_DONE.load(Ordering::Relaxed),
+                    ) || IN_WAIT.load(Ordering::Relaxed) > 0
+                        || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+                        || super::blobs::queued_writes() >= BG_COLD_MAX_QUEUED_BLOBS;
+                    if fast_pause {
+                        queue.done(worker);
+                        queue = mode
+                            .signal()
+                            .wait_timeout(queue, Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                        continue;
+                    }
+                    // Check OS memory headroom outside QUEUE lock so title draw threads never block.
+                    queue.done(worker);
+                    drop(queue);
+                    let mem_low = avail_memory_headroom().is_some_and(|(commit, phys)| {
+                        commit < BG_COLD_MIN_COMMIT_BYTES || phys < BG_COLD_MIN_PHYS_BYTES
+                    });
+                    queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((i, steady)) = hold_role
+                        && leaves(i, steady, keep_hold_workers())
+                    {
+                        queue.done(worker);
+                        return None;
+                    }
+                    if let Some(item) = queue.pop_foreground(worker) {
+                        return Some(item);
+                    }
+                    if mem_low {
+                        queue = mode
+                            .signal()
+                            .wait_timeout(queue, Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                        continue;
+                    }
+                    if let Some(item) = queue.pop_cold_bg(worker) {
+                        return Some(item);
+                    }
+                    continue;
+                }
             }
-            // Check OS memory headroom outside QUEUE lock so title draw threads never block.
-            queue.done(worker);
-            drop(queue);
-            let mem_low = avail_memory_headroom().is_some_and(|(commit, phys)| {
-                commit < BG_COLD_MIN_COMMIT_BYTES || phys < BG_COLD_MIN_PHYS_BYTES
-            });
-            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((i, steady)) = hold_role
-                && leaves(i, steady, keep_hold_workers())
-            {
-                queue.done(worker);
-                return None;
+            InWorldWork::Requested => {
+                if let Some(item) = queue.pop_requested(worker) {
+                    return Some(item);
+                }
             }
-            if let Some(item) = queue.pop_foreground(worker) {
-                return Some(item);
-            }
-            if mem_low {
-                queue = AVAILABLE
-                    .wait_timeout(queue, Duration::from_millis(250))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                continue;
-            }
-            if let Some(item) = queue.pop_cold_bg(worker) {
-                return Some(item);
-            }
-            continue;
+            InWorldWork::Parked => {}
         }
         queue.done(worker);
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = mode.signal().wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -3096,8 +3211,10 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        guard_start();
+        // Initialize worker counts (and therefore `crate::host::host()` / `host_is_amd()`)
+        // before deciding whether the legacy VEH fallback guard is needed.
         let (steady, while_held) = worker_count();
+        guard_start();
         for i in 0..while_held {
             running |= spawn_worker_slot(Some((i, steady)));
         }
@@ -3368,35 +3485,11 @@ impl Drop for Making<'_> {
     }
 }
 
-/// Starts one pipeline worker. A worker the driver's compiler crashes under
-/// never returns (see [`guard_start`]): `lost` replaces it with one of
-/// these.
-fn spawn_worker() -> bool {
-    spawn_worker_slot(None)
-}
-
 /// Opts this pipeline compile worker thread out of Windows 11 EcoQoS
 /// (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`) so background/Alt-Tab pipeline
 /// compilation never stalls on efficiency cores.
 pub(super) fn opt_out_thread_power_throttling() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
-    };
-    let state = THREAD_POWER_THROTTLING_STATE {
-        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
-    };
-    // SAFETY: plain setting on our own thread; `state` outlives the call.
-    unsafe {
-        let _ = SetThreadInformation(
-            GetCurrentThread(),
-            ThreadPowerThrottling,
-            (&raw const state).cast(),
-            size_of_val(&state) as u32,
-        );
-    }
+    crate::host::disable_thread_power_throttling();
 }
 
 #[repr(C)]
@@ -3499,6 +3592,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             _ => (&spare.0, &spare.1),
         };
         let mut raised: Option<WorkerPriority> = None;
+        let mut bg_ecores: Option<bool> = None;
         loop {
             if let Some((i, steady)) = hold_role
                 && leaves(i, steady, keep_hold_workers())
@@ -3508,7 +3602,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 return;
             }
             if bulk_compiling() {
-                wait_for_commit_headroom(hold_role.map_or(slot, |(i, _)| i));
+                wait_for_commit_headroom(worker_ordinal_for(slot, hold_role));
             }
             let asked = Instant::now();
             let Some((p, work_kind)) = next(slot, hold_role) else {
@@ -3517,17 +3611,24 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             };
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
-            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(WorkerPriority::Normal)) {
+            let boosted_now = boost_on_pop(lock, mark, &p, || set_own_thread_priority(WorkerPriority::Normal));
+            if boosted_now {
                 BOOSTS.fetch_add(1, Ordering::Relaxed);
             }
             // Tier-2 `ColdBg` always runs at `THREAD_PRIORITY_IDLE` (-15);
             // foreground jobs run at normal during bulk compilation (Hold + Phase 2)
             // unless `LARP_PIPELINE_HOLD_PRIORITY=below`, and below normal during live play.
             // Never overwrites a live waiter boost.
+            let bulk = bulk_compiling();
+            let want_ecores = !bulk && !boosted_now;
+            if bg_ecores != Some(want_ecores) {
+                bg_ecores = Some(want_ecores);
+                crate::host::background_thread(want_ecores);
+            }
             let want = match work_kind {
                 WorkKind::ColdBg => WorkerPriority::Idle,
                 WorkKind::Queued { .. } => {
-                    if raised_now(bulk_compiling(), raise_in_hold()) {
+                    if raised_now(bulk, raise_in_hold()) {
                         WorkerPriority::Normal
                     } else {
                         WorkerPriority::BelowNormal
@@ -3544,7 +3645,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // to raise. If the compiler crashes in here this thread never
                 // returns: `lost` accounts for what follows for it. Any Rust
                 // panic is caught so the worker stays alive and wakes waiters.
-                let _compile = Compile::begin(slot, &p, work_kind);
+                let _compile = Compile::begin(slot, &p, work_kind, hold_role);
                 run_make_guarded(&p, worker_id(slot), || p.make());
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -3896,11 +3997,26 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught
-/// (`LARP_COMPILER_GUARD=0`: not).
+fn guard_env_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn guard_on_for(env_enabled: bool, seh_guard_active: bool) -> bool {
+    env_enabled && !seh_guard_active
+}
+
+/// Whether the legacy first-chance VEH compiler guard is active
+/// (`LARP_COMPILER_GUARD=0|off|false|no`: not). Always `false` when the narrow
+/// C SEH guard (`compiler_guard::active()`) handles AMD compiler faults so
+/// first-chance VEH never shadows the C SEH `__except` frame.
 fn guard_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    static ENV_ON: OnceLock<bool> = OnceLock::new();
+    let env_on = *ENV_ON.get_or_init(|| {
+        guard_env_enabled(std::env::var("LARP_COMPILER_GUARD").ok().as_deref())
+    });
+    guard_on_for(env_on, super::host::compiler_guard::active())
 }
 
 /// Worker threads that can be told apart by the guard, over the run.
@@ -3912,9 +4028,34 @@ static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLO
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
-/// What each slot's worker is making (pipeline + its [`WorkKind`] counter family).
-/// Never locked by the handler.
-static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, WorkKind)>>> = Mutex::new(Vec::new());
+/// What each slot's worker is making (pipeline, its [`WorkKind`] counter family,
+/// and its `hold_role` ordinal so a replacement worker preserves its
+/// [`InWorldWork`] eligibility). Never locked by the handler.
+struct ActiveJob {
+    pending: Arc<Pending>,
+    kind: WorkKind,
+    hold_role: Option<(usize, usize)>,
+}
+
+static ACTIVE_JOBS: Mutex<Vec<Option<ActiveJob>>> = Mutex::new(Vec::new());
+
+fn record_active_job(
+    slot: usize,
+    pending: Arc<Pending>,
+    kind: WorkKind,
+    hold_role: Option<(usize, usize)>,
+) {
+    let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if jobs.len() < MAX_SLOTS {
+        jobs.resize_with(MAX_SLOTS, || None);
+    }
+    jobs[slot] = Some(ActiveJob { pending, kind, hold_role });
+}
+
+fn take_active_job(slot: usize) -> Option<ActiveJob> {
+    let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.get_mut(slot).and_then(Option::take)
+}
 
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
@@ -3929,13 +4070,14 @@ struct Compile {
 }
 
 impl Compile {
-    fn begin(slot: usize, p: &Arc<Pending>, kind: WorkKind) -> Compile {
+    fn begin(
+        slot: usize,
+        p: &Arc<Pending>,
+        kind: WorkKind,
+        hold_role: Option<(usize, usize)>,
+    ) -> Compile {
         if slot < MAX_SLOTS && guard_on() {
-            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if jobs.len() < MAX_SLOTS {
-                jobs.resize(MAX_SLOTS, None);
-            }
-            jobs[slot] = Some((p.clone(), kind));
+            record_active_job(slot, p.clone(), kind, hold_role);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -4131,16 +4273,13 @@ fn watch() {
 
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
-    let job = {
-        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.get_mut(slot).and_then(Option::take)
-    };
+    let job = take_active_job(slot);
     // Always release this worker's in-flight shader conflict entries from the
     // queue (acquired when it popped its job), even if it faulted before
     // recording `ACTIVE_JOBS`, so sibling workers are never stuck avoiding a
     // crashed worker's shaders for the rest of the run.
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
-    let Some((p, work_kind)) = job else {
+    let Some(ActiveJob { pending: p, kind: work_kind, hold_role }) = job else {
         return;
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
@@ -4192,7 +4331,7 @@ fn lost(slot: usize) {
              and a pipeline that crashes it in two runs is left out from then on (larp #208; LARP_COMPILER_GUARD=0: \
              not caught)"
         ));
-    } else if !spawn_worker() {
+    } else if !spawn_worker_slot(hold_role) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
@@ -4549,7 +4688,7 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
-    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+    pub(super) fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
@@ -5663,5 +5802,80 @@ mod leave_out_tests {
         for id in [0, 0x164E, 0x731F, 0x73A4, 0x73BF, 0x73DF, 0x73EF, 0x7408, 0x743F, 0x74A1, 0x74FF, 0x7550, 0x7590] {
             assert!(!glass_safe_device(id), "{id:#06x}");
         }
+    }
+
+    #[test]
+    fn in_world_worker_cap_scales_and_parks_excess_workers_outside_bulk() {
+        use super::{InWorldWork, in_world_worker_cap_for};
+        assert_eq!(in_world_worker_cap_for(4, None), 1);
+        assert_eq!(in_world_worker_cap_for(8, None), 1);
+        assert_eq!(in_world_worker_cap_for(12, None), 2);
+        assert_eq!(in_world_worker_cap_for(16, None), 2);
+        assert_eq!(in_world_worker_cap_for(18, None), 3);
+        assert_eq!(in_world_worker_cap_for(32, None), 3);
+        assert_eq!(in_world_worker_cap_for(12, Some("4")), 4);
+        assert_eq!(in_world_worker_cap_for(12, Some("0")), 1);
+        // During bulk startup/Phase 2 every worker runs `Any`.
+        for w in 0..8 {
+            assert_eq!(InWorldWork::for_worker(w, 2, 3, true), InWorldWork::Any);
+        }
+        // In active gameplay: [0..2) Any, [2..3) Requested, [3..) Parked.
+        assert_eq!(InWorldWork::for_worker(0, 2, 3, false), InWorldWork::Any);
+        assert_eq!(InWorldWork::for_worker(1, 2, 3, false), InWorldWork::Any);
+        assert_eq!(InWorldWork::for_worker(2, 2, 3, false), InWorldWork::Requested);
+        assert_eq!(InWorldWork::for_worker(3, 2, 3, false), InWorldWork::Parked);
+        assert_eq!(InWorldWork::for_worker(7, 2, 3, false), InWorldWork::Parked);
+    }
+
+    #[test]
+    fn guard_on_defers_to_c_seh_guard_and_replacement_preserves_hold_role() {
+        use super::{
+            InWorldWork, WorkKind, guard_env_enabled, guard_on, guard_on_for, record_active_job,
+            take_active_job, worker_ordinal_for,
+        };
+        for enabled in [None, Some("1"), Some("on"), Some("TRUE"), Some("yes")] {
+            assert!(guard_env_enabled(enabled));
+        }
+        for disabled in ["0", " off ", "FALSE", "No"] {
+            assert!(!guard_env_enabled(Some(disabled)));
+        }
+        // When the narrow C SEH guard is active, the legacy first-chance VEH must stay off.
+        assert!(!guard_on_for(true, true));
+        assert!(!guard_on_for(false, true));
+        assert!(!guard_on_for(false, false));
+        assert!(guard_on_for(true, false));
+        let expected_live = guard_on_for(
+            guard_env_enabled(std::env::var("LARP_COMPILER_GUARD").ok().as_deref()),
+            super::super::host::compiler_guard::active(),
+        );
+        assert_eq!(guard_on(), expected_live);
+
+        // Replacement worker spawned by `lost()` after a VEH fallback fault receives a
+        // fresh high thread slot, but preserving `hold_role` keeps its `InWorldWork` eligibility
+        // (`Any` / `Requested`) instead of parking it permanently.
+        let p = super::tests::pending("pixel", "veh_replacement_role");
+        let any_role = Some((1usize, 8usize));
+        record_active_job(0, p.clone(), WorkKind::Queued { essential: true }, any_role);
+        let recovered = take_active_job(0).expect("recorded active job");
+        assert_eq!(recovered.hold_role, any_role);
+        assert_eq!(worker_ordinal_for(10, recovered.hold_role), 1);
+        assert_eq!(
+            InWorldWork::for_worker(worker_ordinal_for(10, recovered.hold_role), 2, 3, false),
+            InWorldWork::Any
+        );
+        // Without `hold_role`, replacement slot 10 would have been permanently `Parked`.
+        assert_eq!(
+            InWorldWork::for_worker(worker_ordinal_for(10, None), 2, 3, false),
+            InWorldWork::Parked
+        );
+
+        let req_role = Some((2usize, 8usize));
+        record_active_job(1, p, WorkKind::Queued { essential: false }, req_role);
+        let recovered_req = take_active_job(1).expect("recorded requested active job");
+        assert_eq!(recovered_req.hold_role, req_role);
+        assert_eq!(
+            InWorldWork::for_worker(worker_ordinal_for(11, recovered_req.hold_role), 2, 3, false),
+            InWorldWork::Requested
+        );
     }
 }

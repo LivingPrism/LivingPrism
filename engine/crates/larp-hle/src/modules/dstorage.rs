@@ -34,6 +34,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -283,7 +284,13 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    /// Monotonic identifier assigned on each open so the inflate cache never
+    /// aliases a newly opened file at the same heap address.
+    generation: u64,
     file: std::fs::File,
+    /// Cached file length for `FILE_SHARE_READ` handles, kept off the worker
+    /// hot path for EOF checks and archive retry bounds.
+    length: Option<u64>,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -298,10 +305,23 @@ struct File {
 }
 
 impl File {
+    fn next_generation() -> u64 {
+        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT_OPEN.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        let length = file.metadata().ok().map(|m| m.len());
+        File {
+            generation: Self::next_generation(),
+            file,
+            length,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+        }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -607,6 +627,10 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let default_workers = match crate::modules::placement::background_ecores_count() {
+            Some(ecores) => default_workers.min(ecores.max(1)),
+            None => default_workers,
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -655,6 +679,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -1372,6 +1397,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
+    if let Some(result) = inflate_cache::serve(request) {
+        let entry = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| entry.fill(request, out))
+        })?;
+        return Ok(Served::Decoded);
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1468,7 +1500,11 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(source, out).or_else(|hr| {
+            // A failed recovery must not replace the original decoder HRESULT.
+            inflate_cache::recover(request, source, out)
+                .map_err(|why| fail(request, hr, &format!("zlib ({why})")))
+        }),
     }
 }
 
@@ -1500,7 +1536,7 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     if use_libdeflate() {
         return inflate_libdeflate(source, out);
     }
-    inflate_zlib(source, out)
+    inflate_zlib(source, out).map_err(|_| INVALID_DATA)
 }
 
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1510,7 +1546,7 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     }
     DECOMP.with_borrow_mut(|slot| {
         let Some(d) = slot.as_mut() else {
-            return inflate_zlib(source, out);
+            return inflate_zlib(source, out).map_err(|_| INVALID_DATA);
         };
         let out_len = out.len();
         let mut scratch = [0u8; 1];
@@ -1525,7 +1561,7 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
-fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1563,7 +1599,12 @@ fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
             other => {
                 tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
+                Err(state.error_message().unwrap_or(match other {
+                    Ok(zlib_rs::Status::BufError) => "incomplete stream or insufficient output space",
+                    Ok(zlib_rs::Status::StreamEnd) => "output exceeds destination",
+                    Err(error) => error.as_str(),
+                    _ => "zlib stream did not end",
+                }))
             }
         }
     })
@@ -1602,6 +1643,22 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
     }
+    if size > 0 {
+        // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+        // it until the request finishes.
+        let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        let file_len = match state.length {
+            Some(len) => len,
+            None => state.file.metadata().map_err(|e| from_win32(&e))?.len(),
+        };
+        if request
+            .offset
+            .checked_add(u64::from(request.source_size))
+            .is_none_or(|end| end > file_len)
+        {
+            return Err(END_OF_FILE);
+        }
+    }
     let mut bytes = TlsScratch::take(&SRC_SCRATCH, size);
     read_into(request, &mut bytes)?;
     Ok(SourceBytes::Scratch(bytes))
@@ -1624,21 +1681,26 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_exact_at(file, out, request.offset).map_err(|(_, hr)| hr);
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+/// Reads exactly `out.len()` bytes from `file` starting at `offset`, returning
+/// `(bytes_read, hr)` on EOF or OS error.
+#[inline]
+fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    let mut done = 0;
+    while done < out.len() {
+        match file.seek_read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err((done, END_OF_FILE)),
+            Ok(n) => done += n,
+            Err(error) => return Err((done, from_win32(&error))),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1681,6 +1743,8 @@ fn into_destination(
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
+    #[cfg(test)]
+    inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
     done.map(drop)
 }
 
@@ -1766,7 +1830,9 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: File::next_generation(),
             file: std::fs::File::open(&path).unwrap(),
+            length: Some(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1846,7 +1912,9 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: File::next_generation(),
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            length: Some(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,

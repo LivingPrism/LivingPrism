@@ -721,6 +721,8 @@ struct Voice {
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    /// Cached within-packet frame index for O(1) sequential XMA reads (`#3828`).
+    frame_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     /// The input ran out long enough ago that the decoder's tail went out;
@@ -1004,6 +1006,7 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            frame_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             starved_since: None,
@@ -1236,6 +1239,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         }
         context.set_field(2, 26, 5, INPUT_INVALID);
         context.set_field(2, 31, 1, 1);
+        voice.frame_cursor = xma::PacketCursor::default();
         if since.elapsed().as_millis() < STARVED_FLUSH_MS {
             return false;
         }
@@ -1261,11 +1265,13 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // Input again: the stream goes on (after a flush, from a fresh decoder state).
         voice.ended = false;
         voice.overlap_saved = false;
+        voice.frame_cursor = xma::PacketCursor::default();
         voice.trace.ended_ms = None;
         context.set_field(2, 26, 6, 0);
     }
     if valid & (1 << current) == 0 {
         current = 1 - current;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -1275,6 +1281,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     };
     let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         voice.carry = None;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
         return true;
@@ -1285,6 +1292,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let mut joined_next: Option<usize> = None;
     let mut frame = None;
     if let Some((mut joined, carry_at)) = voice.carry.take() {
+        voice.frame_cursor = xma::PacketCursor::default();
         let carry_bits = joined.len() * 8;
         joined.extend_from_slice(data);
         if let Some(f) = xma::read_frame_into(&joined, carry_at, &mut voice.frame_buf) {
@@ -1298,14 +1306,16 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             let mut at = context.field(2, 0, 26) as usize;
             if at < 32 {
                 at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+                voice.frame_cursor = xma::PacketCursor::default();
             }
-            match xma::read_frame_into(data, at, &mut voice.frame_buf) {
+            match xma::read_frame_into_with_cursor(data, at, &mut voice.frame_buf, &mut voice.frame_cursor) {
                 Some(f) => f,
                 None => {
                     // This input is used up; a frame that runs on past its end is kept for
                     // the next buffer instead of being dropped (a lost frame and a click at
                     // every buffer switch of a streamed sound).
                     voice.carry = split_frame(data, at);
+                    voice.frame_cursor = xma::PacketCursor::default();
                     // A buffer refilled in place is read from its start.
                     context.set_field(0, 20 + current, 1, 0);
                     context.set_field(2, 0, 26, 0);
@@ -1356,8 +1366,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
     }
     context.set_field(2, 0, 26, next as u32);
@@ -2164,6 +2176,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             starved_since: None,
@@ -2532,6 +2545,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             starved_since: None,
@@ -2702,6 +2716,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             starved_since: None,
@@ -2870,6 +2885,7 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             starved_since: None,
@@ -2938,6 +2954,7 @@ mod tests {
             pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             starved_since: None,
@@ -3086,6 +3103,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             starved_since: None,

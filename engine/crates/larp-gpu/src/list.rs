@@ -169,6 +169,18 @@ impl UploadArena {
         Some(at)
     }
 
+    fn adopt(&mut self, block: Vec<u8>) {
+        self.oversize.push(block);
+    }
+
+    #[cfg(test)]
+    fn contains_range(&self, ptr: *const u8, len: usize) -> bool {
+        self.oversize.iter().chain(self.slabs.iter()).any(|block| {
+            let range = block.as_ptr_range();
+            range.contains(&ptr) && range.end as usize - ptr as usize >= len
+        })
+    }
+
     fn clear(&mut self) {
         self.oversize.clear();
         self.active = 0;
@@ -229,6 +241,9 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
+    /// down ([`thin`]); it has no host list then.
+    thin: thin::Front,
 }
 
 #[derive(Default)]
@@ -246,7 +261,12 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
-        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+        let this: This = std::ptr::from_ref(self).cast();
+        // A front list discards any unsubmitted recording in `Front::drop`
+        // (`Front::leave`) keyed on its back list, leaving submitted recordings untouched.
+        if !thin::is_front(this) {
+            crate::dlssfg::discard_recording(this);
+        }
     }
 }
 
@@ -268,12 +288,17 @@ fn with_state_raw(
     mark_used: bool,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    let Some(list) = host_list(this) else { return };
+    // A title list written down: the list of ours, its stream translated so far.
+    let this = thin::for_external(this);
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list_ref = unsafe { &*this.cast::<List>() };
+    let Some(list) = list_ref.host.as_ref() else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = list_ref.state.lock().unwrap_or_else(|e| e.into_inner());
     if mark_used {
         guard.mark_used();
     }
@@ -322,6 +347,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
@@ -358,6 +384,8 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    // A title list written down (its table is not one of the two below): the list of ours.
+    let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
@@ -666,6 +694,10 @@ fn cut_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -825,6 +857,10 @@ fn end_at_write_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -1128,11 +1164,38 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+    if thin::on() {
+        let mut list = boxed(kind, pipeline, Made::Front);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, Made::Title), iid, &LIST_IIDS, out)
+}
+
+/// How a list is made ([`boxed`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// A title's, recording into a host list.
+    Title,
+    /// A title's whose calls are written down ([`thin`]): no host list.
+    Front,
+    /// Ours, that a written-down recording is made on ([`thin`]): a host
+    /// list closed, opened by the recording's first call (a reset).
+    Back,
+}
+
+/// A list of ours for [`thin`] to make recordings on.
+fn back_list_boxed(kind: u32) -> Box<List> {
+    boxed(kind, std::ptr::null(), Made::Back)
+}
+
+fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
+    Box::new(List {
+        object: match (crate::device::newer(), made == Made::Front) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+            (false, true) => Object::new(&THIN_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -1142,23 +1205,29 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: {
-            let compute = list_uses_compute(kind);
-            crate::host::host().and_then(|h| match h.new_list_for(compute) {
-                Ok(mut list) => {
-                    list.mark_title();
-                    debug_assert_eq!(list.is_compute(), compute);
-                    Some(list)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, compute, "command lists: no host command list");
-                    None
-                }
-            })
+        host: match made {
+            Made::Title => {
+                let compute = list_uses_compute(kind);
+                crate::host::host().and_then(|h| match h.new_list_for(compute) {
+                    Ok(mut list) => {
+                        list.mark_title();
+                        debug_assert_eq!(list.is_compute(), compute);
+                        Some(list)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, compute, "command lists: no host command list");
+                        None
+                    }
+                })
+            }
+            Made::Front => None,
+            Made::Back => spare_list(list_uses_compute(kind)),
         },
         state: {
             let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
+            if made == Made::Title {
+                state.set_pipeline(pipeline);
+            }
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),
@@ -1167,8 +1236,8 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
-    });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+        thin: thin::Front::default(),
+    })
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1195,9 +1264,14 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+            host.close();
+        }
     }
     S_OK
 }
@@ -2485,7 +2559,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LARP_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -2551,18 +2625,20 @@ mod state {
         // list sets at most.
         let mut fixed = [0u64; 8];
         let more: Vec<u64>;
-        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() && count > 0 {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
             match fixed.get_mut(..count as usize) {
                 Some(fixed) => {
                     for (i, h) in fixed.iter_mut().enumerate() {
-                        *h = first + 128 * i as u64;
+                        *h = if first == 0 { 0 } else { first + 128 * i as u64 };
                     }
                     fixed
                 }
                 None => {
-                    more = (0..u64::from(count)).map(|i| first + 128 * i).collect();
+                    more = (0..u64::from(count))
+                        .map(|i| if first == 0 { 0 } else { first + 128 * i })
+                        .collect();
                     &more
                 }
             }
@@ -3027,6 +3103,10 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     if !forward || this.is_null() {
         return;
     }
+    let this = thin::for_external(this);
+    if this.is_null() {
+        return;
+    }
     // SAFETY: `this` is non-null and points to one of our live `List`s.
     let list = unsafe { &*this.cast::<List>() };
     let Some(host) = list.host.as_ref() else {
@@ -3241,6 +3321,75 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+/// Of lists whose calls are written down ([`thin`]).
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+mod thin;
+
+/// Whether list calls are written down and translated by threads of ours
+/// (`LARP_DEFER_LISTS=1`/`auto`).
+pub(crate) fn thin_on() -> bool {
+    thin::on()
+}
+
+/// A frame the title presented (`LARP_DEFER_LISTS=auto` chooses who
+/// translates from them).
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
+}
+
+/// The lists to run for a submission of the title's `lists`: with calls
+/// written down, the lists of ours they were translated into (waited for).
+pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
+    thin::submitted(lists)
+}
+
+/// Before the title rewrites a global block's table (the caller lets one
+/// rewrite run at a time): while the returned guard lives, the persistent
+/// tables this thread writes are kept from draws being translated (none unless
+/// lists are written down).
+pub fn thin_drain() -> Option<impl Sized> {
+    thin::drain()
+}
+
+/// Held around a draw's reading of persistent table `i` (none unless list
+/// calls are written down: `thin`).
+pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
+    thin::reading(i)
+}
+
+/// Whether this thread is rewriting a global table.
+pub(crate) fn tables_rewriting() -> bool {
+    thin::rewriting()
+}
+
+/// Persistent table `i` is about to be written (`crate::tablefill`).
+pub(crate) fn table_writing(i: u32) {
+    thin::table_writing(i);
+}
+
+/// The list a submission names in place of title list `this` (with calls
+/// written down, the list of ours they are translated into; for what is
+/// keyed by the list until its submission, `crate::dlssfg`).
+pub(crate) fn submitted_as(this: This) -> This {
+    thin::submitted_as(this)
+}
+
+/// Test fixture pairing a CPU-only deferred `Front` list with a CPU-only `Back`
+/// list so unit tests (e.g. `dlssfg`) can verify `submitted_as` key consistency
+/// without initializing a D3D12 device.
+#[cfg(test)]
+pub(crate) fn with_test_front_and_back<R>(f: impl FnOnce(This, This) -> R) -> R {
+    let back = thin::upload_tests::closed_list();
+    let back_this: This = std::ptr::from_ref(&*back).cast();
+    let front = thin::upload_tests::front_list_with_back(back_this);
+    let front_this: This = std::ptr::from_ref(&*front).cast();
+    let result = f(front_this, back_this);
+    drop(front);
+    drop(back);
+    result
+}
 
 #[cfg(test)]
 mod wait_tests;
@@ -3270,6 +3419,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: thin::Front::default(),
         })
     }
 
