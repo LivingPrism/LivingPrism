@@ -1,0 +1,16 @@
+target/
+build/
+**/target/
+**/build/
+*.exe
+*.dll
+*.pdb
+*.dxil
+*.bin
+!engine/crates/larp-formats/src/bcpack-tables.bin
+*.log
+*.dmp
+*.zip
+__pycache__/
+.env
+api_key*

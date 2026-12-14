@@ -1,0 +1,191 @@
+//! Static hygiene checks on `shaders/replace/`:
+//! - No replacement shader or include may use `[noinline]` (Golden Rule).
+//! - Retired broken pixel replacements (`456f02b52910aabc.pixel.hlsl`,
+//!   `7c649c422f6208e4.pixel.hlsl`) must remain deleted.
+
+use std::path::Path;
+
+#[test]
+fn replacement_shaders_never_use_noinline_and_retired_pixels_stay_deleted() {
+    let replace_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("shaders")
+        .join("replace");
+    assert!(
+        replace_dir.is_dir(),
+        "expected replacement shader dir at {}",
+        replace_dir.display()
+    );
+
+    for retired in [
+        "456f02b52910aabc.pixel.hlsl",
+        "7c649c422f6208e4.pixel.hlsl",
+    ] {
+        assert!(
+            !replace_dir.join(retired).exists(),
+            "retired pixel replacement {retired} must stay deleted"
+        );
+    }
+
+    let mut checked = 0usize;
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&replace_dir).expect("read shaders/replace") {
+        let path = entry.expect("dir entry").path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(ext, "hlsl" | "hlsli" | "h") {
+            continue;
+        }
+        checked += 1;
+        let text = std::fs::read_to_string(&path).expect("read shader file");
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_ascii_lowercase().contains("[noinline]") {
+                offenders.push(format!("{}:{}", path.display(), idx + 1));
+            }
+        }
+    }
+    assert!(checked > 0, "expected at least one replacement shader file");
+    assert!(
+        offenders.is_empty(),
+        "[noinline] is forbidden in shaders/replace/: {offenders:?}"
+    );
+}
+
+#[test]
+fn wave1_rebuilt_replacement_dxils_validate_with_dxil_dll() {
+    use larp_shader::dxbc::{Container, FourCC};
+    use larp_shader::emit::validator::Validator;
+
+    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("shader-replace");
+    if !out_dir.is_dir() {
+        return;
+    }
+    let Ok(mut validator) = Validator::load(Validator::default_path().as_deref()) else {
+        return;
+    };
+    let hashes = [
+        "32ed072b9f845048.compute.dxil",
+        "6871d6e4b3ac9a10.compute.dxil",
+        "926c46bab3b86bd6.compute.dxil",
+        "a10179ab7eda0dc3.compute.dxil",
+        "c4183d3cbee28e8e.compute.dxil",
+        "b96880482a17f632.compute.dxil",
+        "07fb4c723c4241ed.compute.dxil",
+    ];
+    let mut validated = 0usize;
+    for sub in ["", "heap-2097152"] {
+        let dir = if sub.is_empty() {
+            out_dir.clone()
+        } else {
+            out_dir.join(sub)
+        };
+        for file in hashes {
+            let path = dir.join(file);
+            assert!(path.is_file(), "missing rebuilt DXIL {}", path.display());
+            let mut bytes = std::fs::read(&path).expect("read rebuilt DXIL");
+            let parsed = Container::parse(&bytes)
+                .unwrap_or_else(|e| panic!("invalid DXBC container {}: {e}", path.display()));
+            assert!(
+                parsed.part(FourCC::DXIL).is_some(),
+                "missing DXIL part in {}",
+                path.display()
+            );
+            assert!(
+                parsed.part(FourCC::RTS0).is_none(),
+                "replacement {} must not embed a root signature (RTS0)",
+                path.display()
+            );
+            validator
+                .validate(&mut bytes)
+                .unwrap_or_else(|e| panic!("dxil.dll validation failed for {}: {e}", path.display()));
+            validated += 1;
+        }
+    }
+    assert_eq!(validated, 14);
+}
+
+#[test]
+fn consolidated_rayquery_shaders_have_no_static_globals_and_validate_with_dxil_dll() {
+    use larp_shader::dxbc::{Container, FourCC};
+    use larp_shader::emit::validator::Validator;
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let src_dir = repo.join("shaders").join("replace");
+    let out_dir = repo.join("target").join("shader-replace");
+    let expected = [
+        ("3592426e3e9142d8.compute", 1usize),
+        ("b58eb3ca6ee46427.compute", 1usize),
+        ("306e8053bb5c7b83.compute", 2usize),
+        ("f22a76fcb967ee59.compute", 2usize),
+        ("36f04a4ed0ad1d9b.compute", 2usize),
+        ("a74a0746279f960d.compute", 1usize),
+        ("aeb93e0888250bd3.compute", 1usize),
+        ("be59cd593738e557.compute", 1usize),
+    ];
+
+    for (stem, want_locals) in expected {
+        let src_path = src_dir.join(format!("{stem}.hlsl"));
+        let text = std::fs::read_to_string(&src_path).expect("read consolidated HLSL");
+        let mut static_rqs = 0usize;
+        let mut local_rqs = 0usize;
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("static RayQuery<") {
+                static_rqs += 1;
+            } else if code.contains("RayQuery<") {
+                local_rqs += 1;
+            }
+        }
+        assert_eq!(
+            static_rqs, 0,
+            "{stem}.hlsl must not declare static RayQuery globals (RDNA 4 post-reset scratch fault)"
+        );
+        assert_eq!(
+            local_rqs, want_locals,
+            "{stem}.hlsl expected {want_locals} local RayQuery decl(s), found {local_rqs}"
+        );
+    }
+
+    if !out_dir.is_dir() {
+        return;
+    }
+    let Ok(mut validator) = Validator::load(Validator::default_path().as_deref()) else {
+        return;
+    };
+    let mut validated = 0usize;
+    for sub in ["", "heap-2097152"] {
+        let dir = if sub.is_empty() {
+            out_dir.clone()
+        } else {
+            out_dir.join(sub)
+        };
+        for (stem, _) in expected {
+            let path = dir.join(format!("{stem}.dxil"));
+            assert!(path.is_file(), "missing consolidated DXIL {}", path.display());
+            let mut bytes = std::fs::read(&path).expect("read consolidated DXIL");
+            let parsed = Container::parse(&bytes)
+                .unwrap_or_else(|e| panic!("invalid DXBC container {}: {e}", path.display()));
+            assert!(
+                parsed.part(FourCC::DXIL).is_some(),
+                "missing DXIL part in {}",
+                path.display()
+            );
+            assert!(
+                parsed.part(FourCC::RTS0).is_none(),
+                "replacement {} must not embed a root signature (RTS0)",
+                path.display()
+            );
+            validator
+                .validate(&mut bytes)
+                .unwrap_or_else(|e| panic!("dxil.dll validation failed for {}: {e}", path.display()));
+            validated += 1;
+        }
+    }
+    assert_eq!(validated, 16);
+}

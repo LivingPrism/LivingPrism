@@ -1,0 +1,288 @@
+# ArabicVice "المزيج الذهبي" (Golden Mix) Label Pack — Formal Arabic UI (فصحى أنيقة ونظيفة)
+# UTF-8 TSV: <0xHEX_HASH_OR_LABEL>\t<arabic_utf8>\t<notes>
+# Label names without 0x are hashed automatically via Rockstar lowercase JOAAT32 (atStringHash).
+# Add extra user overrides in mods\ArabicVice\arabic_labels.tsv (loaded after starter pack).
+
+# ---- Live-Harvested GTA VI 1.0.2.1 Exact Hashes (Account Picker, Narration, Units) -----------
+0x52F60F96	اختيار الحساب	GTA VI 1.0.2.1: Account Picker
+0x85D37A2B	السرد الصوتي (إيقاف)	GTA VI 1.0.2.1: Screen Narration (Off)
+0x6A1A3EEA	بوصة	GTA VI 1.0.2.1: inch
+0x845E12D7	بوصة	GTA VI 1.0.2.1: in
+0x96BA70B8	قدم	GTA VI 1.0.2.1: feet
+0xC4BB521E	قدم	GTA VI 1.0.2.1: ft
+0x96D83706	ياردة	GTA VI 1.0.2.1: yards
+0x77EA6CC1	ياردة	GTA VI 1.0.2.1: yd
+0x9CF5EFF4	ميل	GTA VI 1.0.2.1: miles
+0x2A254ADE	ميل	GTA VI 1.0.2.1: mi
+0x1BED45ED	ميل/س	GTA VI 1.0.2.1: mph
+0xD7D5DB3D	ف	GTA VI 1.0.2.1: F (Fahrenheit)
+0x5F4441E7	رطل	GTA VI 1.0.2.1: lb
+0x4E59D357	أونصة	GTA VI 1.0.2.1: oz
+0xBCA5CAC3	ص	GTA VI 1.0.2.1: am
+0xAF12FEDF	م	GTA VI 1.0.2.1: pm
+0xA6004D76	~1~، ~2~	GTA VI 1.0.2.1: ~1~, ~2~
+0xFDE70B12	Y	GTA VI 1.0.2.1: Xbox Y button icon (preserve Latin)
+0xAB436933	A	GTA VI 1.0.2.1: Xbox A button icon (preserve Latin)
+
+# ---- Account, Profile & Accessibility --------------------------------------------------------
+Player	اللاعب	Account Picker default profile name
+ACCOUNT_PICKER	اختيار الحساب	Account Picker
+SCREEN_NARRATION_ON	السرد الصوتي (تشغيل)	Screen Narration (On)
+SCREEN_NARRATION_OFF	السرد الصوتي (إيقاف)	Screen Narration (Off)
+PM_SIGN_IN	تسجيل الدخول	Sign In
+PM_SWITCH_USER	تبديل الحساب	Switch Account
+PM_PROFILE	الملف الشخصي	Profile
+PM_ACCESSIBILITY	إمكانية الوصول	Accessibility
+
+# ---- Pause Menu & Main Navigation ------------------------------------------------------------
+PM_PANE_MAP	الخريطة	Pause Menu: Map
+PM_PANE_BRI	الملخص	Pause Menu: Brief
+PM_PANE_STA	الإحصائيات	Pause Menu: Stats
+PM_PANE_SET	الإعدادات	Pause Menu: Settings
+PM_PANE_GAM	اللعبة	Pause Menu: Game
+PM_PANE_GAL	المعرض	Pause Menu: Gallery
+PM_PANE_INF	المعلومات	Pause Menu: Info
+PM_PANE_ONL	اللعب الجماعي	Pause Menu: Online
+PM_PANE_AUD	الصوت	Settings: Audio
+PM_PANE_CAM	الكاميرا	Settings: Camera
+PM_PANE_DIS	العرض	Settings: Display
+PM_PANE_GFX	الرسوميات	Settings: Graphics
+PM_PANE_CTL	التحكم	Settings: Controls
+PM_PANE_KEY	اختصارات المفاتيح	Settings: Key Bindings
+PM_PANE_SAV	الحفظ والبدء	Settings: Saving and Startup
+PM_PANE_NOT	الإشعارات	Settings: Notifications
+PM_PANE_GAM_CTL	وحدة التحكم	Settings: Gamepad
+PM_PANE_KBM	لوحة المفاتيح والفأرة	Settings: Keyboard & Mouse
+PM_RESUME	استئناف	Resume Game
+PM_QUIT	الخروج من اللعبة	Quit Game
+PM_EXIT	خروج	Exit
+PM_STORY	طور القصة	Story Mode
+PM_NEW_GAME	لعبة جديدة	New Game
+PM_LOAD_GAME	تحميل اللعبة	Load Game
+PM_SAVE_GAME	حفظ اللعبة	Save Game
+PM_REPLAY	إعادة المهمة	Replay Mission
+PM_RESTART	إعادة التشغيل	Restart
+PM_MAIN_MENU	القائمة الرئيسية	Main Menu
+PM_PAUSE	إيقاف مؤقت	Paused
+
+# ---- Settings: Display, Graphics, Audio & Controls -------------------------------------------
+MO_BRIGHT	السطوع	Brightness
+MO_HDR	نطاق ديناميكي عالٍ (HDR)	HDR
+MO_SUBS	الترجمة	Subtitles
+MO_RADAR	الرادار	Radar
+MO_HUD	واجهة العرض	HUD
+MO_LANG	اللغة	Language
+MO_MEAS	وحدات القياس	Measurement System
+MO_METRIC	متري	Metric
+MO_IMPERIAL	إمبراطوري	Imperial
+MO_SFX_VOL	مستوى المؤثرات الصوتية	SFX Volume
+MO_MUS_VOL	مستوى الموسيقى	Music Volume
+MO_DLG_VOL	مستوى الحوارات	Dialogue Volume
+MO_RAD_VOL	مستوى الراديو	Radio Volume
+MO_OUT_AUD	مخرج الصوت	Audio Output
+MO_STEREO	ستيريو	Stereo
+MO_HEADPHONES	سماعات الرأس	Headphones
+MO_SURROUND	صوت محيطي	Surround
+MO_SENS	حساسية التصويب	Aim Sensitivity
+MO_LOOK_SENS	حساسية الكاميرا	Look Sensitivity
+MO_INVERT_Y	عكس المحور الرأسي	Invert Look
+MO_VIBRATION	الاهتزاز	Vibration
+MO_AIM_ASSIST	مساعدة التصويب	Targeting Mode
+MO_FREE_AIM	تصويب حر	Free Aim
+MO_AUTOSAVE	الحفظ التلقائي	Autosave
+MO_VSYNC	المزامنة الرأسية	VSync
+MO_RES	دقة العرض	Resolution
+MO_FS	ملء الشاشة	Fullscreen
+MO_BORDERLESS	بلا حدود	Windowed Borderless
+MO_WINDOWED	نافذة	Windowed
+MO_SHADOWS	الظلال	Shadows
+MO_TEXTURES	جودة الخامات	Texture Quality
+MO_REFLECTIONS	الانعكاسات	Reflections
+MO_RAYTRACING	تتبع الأشعة	Ray Tracing
+MO_MOTION_BLUR	ضبابية الحركة	Motion Blur
+MO_DOF	عمق المجال	Depth of Field
+MO_FOV	مجال الرؤية	Field of View
+
+# ---- Common Buttons, Confirmations & Dialogs -------------------------------------------------
+FE_HLP4	تحديد	Select
+FE_HLP16	رجوع	Back
+FE_HLP29	تأكيد	Confirm
+FE_HLP31	إلغاء	Cancel
+FE_YES	نعم	Yes
+FE_NO	لا	No
+FE_OK	موافق	OK
+FE_CONTINUE	متابعة	Continue
+FE_APPLY	تطبيق	Apply
+FE_RESET	استعادة الافتراضي	Restore Defaults
+FE_ACCEPT	قبول	Accept
+FE_DECLINE	رفض	Decline
+FE_DELETE	حذف	Delete
+FE_SKIP	تخطّي	Skip
+FE_RETRY	إعادة المحاولة	Retry
+FE_CLOSE	إغلاق	Close
+FE_NEXT	التالي	Next
+FE_PREV	السابق	Previous
+FE_ON	تشغيل	On
+FE_OFF	إيقاف	Off
+FE_ENABLED	مفعّل	Enabled
+FE_DISABLED	معطّل	Disabled
+FE_AUTO	تلقائي	Auto
+FE_NONE	بلا	None
+FE_DEFAULT	افتراضي	Default
+FE_CUSTOM	مخصّص	Custom
+FE_LOW	منخفض	Low
+FE_MEDIUM	متوسط	Medium
+FE_HIGH	مرتفع	High
+FE_VERY_HIGH	مرتفع جدًا	Very High
+FE_ULTRA	فائق	Ultra
+
+# ---- HUD, Map, Phone, Mission Status & World Prompts -----------------------------------------
+M_PASSD	تمت المهمة بنجاح	Mission Passed
+M_FAIL	فشلت المهمة	Mission Failed
+DEAD	قُتل	Wasted
+BUSTED	تم القبض عليك	Busted
+HUD_WANTED	مطلوب للشرطة	Wanted
+HUD_WEAPONS	الأسلحة	Weapons
+HUD_HEALTH	الصحة	Health
+HUD_ARMOUR	الدرع	Armour
+HUD_STAMINA	التحمّل	Stamina
+HUD_CASH	النقود	Cash
+HUD_BANK	البنك	Bank
+HUD_AMMO	الذخيرة	Ammo
+HUD_LOADING	جاري التحميل...	Loading
+HUD_SAVING	جاري الحفظ...	Saving
+HUD_WAYPOINT	نقطة التوجيه	Waypoint
+HUD_GPS	نظام الملاحة	GPS
+HUD_PHONE	الهاتف	Phone
+HUD_CONTACTS	جهات الاتصال	Contacts
+HUD_MESSAGES	الرسائل	Messages
+HUD_CAMERA	الكاميرا	Camera
+HUD_INTERNET	الإنترنت	Internet
+HUD_EMAIL	البريد الإلكتروني	Email
+HUD_MAP_LEGEND	دليل الخريطة	Map Legend
+HUD_SET_WAYPOINT	تحديد نقطة توجيه	Set Waypoint
+HUD_CLEAR_WAYPOINT	إزالة نقطة التوجيه	Clear Waypoint
+HUD_ZOOM_IN	تكبير	Zoom In
+HUD_ZOOM_OUT	تصغير	Zoom Out
+HUD_NOTIFICATION	إشعار	Notification
+HUD_ALERT	تنبيه	Alert
+HUD_OBJECTIVE	الهدف	Objective
+HUD_MISSION	المهمة	Mission
+HUD_VEHICLE	المركبة	Vehicle
+HUD_GARAGE	المرآب	Garage
+HUD_SHOP	المتجر	Shop
+HUD_INVENTORY	المخزون	Inventory
+
+# ---- Speaker Role Labels (Golden Mix: natural Hijazi for dialogue speaker prefixes) ----------
+Tip	نصيحة	UI tip label
+Local	واحد من السكان	Ambient ped
+Locals	السكان	Ambient peds
+Vagrant	متشرّد	Ambient ped
+Vagrants	متشرّدين	Ambient peds
+Security Guard	حارس الأمن	Security
+Security Guards	حرّاس الأمن	Security
+Guard	حارس	Guard
+Bouncer	حارس الباب	Club bouncer
+DJ	الدي جي	Club DJ
+Bartender	البارتندر	Bartender
+Cop	عسكري	Police officer
+Officer	ضابط	Police officer
+Police	الشرطة	Police
+Dispatch	العمليات	Police radio dispatch
+Driver	سوّاق	Driver
+Taxi Driver	سوّاق تاكسي	Taxi driver
+Clerk	كاشير	Store clerk
+Cashier	كاشير	Cashier
+Employee	موظف	Employee
+Worker	موظف	Worker
+Attendant	موظف	Attendant
+Dancer	راقصة	Dancer
+Dancers	راقصات	Dancers
+Waiter	قرسون	Waiter
+Waitress	قرسونة	Waitress
+Hostess	مضيفة	Hostess
+Tourist	سائح	Tourist
+Civilian	مدني	Civilian
+Passerby	واحد من الناس	Passerby
+Bystander	واحد من الناس	Bystander
+Man	رجّال	Man
+Woman	ست	Woman
+Girl	بنت	Girl
+Boy	واد	Boy
+Kid	واد	Kid
+Friend	صاحب	Friend
+Gang Member	واحد من العصابة	Gang member
+Dealer	مروّج	Dealer
+Robber	حرامي	Robber
+Mugger	حرامي	Mugger
+Hostage	رهينة	Hostage
+Enemy	عدو	Enemy
+Boss	الزعيم	Boss
+Leader	الزعيم	Leader
+Manager	المدير	Manager
+Mechanic	ميكانيكي	Mechanic
+Pilot	طيّار	Pilot
+Paramedic	مسعف	Paramedic
+Firefighter	إطفائي	Firefighter
+Doctor	دكتور	Doctor
+Nurse	ممرضة	Nurse
+Reporter	مراسل	Reporter
+Announcer	المذيع	Announcer
+Radio	الراديو	Radio
+Voice	صوت	Voice
+Unknown	مجهول	Unknown
+Everyone	الكل	Everyone
+Crowd	الجمهور	Crowd
+Jason and Lucia	جيسون ولوسيا	Protagonists
+
+# ---- Main Characters (from public HijaziSubs characters.tsv) ---------------------------------
+Jason	جيسون	Protagonist
+Lucia	لوسيا	Protagonist
+Vicki	فيكي	Character
+Raul	راؤول	Character
+Donnie	دوني	Character
+Brian	براين	Character
+Randy	راندي	Character
+Cal	كال	Character
+Yasmani	ياسماني	Character
+Moses	موزس	Character
+Giorgio	جورجيو	Character
+Wyman	وايمان	Character
+Kordell	كورديل	Character
+Dunk	دَنك	Character
+Tyrone	تايرون	Character
+Billy	بيلي	Character
+Abe	إيب	Character
+Kenton	كينتون	Character
+Andrew	أندرو	Character
+Freddie	فريدي	Character
+Halifax	هاليفاكس	Character
+Kyle	كايل	Character
+Yago	ياغو	Character
+Pete	بيت	Character
+Bret	بريت	Character
+Boobie	بوبي	Character
+Dante	دانتي	Character
+Charles	تشارلز	Character
+Andrés	أندريس	Character
+Mattia	ماتيا	Character
+Felipe	فيليبي	Character
+EJ	إي جاي	Character
+Dre'Quan	دريكوان	Character
+KD	كي دي	Character
+Noah	نوا	Character
+Todd	تود	Character
+Shirley	شيرلي	Character
+Andy	آندي	Character
+Martha	مارثا	Character
+Bae-Luxe	باي لوكس	Character
+Valentina	فالنتينا	Character
+Cecilia	سيسيليا	Character
+Vanessa	فانيسا	Character
+Mandy	ماندي	Character
+Roxy	روكسي	Character
+Raina	راينا	Character
+Rosebud	روزبد	Character
+Jada Watts	جادا واتس	Character
+Julia	جوليا	Character
+Pricilla	بريسيلا	Character

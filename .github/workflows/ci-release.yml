@@ -1,0 +1,146 @@
+name: LivingPrism CI & Reproducible Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-launcher:
+    name: Build & Test Launcher (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Launcher Clippy & Tests
+        working-directory: launcher
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build Launcher Release Binaries
+        working-directory: launcher
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: livingprism-launcher-win64
+          path: |
+            launcher/target/release/LivingPrism.exe
+            launcher/target/release/pack_livingprism.exe
+
+  build-arabic-vice:
+    name: Build & Test ArabicVice (Windows x64 C++20)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build ArabicVice
+        working-directory: arabic-vice
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+      - name: Run ArabicVice Offline Test Suite
+        working-directory: arabic-vice
+        run: .\build\Release\av_tests.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: livingprism-arabic-vice-win64
+          path: |
+            arabic-vice/build/Release/ArabicVice.dll
+            arabic-vice/ArabicVice.ini
+
+  build-engine:
+    name: Build & Test LivingPrismEngine (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+      - name: Build LivingPrismEngine Release & Compile Replacement Shaders
+        working-directory: engine
+        run: cargo build --release -p larp
+      - name: Run Engine Workspace Tests (incl. DXIL Validation)
+        working-directory: engine
+        run: cargo test --workspace -- --skip gpu_hardware
+      - uses: actions/upload-artifact@v4
+        with:
+          name: livingprism-engine-win64
+          path: |
+            engine/target/release/LivingPrismEngine.exe
+            engine/target/shader-replace/**
+
+  publish-release:
+    name: Pack Reproducible LivingPrism.exe & Publish Release
+    needs: [ build-launcher, build-arabic-vice, build-engine ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Stage Clean-Room Bundle, Pack POSIX ZIP & Compute SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $PWD "release_stage"
+          New-Item -ItemType Directory -Force -Path "$stage\runtime\shader-replace", "$stage\mods\ArabicVice" | Out-Null
+
+          $engineExe = Get-ChildItem -Path "artifacts\livingprism-engine-win64" -Filter "LivingPrismEngine.exe" -Recurse -File | Select-Object -First 1
+          $shaderDir = Get-ChildItem -Path "artifacts\livingprism-engine-win64" -Filter "shader-replace" -Recurse -Directory | Select-Object -First 1
+          $avDll = Get-ChildItem -Path "artifacts\livingprism-arabic-vice-win64" -Filter "ArabicVice.dll" -Recurse -File | Select-Object -First 1
+          $avIni = Get-ChildItem -Path "artifacts\livingprism-arabic-vice-win64" -Filter "ArabicVice.ini" -Recurse -File | Select-Object -First 1
+          $stubExe = Get-ChildItem -Path "artifacts\livingprism-launcher-win64" -Filter "LivingPrism.exe" -Recurse -File | Select-Object -First 1
+          $packExe = Get-ChildItem -Path "artifacts\livingprism-launcher-win64" -Filter "pack_livingprism.exe" -Recurse -File | Select-Object -First 1
+
+          foreach ($item in @($engineExe, $shaderDir, $avDll, $avIni, $stubExe, $packExe)) {
+            if (-not $item) { throw "Missing required CI build artifact in artifacts/" }
+          }
+
+          Copy-Item $engineExe.FullName "$stage\runtime\LivingPrismEngine.exe" -Force
+          Copy-Item -Recurse (Join-Path $shaderDir.FullName "*") "$stage\runtime\shader-replace\" -Force
+          Copy-Item $avDll.FullName "$stage\mods\ArabicVice.dll" -Force
+          Copy-Item $avIni.FullName "$stage\mods\ArabicVice\ArabicVice.ini" -Force
+          Copy-Item "CREDITS.md" "$stage\CREDITS.txt" -Force
+          Copy-Item "LICENSE" "$stage\LICENSE" -Force
+
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = Join-Path $PWD "bundle.zip"
+          $fs = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::Create)
+          try {
+            $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+            try {
+              $baseLen = $stage.TrimEnd('\').Length + 1
+              foreach ($f in (Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)) {
+                $rel = $f.FullName.Substring($baseLen).Replace('\', '/')
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $f.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal)
+              }
+            } finally { $za.Dispose() }
+          } finally { $fs.Dispose() }
+
+          & $packExe.FullName `
+            --stub $stubExe.FullName `
+            --zip "$zipPath" `
+            --out "LivingPrism.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hash = (Get-FileHash "LivingPrism.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  LivingPrism.exe" | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+          Get-Content "SHA256SUMS.txt"
+      - name: Upload GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, 'beta') }}
+          files: |
+            LivingPrism.exe
+            SHA256SUMS.txt

@@ -1,0 +1,1392 @@
+//! Direct zero-CMD `bin\larp.exe` launcher lifecycle, Shell helpers, and native Win32 folder picker.
+//!
+//! Spawns `bin\larp.exe` directly with `CREATE_NO_WINDOW` (`0x08000000`) using exact `launch.ps1`
+//! environment, argument, and `logs\play.log` semantics — zero `cmd.exe` or `powershell.exe`
+//! console windows ever appear on screen or on the taskbar.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    IShellItem, SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+    SIGDN_FILESYSPATH, ShellExecuteExW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetWindowThreadProcessId, IsWindow, MSG, MsgWaitForMultipleObjects,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, SW_SHOWNORMAL, SetForegroundWindow,
+    TranslateMessage, WM_QUIT,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::config::{
+    WorkspacePaths, find_engine_exe, read_config_text_or_empty_if_missing, read_game_dir,
+};
+use crate::diagnostics::{ElevatedLaunchOutcome, is_uac_cancelled_error};
+use crate::hardware::GpuVendor;
+use crate::recommender::ConsoleProfile;
+
+/// Win32 process creation flag suppressing any console window for child CLI executables.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Automatic safe resident shader cap (`LARP_MAX_RESIDENT_MB=250`) injected ONLY on NVIDIA GPUs
+/// with `<= 512 MiB` (or unverified/default) DRS `0x001ABC0F` shader heap so non-admin NVIDIA
+/// users never hit 30-min `0x887A0005` crashes.
+pub const NVIDIA_LOW_HEAP_RESIDENT_CAP_MB: &str = "250";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchContext {
+    pub launcher_is_ar: bool,
+    pub gpu_vendor: GpuVendor,
+    pub nv_shader_heap_mb: Option<u32>,
+}
+
+impl Default for LaunchContext {
+    fn default() -> Self {
+        Self {
+            launcher_is_ar: false,
+            gpu_vendor: GpuVendor::Other(0),
+            nv_shader_heap_mb: None,
+        }
+    }
+}
+
+/// Returns `true` ONLY on NVIDIA GPUs where the DRS `0x001ABC0F` shader heap is `<= 512 MiB`
+/// or unverified (`None`). NEVER returns `true` on AMD/Intel or on NVIDIA GPUs with `>= 1024 MiB`.
+pub fn should_inject_nvidia_resident_cap(
+    vendor: GpuVendor,
+    nv_shader_heap_mb: Option<u32>,
+) -> bool {
+    vendor == GpuVendor::Nvidia && nv_shader_heap_mb.is_none_or(|mb| mb <= 512)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub frame_rate: String,
+    pub stream_budget: String,
+    pub fsr_fg_version: String,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            frame_rate: "default".to_string(),
+            stream_budget: "default".to_string(),
+            fsr_fg_version: "default".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectLaunchPlan {
+    pub exe_path: PathBuf,
+    pub work_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub log_path: PathBuf,
+    pub err_log_path: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    pub env_remove_patterns: Vec<String>,
+    pub clear_larp_env_prefix: bool,
+    pub creation_flags: u32,
+}
+
+pub struct SpawnedGame {
+    pub child: Child,
+    pub log_path: PathBuf,
+    pub err_log_path: PathBuf,
+}
+
+/// Parse `options.ini` matching `bin\launch.ps1` semantics:
+/// `;` or `#` starts a comment, unknown keys are skipped non-fatally,
+/// and omitted keys keep defaults (`frame_rate=default`, `stream_budget=default`, `fsr_fg_version=default`)
+/// so `settings.ini` `frame_rate = 120` / `240` is respected unless `options.ini` overrides it.
+pub fn parse_options_ini(content: &str) -> Result<LaunchOptions, String> {
+    let mut opt = LaunchOptions::default();
+    let text = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+
+    for raw_line in text.lines() {
+        let stripped = raw_line.split([';', '#']).next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = stripped.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "frame_rate" => opt.frame_rate = val,
+            "stream_budget" => opt.stream_budget = val,
+            "fsr_fg_version" => opt.fsr_fg_version = val,
+            _ => {}
+        }
+    }
+
+    if !matches!(
+        opt.frame_rate.as_str(),
+        "default" | "30" | "40" | "60" | "120" | "240"
+    ) {
+        return Err(format!(
+            "options.ini: frame_rate must be default, 30, 40, 60, 120 or 240, not '{}'",
+            opt.frame_rate
+        ));
+    }
+    if !is_valid_stream_budget(&opt.stream_budget) {
+        return Err(format!(
+            "options.ini: stream_budget must be default or a positive MB number, not '{}'",
+            opt.stream_budget
+        ));
+    }
+    if !is_valid_fsr_fg_version(&opt.fsr_fg_version) {
+        return Err(format!(
+            "options.ini: fsr_fg_version must be default or a version (e.g. 3.1), not '{}'",
+            opt.fsr_fg_version
+        ));
+    }
+    Ok(opt)
+}
+
+fn is_valid_stream_budget(val: &str) -> bool {
+    if val == "default" {
+        return true;
+    }
+    let bytes = val.as_bytes();
+    (1..=7).contains(&bytes.len())
+        && (b'1'..=b'9').contains(&bytes[0])
+        && bytes.iter().all(u8::is_ascii_digit)
+}
+
+fn is_valid_fsr_fg_version(val: &str) -> bool {
+    if val == "default" {
+        return true;
+    }
+    let parts: Vec<&str> = val.split('.').collect();
+    (1..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ps1EnvOp {
+    Set(String, String),
+    Remove(String),
+    RemovePattern(String),
+}
+
+/// Parse all active `$env:NAME = ...` assignments and `Remove-Item`/`del`/`rm`/`ri`/`Clear-Item`
+/// `Env:...` operations in `user.ps1` cleanly in execution order (100% UTF-8-safe).
+///
+/// Supports single-quoted (`''` escapes), double-quoted (backtick escapes), bare values,
+/// `#` comments, blank lines, semicolon-chained statements, `$null` / empty-string deletion,
+/// and all valid ASCII env var names (`LARP_*`, `DARNER_RR`, `RUST_LOG`, etc.).
+pub fn parse_user_ps1_larp_ops(content: &str) -> Vec<Ps1EnvOp> {
+    let text = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let mut ops = Vec::new();
+
+    for raw_line in text.lines() {
+        let active_line = strip_ps1_line_comment(raw_line);
+        for stmt in split_ps1_statements(active_line) {
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(op) = parse_single_ps1_env_assignment(trimmed) {
+                ops.push(op);
+            } else {
+                parse_ps1_remove_env_cmd(trimmed, &mut ops);
+            }
+        }
+    }
+    ops
+}
+
+/// Convenience helper returning final effective `(KEY, VALUE)` pairs from `user.ps1`
+/// (case-insensitive last-assignment-wins, excluding keys cleared via `$null`, `''`, or `Remove-Item`).
+pub fn parse_user_ps1_larp_env(content: &str) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let mut env_remove = Vec::new();
+    let mut env_remove_patterns = Vec::new();
+    apply_ps1_env_ops(
+        &mut env,
+        &mut env_remove,
+        &mut env_remove_patterns,
+        &parse_user_ps1_larp_ops(content),
+    );
+    env
+}
+
+fn apply_ps1_env_ops(
+    env: &mut Vec<(String, String)>,
+    env_remove: &mut Vec<String>,
+    env_remove_patterns: &mut Vec<String>,
+    ops: &[Ps1EnvOp],
+) {
+    for op in ops {
+        match op {
+            Ps1EnvOp::Set(k, v) => {
+                upsert_env(env, k, v);
+                env_remove.retain(|rk| !rk.eq_ignore_ascii_case(k));
+            }
+            Ps1EnvOp::Remove(k) => {
+                env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+                if !env_remove.iter().any(|rk| rk.eq_ignore_ascii_case(k)) {
+                    env_remove.push(k.clone());
+                }
+            }
+            Ps1EnvOp::RemovePattern(pat) => {
+                env.retain(|(ek, _)| !wildcard_match_ascii_ci(pat, ek));
+                if !env_remove_patterns
+                    .iter()
+                    .any(|rp| rp.eq_ignore_ascii_case(pat))
+                {
+                    env_remove_patterns.push(pat.clone());
+                }
+            }
+        }
+    }
+}
+
+fn upsert_env(env: &mut Vec<(String, String)>, key: &str, val: &str) {
+    if let Some((_, existing)) = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        *existing = val.to_string();
+    } else {
+        env.push((key.to_string(), val.to_string()));
+    }
+}
+
+fn find_env_ci<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Strictly UTF-8-safe comment stripper using `char_indices()`.
+fn strip_ps1_line_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut iter = line.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '`' if in_double => {
+                let _ = iter.next();
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Strictly UTF-8-safe statement splitter on unquoted `;` using `char_indices()`.
+fn split_ps1_statements(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = 0usize;
+    let mut iter = line.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '`' if in_double => {
+                let _ = iter.next();
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ';' if !in_single && !in_double => {
+                parts.push(&line[start..idx]);
+                start = idx + ';'.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_valid_env_pattern(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'*')
+}
+
+fn parse_single_ps1_env_assignment(stmt: &str) -> Option<Ps1EnvOp> {
+    if !stmt
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"$env:"))
+    {
+        return None;
+    }
+    let after_env = &stmt[5..];
+    let (lhs, rhs) = after_env.split_once('=')?;
+    let var_name = lhs.trim();
+    if !is_valid_env_var_name(var_name) {
+        return None;
+    }
+
+    let val_raw = rhs.trim();
+    if val_raw.is_empty() || val_raw.eq_ignore_ascii_case("$null") {
+        return Some(Ps1EnvOp::Remove(var_name.to_string()));
+    }
+
+    let value = if val_raw.len() >= 2 && val_raw.starts_with('\'') && val_raw.ends_with('\'') {
+        val_raw[1..val_raw.len() - 1].replace("''", "'")
+    } else if val_raw.len() >= 2 && val_raw.starts_with('"') && val_raw.ends_with('"') {
+        unescape_ps1_double_quoted(&val_raw[1..val_raw.len() - 1])
+    } else {
+        val_raw.to_string()
+    };
+
+    // Windows / PowerShell deletes an env variable when assigned an empty string (`''` / `""`).
+    if value.is_empty() {
+        Some(Ps1EnvOp::Remove(var_name.to_string()))
+    } else {
+        Some(Ps1EnvOp::Set(var_name.to_string(), value))
+    }
+}
+
+fn parse_ps1_remove_env_cmd(stmt: &str, out: &mut Vec<Ps1EnvOp>) {
+    let tokens = tokenize_ps1_args(stmt);
+    let Some(cmd) = tokens.first() else {
+        return;
+    };
+    let is_remove = cmd.eq_ignore_ascii_case("remove-item")
+        || cmd.eq_ignore_ascii_case("del")
+        || cmd.eq_ignore_ascii_case("rm")
+        || cmd.eq_ignore_ascii_case("ri")
+        || cmd.eq_ignore_ascii_case("clear-item");
+    if !is_remove {
+        return;
+    }
+
+    let mut idx = 1usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok.eq_ignore_ascii_case("-path") || tok.eq_ignore_ascii_case("-literalpath") {
+            if let Some(target) = tokens.get(idx + 1) {
+                push_env_remove_target(target, out);
+            }
+            idx += 2;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("-erroraction")
+            || tok.eq_ignore_ascii_case("-ea")
+            || tok.eq_ignore_ascii_case("-warningaction")
+        {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        push_env_remove_target(tok, out);
+        idx += 1;
+    }
+}
+
+fn push_env_remove_target(raw_target: &str, out: &mut Vec<Ps1EnvOp>) {
+    for part in raw_target.split(',') {
+        let target = part.trim();
+        if !target
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"env:"))
+        {
+            continue;
+        }
+        let spec = target[4..].trim_start_matches(['\\', '/']);
+        if spec.contains('*') {
+            if is_valid_env_pattern(spec) {
+                out.push(Ps1EnvOp::RemovePattern(spec.to_string()));
+            }
+        } else if is_valid_env_var_name(spec) {
+            out.push(Ps1EnvOp::Remove(spec.to_string()));
+        }
+    }
+}
+
+fn tokenize_ps1_args(stmt: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = stmt.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                    cur.push('\'');
+                } else {
+                    in_single = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if in_double {
+            if ch == '`' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == '"' {
+            in_double = true;
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn wildcard_match_ascii_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<u8> = pattern.bytes().map(|b| b.to_ascii_uppercase()).collect();
+    let t: Vec<u8> = text.bytes().map(|b| b.to_ascii_uppercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn unescape_ps1_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '`'
+            && let Some(next) = chars.next()
+        {
+            match next {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Build the complete direct engine launch plan matching `bin\launch.ps1` semantics
+/// across BOTH Portable (`bin\`) and Managed (`runtime\`) workspaces, strictly read-only.
+pub fn build_direct_larp_launch_plan(
+    root: &Path,
+    profile: ConsoleProfile,
+) -> Result<DirectLaunchPlan, String> {
+    build_direct_larp_launch_plan_with_lang(root, profile, false)
+}
+
+/// Build the complete direct engine launch plan with explicit launcher UI language context.
+/// Sets `LARP_MENU_LANG=ar` when `ArabicVice` is enabled OR `launcher_is_ar` is true (else `en`),
+/// applied BEFORE `user.ps1` so any explicit user `$env:LARP_MENU_LANG` override takes precedence.
+pub fn build_direct_larp_launch_plan_with_lang(
+    root: &Path,
+    profile: ConsoleProfile,
+    launcher_is_ar: bool,
+) -> Result<DirectLaunchPlan, String> {
+    build_direct_larp_launch_plan_with_context(
+        root,
+        profile,
+        LaunchContext {
+            launcher_is_ar,
+            ..LaunchContext::default()
+        },
+    )
+}
+
+/// Build the complete direct engine launch plan with full UI language and GPU/NVIDIA heap context.
+/// Injects `LARP_MAX_RESIDENT_MB=250` ONLY on NVIDIA GPUs with `<= 512 MiB` (or unverified)
+/// shader heap BEFORE applying `user.ps1` overrides.
+pub fn build_direct_larp_launch_plan_with_context(
+    root: &Path,
+    profile: ConsoleProfile,
+    ctx: LaunchContext,
+) -> Result<DirectLaunchPlan, String> {
+    let ws = WorkspacePaths::from_root(root);
+    let rt_dir = ws.runtime_dir;
+    let exe_path = find_engine_exe(&rt_dir).ok_or_else(|| {
+        format!(
+            "LivingPrism Engine not found in {} (expected LivingPrismEngine.exe or larp.exe)",
+            rt_dir.display()
+        )
+    })?;
+
+    let game_dir = read_game_dir(root)
+        .ok_or_else(|| "game-dir.txt is missing or empty — select the game folder first".to_string())?;
+    let title_exe = game_dir.join("game_scarlett_master.exe");
+    if !title_exe.is_file() {
+        return Err(format!(
+            "Game executable not found: {}",
+            title_exe.display()
+        ));
+    }
+
+    let options_path = root.join("options.ini");
+    let opt = if options_path.is_file() {
+        let text = read_config_text_or_empty_if_missing(&options_path)
+            .map_err(|e| format!("Failed reading options.ini: {e}"))?;
+        parse_options_ini(&text)?
+    } else {
+        LaunchOptions::default()
+    };
+
+    let default_cache_dir = ws.cache_dir;
+    let default_data_dir = ws.data_dir;
+    let logs_dir = ws.logs_dir;
+    let log_path = logs_dir.join("play.log");
+    let err_log_path = logs_dir.join("play.log.err");
+
+    // Exact argument vector matching `bin\launch.ps1`:
+    //   run <title_exe> --execute [--console series-s] [--stream-budget <N>] -- -skipToIIS
+    let mut args = vec![
+        "run".to_string(),
+        title_exe.to_string_lossy().into_owned(),
+        "--execute".to_string(),
+    ];
+    if profile == ConsoleProfile::SeriesS {
+        args.push("--console".to_string());
+        args.push("series-s".to_string());
+    }
+    if opt.stream_budget != "default" {
+        args.push("--stream-budget".to_string());
+        args.push(opt.stream_budget.clone());
+    }
+    args.push("--".to_string());
+    args.push("-skipToIIS".to_string());
+
+    // Exact baseline LARP_* environment matching `bin\launch.ps1:44-53`.
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut env_remove: Vec<String> = Vec::new();
+    let mut env_remove_patterns: Vec<String> = Vec::new();
+
+    upsert_env(
+        &mut env,
+        "LARP_CACHE_DIR",
+        &default_cache_dir.to_string_lossy(),
+    );
+    upsert_env(
+        &mut env,
+        "LARP_DATA_DIR",
+        &default_data_dir.to_string_lossy(),
+    );
+    if opt.frame_rate != "default" {
+        upsert_env(&mut env, "LARP_FRAME_RATE", &opt.frame_rate);
+    }
+    upsert_env(
+        &mut env,
+        "LARP_DLSS_PATH",
+        &rt_dir.join("dlss").to_string_lossy(),
+    );
+    upsert_env(
+        &mut env,
+        "LARP_FSR_PATH",
+        &rt_dir.join("fsr").to_string_lossy(),
+    );
+    upsert_env(
+        &mut env,
+        "LARP_XESS_PATH",
+        &rt_dir.join("xess").to_string_lossy(),
+    );
+    upsert_env(&mut env, "LARP_DS_TRIGGERS", "1");
+    upsert_env(&mut env, "LARP_PROMPTS", "auto");
+    if opt.fsr_fg_version != "default" {
+        upsert_env(&mut env, "LARP_FSR_FG_VERSION", &opt.fsr_fg_version);
+    }
+    let addons = crate::config::inspect_addons(root);
+    let menu_lang = if addons.arabic_vice_enabled || ctx.launcher_is_ar {
+        "ar"
+    } else {
+        "en"
+    };
+    upsert_env(&mut env, "LARP_MENU_LANG", menu_lang);
+
+    if should_inject_nvidia_resident_cap(ctx.gpu_vendor, ctx.nv_shader_heap_mb) {
+        upsert_env(
+            &mut env,
+            "LARP_MAX_RESIDENT_MB",
+            NVIDIA_LOW_HEAP_RESIDENT_CAP_MB,
+        );
+    }
+
+    // Apply per-user overrides from `user.ps1` if present (`launch.ps1:55-56`).
+    let user_ps1_path = root.join("user.ps1");
+    if user_ps1_path.is_file() {
+        let ps1_text = read_config_text_or_empty_if_missing(&user_ps1_path)
+            .map_err(|e| format!("Failed reading user.ps1: {e}"))?;
+        let ops = parse_user_ps1_larp_ops(&ps1_text);
+        apply_ps1_env_ops(&mut env, &mut env_remove, &mut env_remove_patterns, &ops);
+    }
+
+    // Refresh cache/data directories from effective post-`user.ps1` environment (`launch.ps1:59`).
+    let cache_dir = find_env_ci(&env, "LARP_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(default_cache_dir);
+    let data_dir = find_env_ci(&env, "LARP_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(default_data_dir);
+
+    Ok(DirectLaunchPlan {
+        exe_path,
+        work_dir: root.to_path_buf(),
+        cache_dir,
+        data_dir,
+        log_path,
+        err_log_path,
+        args,
+        env,
+        env_remove,
+        env_remove_patterns,
+        clear_larp_env_prefix: true,
+        creation_flags: CREATE_NO_WINDOW,
+    })
+}
+
+/// Spawn `bin\larp.exe` directly with `CREATE_NO_WINDOW` (`0x08000000`), redirecting
+/// stdout -> `logs\play.log` and stderr -> `logs\play.log.err`.
+/// Zero `cmd.exe` or `powershell.exe` console windows are ever created.
+pub fn spawn_game_launcher(root: &Path, profile: ConsoleProfile) -> Result<SpawnedGame, String> {
+    spawn_game_launcher_with_lang(root, profile, false)
+}
+
+/// Spawn `LivingPrismEngine.exe` / `larp.exe` directly with explicit launcher language context
+/// for `LARP_MENU_LANG` (still respecting any explicit override in `user.ps1`).
+pub fn spawn_game_launcher_with_lang(
+    root: &Path,
+    profile: ConsoleProfile,
+    launcher_is_ar: bool,
+) -> Result<SpawnedGame, String> {
+    spawn_game_launcher_with_context(
+        root,
+        profile,
+        LaunchContext {
+            launcher_is_ar,
+            ..LaunchContext::default()
+        },
+    )
+}
+
+/// Spawn `LivingPrismEngine.exe` / `larp.exe` directly with full language + NVIDIA heap context.
+pub fn spawn_game_launcher_with_context(
+    root: &Path,
+    profile: ConsoleProfile,
+    ctx: LaunchContext,
+) -> Result<SpawnedGame, String> {
+    let plan = build_direct_larp_launch_plan_with_context(root, profile, ctx)?;
+
+    fs::create_dir_all(&plan.cache_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", plan.cache_dir.display()))?;
+    fs::create_dir_all(&plan.data_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", plan.data_dir.display()))?;
+    if let Some(logs_dir) = plan.log_path.parent() {
+        fs::create_dir_all(logs_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", logs_dir.display()))?;
+    }
+
+    let stdout_file = File::create(&plan.log_path)
+        .map_err(|e| format!("Failed creating {}: {e}", plan.log_path.display()))?;
+    let stderr_file = File::create(&plan.err_log_path)
+        .map_err(|e| format!("Failed creating {}: {e}", plan.err_log_path.display()))?;
+
+    let mut cmd = Command::new(&plan.exe_path);
+    cmd.args(&plan.args)
+        .current_dir(&plan.work_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .creation_flags(plan.creation_flags);
+
+    if plan.clear_larp_env_prefix || !plan.env_remove_patterns.is_empty() {
+        for (k, _) in std::env::vars_os() {
+            let ks = k.to_string_lossy();
+            let remove_larp = plan.clear_larp_env_prefix
+                && ks
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(b"LARP_"));
+            let remove_pat = plan
+                .env_remove_patterns
+                .iter()
+                .any(|pat| wildcard_match_ascii_ci(pat, &ks));
+            if remove_larp || remove_pat {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+    for k in &plan.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &plan.env {
+        cmd.env(k, v);
+    }
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(cmd);
+            let _ = fs::remove_file(&plan.err_log_path);
+            return Err(format!("Failed to start {}: {e}", plan.exe_path.display()));
+        }
+    };
+
+    Ok(SpawnedGame {
+        child,
+        log_path: plan.log_path,
+        err_log_path: plan.err_log_path,
+    })
+}
+
+/// Merge `logs\play.log.err` into `logs\play.log` and delete `play.log.err` on process exit
+/// (matching `bin\launch.ps1:77-78` exactly).
+pub fn finalize_game_logs(log_path: &Path, err_log_path: &Path) {
+    if let Ok(err_bytes) = fs::read(err_log_path) {
+        if !err_bytes.is_empty()
+            && let Ok(mut out) = OpenOptions::new().create(true).append(true).open(log_path)
+        {
+            let _ = out.write_all(&err_bytes);
+        }
+        let _ = fs::remove_file(err_log_path);
+    }
+}
+
+/// Open an external HTTPS URL in the user's default browser via `ShellExecuteW`.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Refusing non-HTTPS URL".to_string());
+    }
+    let h_url = HSTRING::from(url);
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(h_url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        Err(format!("ShellExecuteW failed with code {}", ret.0 as isize))
+    } else {
+        Ok(())
+    }
+}
+
+/// Open the runtime `logs` directory (or runtime root if `logs` does not exist yet).
+pub fn open_logs_folder(root: &Path) -> Result<(), String> {
+    let logs = root.join("logs");
+    let target = if logs.is_dir() { logs } else { root.to_path_buf() };
+    let h_path = HSTRING::from(target.as_os_str());
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(h_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        Err(format!("Failed to open logs folder ({})", ret.0 as isize))
+    } else {
+        Ok(())
+    }
+}
+
+/// Parse the reported NVIDIA driver shader-heap size in MiB (e.g. `512 MiB`, `1024 MiB`,
+/// `2048 MiB`, `2048 MB`, `2 GiB`, or `0x001ABC0F` hex/byte values) from
+/// `LivingPrismEngine.exe nv-profile` stdout/stderr.
+///
+/// Safety guards:
+/// - If any `0x001ABC0F` / `heap` / `profile` / `drs` line explicitly reports `"not set"` or
+///   `"not found"`, returns `None` immediately (never falls through to VRAM/RAM lines!).
+/// - Excludes lines mentioning VRAM / RAM / dedicated adapter memory from the Pass 2 fallback.
+/// - Strips from `"recommended"` or `"--mb"` onward before extracting sizes (`64..=65536` MiB).
+pub fn parse_nvidia_shader_heap_mb(output: &str) -> Option<u32> {
+    fn is_ignored_line(low: &str) -> bool {
+        low.contains("usage:")
+            || low.contains("error:")
+            || low.contains("failed")
+            || low.contains("not found")
+            || low.contains("not set")
+    }
+
+    fn is_heap_subject_line(low: &str) -> bool {
+        low.contains("0x001abc0f")
+            || low.contains("0x1abc0f")
+            || low.contains("heap")
+            || low.contains("profile")
+            || low.contains("drs")
+    }
+
+    fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+        let hb = haystack.as_bytes();
+        let wb = word.as_bytes();
+        if wb.is_empty() || wb.len() > hb.len() {
+            return false;
+        }
+        let mut start = 0usize;
+        while let Some(rel) = haystack[start..].find(word) {
+            let idx = start + rel;
+            let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+            let right_idx = idx + wb.len();
+            let right_ok = right_idx == hb.len() || !hb[right_idx].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    }
+
+    fn is_hardware_memory_line(low: &str) -> bool {
+        low.contains("vram")
+            || low.contains("dedicated")
+            || low.contains("adapter")
+            || contains_ascii_word(low, "ram")
+    }
+
+    fn strip_hint_suffix(line: &str) -> &str {
+        let low = line.to_ascii_lowercase();
+        let cut = ["recommended", "--mb"]
+            .iter()
+            .filter_map(|needle| low.find(needle))
+            .min();
+        match cut {
+            Some(idx) => &line[..idx],
+            None => line,
+        }
+    }
+
+    fn extract_first_mb(line: &str) -> Option<u32> {
+        let active = strip_hint_suffix(line);
+        let bytes = active.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let end = i;
+            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let mut u = end;
+            while u < bytes.len() && (bytes[u] == b' ' || bytes[u] == b'\t') {
+                u += 1;
+            }
+            let rem = &bytes[u..];
+            let (unit_len, is_gb) = if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"mib") {
+                (3, false)
+            } else if rem.len() >= 2 && rem[..2].eq_ignore_ascii_case(b"mb") {
+                (2, false)
+            } else if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"gib") {
+                (3, true)
+            } else if rem.len() >= 2 && rem[..2].eq_ignore_ascii_case(b"gb") {
+                (2, true)
+            } else {
+                (0, false)
+            };
+            if unit_len == 0 {
+                continue;
+            }
+            if rem
+                .get(unit_len)
+                .is_some_and(u8::is_ascii_alphanumeric)
+            {
+                continue;
+            }
+            if let Ok(val) = active[start..end].parse::<u32>() {
+                if is_gb {
+                    if (1..=64).contains(&val) {
+                        return Some(val * 1024);
+                    }
+                } else if (64..=65_536).contains(&val) {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    /// Parse raw hex (`0x20000000` -> `512 MiB`) or decimal byte counts (`536870912` -> `512 MiB`)
+    /// appearing AFTER a `0x001ABC0F` / `0x1ABC0F` DRS setting identifier.
+    fn extract_drs_bytes_as_mb(line: &str) -> Option<u32> {
+        let active = strip_hint_suffix(line);
+        let low = active.to_ascii_lowercase();
+        let after_key = if let Some(pos) = low.find("0x001abc0f") {
+            &active[pos + "0x001abc0f".len()..]
+        } else {
+            let pos = low.find("0x1abc0f")?;
+            &active[pos + "0x1abc0f".len()..]
+        };
+        const MIN_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_BYTES: u64 = 65_536 * 1024 * 1024;
+        for raw_tok in after_key.split(|c: char| !(c.is_ascii_alphanumeric())) {
+            if raw_tok.is_empty() {
+                continue;
+            }
+            let bytes_opt = if let Some(hex) = raw_tok
+                .strip_prefix("0x")
+                .or_else(|| raw_tok.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else if raw_tok.bytes().all(|b| b.is_ascii_digit()) {
+                raw_tok.parse::<u64>().ok()
+            } else {
+                None
+            };
+            if let Some(b) = bytes_opt
+                && (MIN_BYTES..=MAX_BYTES).contains(&b)
+            {
+                let mb = (b / (1024 * 1024)) as u32;
+                if (64..=65_536).contains(&mb) {
+                    return Some(mb);
+                }
+            }
+        }
+        None
+    }
+
+    // Pass 0 (fail-closed): if the tool explicitly reports the DRS/heap profile is unset/missing,
+    // immediately return `None` so Pass 2 can NEVER misread an unrelated VRAM/RAM line!
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if is_heap_subject_line(&low) && (low.contains("not set") || low.contains("not found")) {
+            return None;
+        }
+    }
+
+    // Pass 1a: strictly prefer lines explicitly referencing shader heap / DRS 0x001ABC0F / profile.
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if is_ignored_line(&low) || !is_heap_subject_line(&low) {
+            continue;
+        }
+        if let Some(mb) = extract_first_mb(line) {
+            return Some(mb);
+        }
+        if let Some(mb) = extract_drs_bytes_as_mb(line) {
+            return Some(mb);
+        }
+    }
+
+    // Pass 1b: secondary preference for non-hardware-memory lines mentioning `current` or `size`.
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if is_ignored_line(&low) || is_hardware_memory_line(&low) {
+            continue;
+        }
+        if low.contains("current") || low.contains("size") {
+            if let Some(mb) = extract_first_mb(line) {
+                return Some(mb);
+            }
+            if let Some(mb) = extract_drs_bytes_as_mb(line) {
+                return Some(mb);
+            }
+        }
+    }
+
+    // Pass 2: fallback to first `<N> MiB` / `<N> GiB` on any non-error, non-VRAM/RAM line.
+    for line in output.lines() {
+        let low = line.to_ascii_lowercase();
+        if is_ignored_line(&low) || is_hardware_memory_line(&low) {
+            continue;
+        }
+        if let Some(mb) = extract_first_mb(line) {
+            return Some(mb);
+        }
+    }
+    None
+}
+
+/// Fast, bounded probe running `<engine_exe> nv-profile` (`CREATE_NO_WINDOW`, 3-second timeout)
+/// to read the active NVIDIA driver shader-heap size (`512` / `1024` / `2048` MiB).
+/// Strictly read-only, rejects symlink/junction binaries, requires exit code 0, and kills on timeout.
+pub fn probe_nvidia_shader_heap_mb(engine_exe: &Path) -> Option<u32> {
+    if !engine_exe.is_file() || crate::uninstall::is_link_reparse_point(engine_exe) {
+        return None;
+    }
+    let mut child = Command::new(engine_exe)
+        .arg("nv-profile")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+
+    const MAX_CAPTURE_BYTES: u64 = 64 * 1024;
+    let out_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut exit_status = None;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                exit_status = Some(st);
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => break,
+        }
+    }
+    let Some(status) = exit_status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let mut combined = String::new();
+    if let Some(h) = out_handle
+        && let Ok(bytes) = h.join()
+    {
+        combined.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    if let Some(h) = err_handle
+        && let Ok(bytes) = h.join()
+    {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&bytes));
+    }
+
+    if !status.success() {
+        return None;
+    }
+
+    parse_nvidia_shader_heap_mb(&combined)
+}
+
+/// RAII wrapper around an elevated Win32 process handle returned by `ShellExecuteExW`.
+/// Safely transferable across threads and guaranteed to call `CloseHandle` on drop.
+pub struct ElevatedProcessHandle(HANDLE);
+
+// SAFETY: Win32 kernel process `HANDLE` values are process-wide and safely moved across threads
+// for `WaitForSingleObject` and `CloseHandle`.
+unsafe impl Send for ElevatedProcessHandle {}
+
+impl ElevatedProcessHandle {
+    /// Wrap a raw Win32 process handle returned by `ShellExecuteExW`.
+    pub(crate) fn from_raw(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    /// Wait up to `timeout_ms` for the elevated process to exit.
+    /// Returns `true` once the process has signaled/exited (or wait errored), `false` if still running.
+    pub fn wait_slice(&self, timeout_ms: u32) -> bool {
+        let res = unsafe { WaitForSingleObject(self.0, timeout_ms) };
+        res != WAIT_TIMEOUT
+    }
+}
+
+impl Drop for ElevatedProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Request UAC elevation via `ShellExecuteExW("runas", SEE_MASK_NOCLOSEPROCESS)` to invoke
+/// `<engine_exe> nv-profile --mb 2048`, explicitly distinguishing user UAC cancellation
+/// (`ERROR_CANCELLED`) from real failures (reparse points, missing binary, ShellExecute error).
+pub fn launch_nvidia_shader_heap_2048_elevated(
+    root: &Path,
+) -> Result<ElevatedLaunchOutcome, String> {
+    let ws = WorkspacePaths::from_root(root);
+    if crate::uninstall::is_reparse_point(&ws.root)
+        || crate::uninstall::is_reparse_point(&ws.runtime_dir)
+    {
+        return Err(format!(
+            "Refusing elevated execution inside symlink/reparse point: {}",
+            ws.root.display()
+        ));
+    }
+    let exe = ws.engine_exe().ok_or_else(|| {
+        "LivingPrism Engine executable not found; unpack or install the engine first.".to_string()
+    })?;
+    if crate::uninstall::is_reparse_point(&exe) {
+        return Err(format!(
+            "Refusing elevated execution of symlink/reparse point binary: {}",
+            exe.display()
+        ));
+    }
+    let h_exe = HSTRING::from(exe.as_os_str());
+    let h_dir = HSTRING::from(ws.root.as_os_str());
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(h_exe.as_ptr()),
+        lpParameters: w!("nv-profile --mb 2048"),
+        lpDirectory: PCWSTR(h_dir.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
+        if is_uac_cancelled_error(&e) {
+            return Ok(ElevatedLaunchOutcome::UserCancelled);
+        }
+        return Err(format!(
+            "Failed launching elevated NVIDIA 2048 MB shader-heap profile ({e})"
+        ));
+    }
+    if sei.hProcess.is_invalid() {
+        Ok(ElevatedLaunchOutcome::Started(None))
+    } else {
+        Ok(ElevatedLaunchOutcome::Started(Some(ElevatedProcessHandle(
+            sei.hProcess,
+        ))))
+    }
+}
+
+/// Request UAC elevation via `ShellExecuteExW("runas")` to invoke `<engine_exe> nv-profile --mb 2048`
+/// so NVIDIA GPUs receive 2048 MiB driver shader-heap headroom in one click without CMD.
+pub fn apply_nvidia_shader_heap_2048(root: &Path) -> Result<(), String> {
+    match launch_nvidia_shader_heap_2048_elevated(root)? {
+        ElevatedLaunchOutcome::Started(_) => Ok(()),
+        ElevatedLaunchOutcome::UserCancelled => {
+            Err("UAC elevation cancelled by user".to_string())
+        }
+    }
+}
+
+struct FolderDialogComGuard(bool);
+
+impl Drop for FolderDialogComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct OwnedWin32Event(HANDLE);
+
+// SAFETY: Win32 manual-reset event `HANDLE` values are process-wide kernel objects safe to
+// signal (`SetEvent`) and wait on (`MsgWaitForMultipleObjects`) across threads; `CloseHandle`
+// runs only once the final `Arc<OwnedWin32Event>` drops.
+unsafe impl Send for OwnedWin32Event {}
+unsafe impl Sync for OwnedWin32Event {}
+
+impl Drop for OwnedWin32Event {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct SignalEventOnDrop(Arc<OwnedWin32Event>);
+
+impl Drop for SignalEventOnDrop {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(self.0.0) };
+    }
+}
+
+struct OwnerModalGuard(HWND);
+
+impl OwnerModalGuard {
+    fn lock(owner: HWND) -> Self {
+        let _ = unsafe { EnableWindow(owner, false) };
+        Self(owner)
+    }
+}
+
+impl Drop for OwnerModalGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() && unsafe { IsWindow(Some(self.0)) }.as_bool() {
+            let _ = unsafe { EnableWindow(self.0, true) };
+            let _ = unsafe { SetForegroundWindow(self.0) };
+        }
+    }
+}
+
+fn show_folder_dialog_sta(
+    owner: HWND,
+    initial_dir: Option<&Path>,
+    title: &str,
+) -> Option<PathBuf> {
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let mut opts = unsafe { dialog.GetOptions() }.ok()?;
+    opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+    unsafe { dialog.SetOptions(opts) }.ok()?;
+    let h_title = HSTRING::from(title);
+    let _ = unsafe { dialog.SetTitle(&h_title) };
+
+    if let Some(dir) = initial_dir
+        && dir.is_dir()
+    {
+        let h_dir = HSTRING::from(dir.as_os_str());
+        if let Ok(item) =
+            unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&h_dir, None) }
+        {
+            let _ = unsafe { dialog.SetFolder(&item) };
+        }
+    }
+
+    let owner_opt = if owner.0.is_null() { None } else { Some(owner) };
+    if unsafe { dialog.Show(owner_opt) }.is_err() {
+        return None;
+    }
+    let item = unsafe { dialog.GetResult() }.ok()?;
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    let chosen = unsafe { pwstr.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
+    chosen.map(PathBuf::from)
+}
+
+/// Open the native Windows Vista+ `IFileOpenDialog` folder picker with a caller-provided title.
+/// Handles `S_OK`, `S_FALSE` (already STA), and `RPC_E_CHANGED_MODE` (already MTA -> dedicated
+/// STA helper thread without cross-thread HWND deadlock, pumping UI messages while waiting).
+pub fn pick_folder_dialog(owner: HWND, initial_dir: Option<&Path>, title: &str) -> Option<PathBuf> {
+    let hr_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr_init == RPC_E_CHANGED_MODE {
+        let init_owned = initial_dir.map(Path::to_path_buf);
+        let title_owned = title.to_string();
+
+        let ev_raw = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let ev = Arc::new(OwnedWin32Event(ev_raw));
+        let ev_worker = Arc::clone(&ev);
+
+        let owned_by_cur_thread = !owner.0.is_null()
+            && unsafe { GetWindowThreadProcessId(owner, None) } == unsafe { GetCurrentThreadId() };
+        let _modal_guard = if owned_by_cur_thread {
+            Some(OwnerModalGuard::lock(owner))
+        } else {
+            None
+        };
+
+        // NEVER pass a cross-thread `owner` HWND to `IFileOpenDialog::Show` on a helper thread
+        // (attaching cross-thread input queues deadlocks modal message loops).
+        let handle = std::thread::Builder::new()
+            .name("livingprism-pick-folder".to_string())
+            .spawn(move || {
+                let _signal = SignalEventOnDrop(ev_worker);
+                let hr_sta = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                if hr_sta.is_err() {
+                    return None;
+                }
+                let _guard = FolderDialogComGuard(true);
+                show_folder_dialog_sta(HWND::default(), init_owned.as_deref(), &title_owned)
+            })
+            .ok()?;
+
+        if owned_by_cur_thread {
+            let handles = [ev.0];
+            'wait_loop: loop {
+                let wait = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT) };
+                if wait == WAIT_OBJECT_0 {
+                    break 'wait_loop;
+                }
+                if wait == windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                    let mut msg = MSG::default();
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        if msg.message == WM_QUIT {
+                            unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                            break 'wait_loop;
+                        }
+                        let _ = unsafe { TranslateMessage(&msg) };
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                } else {
+                    break 'wait_loop;
+                }
+            }
+        }
+
+        // Join helper thread before releasing `_modal_guard` (`Arc<OwnedWin32Event>` also guarantees
+        // `CloseHandle` cannot run before `SetEvent` even on unwind).
+        return handle.join().ok().flatten();
+    }
+    if hr_init.is_err() {
+        return None;
+    }
+    let _guard = FolderDialogComGuard(true);
+    show_folder_dialog_sta(owner, initial_dir, title)
+}

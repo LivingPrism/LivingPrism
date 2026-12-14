@@ -1,0 +1,280 @@
+//! D3D12.X on host D3D12.
+//!
+//! D3D12.X records commands from code inlined into the title, which writes
+//! packets into the command list while its put pointer is below a limit and
+//! calls the list's method otherwise. Our lists keep the limits at zero, so
+//! every command arrives here as a call, to be run on host D3D12. The
+//! title's GPU addresses are CPU addresses (console memory is unified).
+//!
+//! [`device`] is the device object titles create, [`dxgi`] its adapter side,
+//! [`resource`] heaps and resources, [`fence`] fences, [`queue`] command
+//! queues, [`list`] command allocators and lists, [`descriptor`]
+//! descriptor heaps, [`root`] root signatures, [`query`] query heaps,
+//! [`signature`] command signatures, [`pipeline`] pipeline states,
+//! [`frame`] frame pacing, [`object`] what all console graphics objects
+//! share, [`console`] which console model the title sees. Planned:
+//! `present` (swap chain).
+
+mod submitahead;
+mod submitzones;
+pub mod framewaits;
+#[cfg(feature = "aftermath")]
+mod aftermath;
+mod allocators;
+mod amdgen;
+mod askwhy;
+mod texheap;
+mod barriers;
+mod byteviews;
+mod pix;
+mod made;
+mod heaps;
+mod sparse;
+pub mod cardmem;
+mod hostmem;
+mod poolheap;
+mod ownedslab;
+mod copyheaps;
+mod cullfirst;
+pub mod heapfeed;
+/// What ends the host's render passes, counted.
+#[cfg(feature = "diagnostics")]
+mod passes;
+pub mod pager;
+pub mod pieces;
+/// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod mips;
+mod bufobj;
+/// The title's freed view slots, held back from its pool while lists in flight can name them.
+pub mod slotfree;
+/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+mod shows;
+/// Diagnostics: the slots a material's texture-index table names, by what each names.
+#[cfg(feature = "diagnostics")]
+pub mod tableslots;
+pub mod bvh;
+pub mod dlss;
+pub(crate) mod mip_bias;
+pub mod dlssfg;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
+pub mod slfg;
+pub mod ffx;
+pub mod fsr;
+mod fsrfg;
+mod mvfg;
+pub mod capture;
+pub mod console;
+pub mod antilag;
+pub mod copyback;
+#[cfg(feature = "diagnostics")]
+mod constcheck;
+#[cfg(feature = "diagnostics")]
+pub mod passrec;
+#[cfg(feature = "diagnostics")]
+mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
+pub mod descriptor;
+pub mod device;
+mod draw;
+mod drivercache;
+mod perf_flags;
+pub use perf_flags::opt_fence_wait;
+pub mod dxgi;
+pub mod fence;
+pub mod frame;
+mod finals;
+pub mod cardzones;
+mod fillclose;
+mod formatviews;
+mod halves;
+pub mod hdr;
+pub mod hwinfo;
+pub(crate) mod hudless;
+mod host;
+pub mod autotune;
+pub mod nvapi;
+mod indirect;
+pub mod list;
+#[cfg(feature = "diagnostics")]
+mod loopreport;
+pub mod object;
+pub mod overlay;
+mod output_mode;
+pub mod pipeline;
+mod primitive;
+pub mod query;
+pub mod queue;
+pub mod queues;
+mod record_stats;
+pub mod reflex;
+pub mod regions;
+mod residency;
+pub mod resource;
+pub mod root;
+pub mod rootsize;
+pub mod rr;
+mod rt;
+mod sampler;
+mod sessionwatch;
+pub mod shader_cache;
+pub mod shader_replace;
+pub mod sharpen;
+mod memory;
+mod shadow;
+mod safecopy;
+mod staging;
+#[cfg(feature = "diagnostics")]
+mod nullviews;
+#[cfg(feature = "diagnostics")]
+mod skinstat;
+pub mod signature;
+pub mod texevents;
+#[cfg(feature = "diagnostics")]
+mod pickwatch;
+#[cfg(feature = "diagnostics")]
+mod texlevels;
+mod tdr;
+mod texture;
+mod titleviews;
+pub mod planes;
+pub mod loading_screen;
+mod stall;
+pub mod streamed;
+pub mod tablefill;
+mod vmcalls;
+mod watch;
+pub mod wcheap;
+pub mod wcdemand;
+#[cfg(feature = "diagnostics")]
+mod writers;
+
+pub use host::{
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+    on_failure, on_frame_thread, on_present_tick, on_presenter_message, on_report, set_borderless,
+};
+pub use loading_screen::set_loading_screen_active;
+pub use output_mode::{set_default_present_cap, set_present_size};
+pub use planes::{UiThemeMode, set_ui_charcoal_theme, set_ui_theme_mode};
+pub use hostmem::title_wc_heap;
+pub use titleviews::title_memory_view;
+
+/// The physical GPU vendor recorded during host adapter selection (pre-spoof),
+/// if the host device has been initialized.
+pub fn detected_vendor() -> Option<hwinfo::Vendor> {
+    host::selected_vendor_id().map(hwinfo::Vendor::of)
+}
+
+/// Whether a default-on environment switch (`name`) is enabled (false only for
+/// explicit `0` / `off` / `false` / `no`).
+pub(crate) fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+/// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
+/// that maps (`unmap` false) or takes away (true) a view of title memory,
+/// timed with our own memory-map calls in diagnostics builds.
+pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
+    let _zone = if unmap {
+        larp_tracy::zone!("title memory: unmap a view")
+    } else {
+        larp_tracy::zone!("title memory: map a view")
+    };
+    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
+}
+/// The runtime's memory-map calls other than mapping a view into a
+/// placeholder and taking one away ([`mapping_call`]).
+#[derive(Clone, Copy)]
+pub enum MappingCall {
+    /// Splitting a placeholder around a range before mapping a view there,
+    /// or joining the placeholders a range lies over.
+    Split,
+}
+/// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
+/// timed with our own memory-map calls in diagnostics builds; `ok` says
+/// whether it did what it was asked (a split that failed is counted apart).
+pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
+    let _zone = match kind {
+        MappingCall::Split => larp_tracy::zone!("title memory: split a placeholder"),
+    };
+    vmcalls::timed(f, |r| match kind {
+        MappingCall::Split if ok(r) => vmcalls::Vm::Split,
+        MappingCall::Split => vmcalls::Vm::SplitFailed,
+    })
+}
+/// Diagnostics, for the runtime's changes of mapping: counts `n` under
+/// `what` (0 scattered mappings, 1 their pages, 2 their runs of addresses
+/// that follow one another, 3 pages mapped where they are shown already,
+/// 4 placeholder splits not made as the range was known to be one
+/// placeholder, 5 of those mappings failing all the same).
+pub fn mapping_note(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_note(what, n);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (what, n);
+}
+/// Where a change of title memory's mapping comes from ([`mapping_change`]).
+#[derive(Clone, Copy)]
+pub enum MappingOrigin {
+    /// `XMemMapPhysicalPages` called by `XMemMapPhysicalPagesScatter`, page
+    /// by page.
+    Scatter,
+    /// `XMemMapPhysicalPages` called by the title, returning to `at`; the
+    /// title's image is at `image` (0 unknown).
+    Title { at: usize, image: usize },
+}
+/// Diagnostics: one change of title memory's mapping from `origin`, mapping
+/// (`map`) or clearing `pages` pages.
+pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_change(origin, map, pages);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (origin, map, pages);
+}
+pub use watch::{
+    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+    title_memory_remapping,
+    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+};
+
+pub mod hud_layout;
+pub use host::present_window;
+
+/// Cleanly shuts down NVIDIA NGX (`NVSDK_NGX_D3D12_Shutdown1`) and Streamline
+/// (`slShutdown`) in NVIDIA's required lifecycle order before process exit:
+/// 1. Block new NGX/Streamline recordings (`begin_shutdown`).
+/// 2. Drain `dlssfg` in-flight command lists and wait until both `dlss::in_flight_evals()`
+///    reaches 0 and the host D3D12 graphics queue finishes all submitted work.
+/// 3. Only after GPU idle is confirmed, invoke `Shutdown1` and `slShutdown` so NGX
+///    internal GPU heaps are never freed underneath active command lists.
+pub fn shutdown_nvidia() {
+    let ngx_was_on = dlss::begin_shutdown();
+    let sl_was_on = slfg::begin_shutdown();
+    if !ngx_was_on && !sl_was_on {
+        return;
+    }
+    let fg_drained = dlssfg::shutdown_drain();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    while dlss::in_flight_evals() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let evals_clear = dlss::in_flight_evals() == 0;
+    let gpu_idle = fg_drained
+        && evals_clear
+        && host::wait_graphics_idle_for_shutdown(remaining.max(std::time::Duration::from_millis(250)));
+    if gpu_idle {
+        dlss::finish_shutdown();
+        slfg::finish_shutdown();
+    } else {
+        tracing::warn!(
+            fg_drained,
+            in_flight_evals = dlss::in_flight_evals(),
+            "shutdown_nvidia: GPU work still active at exit; skipping NGX/Streamline teardown to avoid device removal"
+        );
+    }
+}

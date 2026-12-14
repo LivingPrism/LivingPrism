@@ -1,0 +1,8046 @@
+//! Editorial Matte Charcoal + Warm Gold Native Win32 / Direct2D / DirectWrite UI (`v2.4.1`)
+//! with Custom Borderless Integrated Titlebar + Geometric Gold Logo, 4-Tab Sidebar Navigation
+//! (mirrored Right in Arabic RTL), 0%-Idle-CPU Micro-Animations, Scrollable AAA PC Graphics,
+//! Official WinHTTP Runtime Downloader, Safe Built-In Uninstaller, and Headless WIC Snapshotter.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{COLORREF, GENERIC_WRITE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DEBUG_LEVEL_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, HDC, InvalidateRect, PAINTSTRUCT,
+    ScreenToClient, SelectObject, SetDIBitsToDevice, UpdateWindow,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory, WICBitmapCacheOnLoad,
+    WICBitmapEncoderNoCache,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GWL_EXSTYLE, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    HICON, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsWindowVisible, KillTimer,
+    LR_DEFAULTCOLOR, LR_SHARED, LWA_ALPHA, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SM_CXMAXTRACK,
+    SM_CXSCREEN, SM_CYMAXTRACK,
+    SM_CYSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SendNotifyMessageW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+use windows_numerics::Vector2;
+
+use crate::amdnr::{AMDNR_OFFICIAL_URL, AmdnrStatus, inspect_amdnr};
+use crate::cache_prune::{
+    PruneReport, ShaderCacheCap, ShaderCacheStats, format_gb_short, inspect_shader_cache,
+    prune_shader_cache_if_needed,
+};
+use crate::config::{
+    AddonState, AddonsStatus, EngineTweaksStatus, HealthReport, WorkspaceMode, WorkspacePaths,
+    cycle_arabic_vice_font, inspect_addons, inspect_engine_tweaks, inspect_health,
+    rollback_latest, set_prewarm_mode, set_shader_cache_cap, toggle_arabic_vice,
+    toggle_custom_loading_screen, toggle_living_vice, write_game_dir,
+};
+use crate::diagnostics::{
+    ENGINE_LAUNCH_MUTEX_NAME, ElevatedLaunchOutcome, LAUNCHER_GUI_MUTEX_NAME, MutexAcquireOutcome,
+    NamedMutexGuard, TdrProtectionState, TdrStatus, focus_existing_window_by_class,
+    is_engine_process_running, launch_tdr_guard_elevated, probe_tdr_status,
+};
+use crate::graphics::{GraphicsSettingId, GraphicsSettings, apply_graphics_settings};
+use crate::hardware::{
+    GpuVendor, MemoryCommitInfo, SystemSpecs, detect_memory_commit_info, detect_system_specs,
+};
+use crate::recommender::{
+    ConsoleProfile, Preset, Recommendation, apply_recommendation, recommend,
+};
+use crate::runner::{
+    ElevatedProcessHandle, LaunchContext, finalize_game_logs,
+    launch_nvidia_shader_heap_2048_elevated, open_logs_folder, open_url, pick_folder_dialog,
+    probe_nvidia_shader_heap_mb, should_inject_nvidia_resident_cap,
+    spawn_game_launcher_with_context,
+};
+use crate::runtime_dl::{
+    AGILITY_SDK_VERSION, DLSS_SDK_VERSION, DownloadState, FSR_SDK_VERSION, XESS_SDK_VERSION,
+    download_and_install_agility_sdk, download_and_install_dlss_runtime,
+    download_and_install_fsr_runtime, download_and_install_xess_runtime,
+    download_missing_official_runtimes, fetch_latest_amdnr_release_url,
+    import_amdnr_from_folder_with_progress,
+};
+use crate::saves::{
+    DetectedSave, SaveBackupReason, SaveBackupSlot, SaveSummary, confirm_save_import_dialog,
+    confirm_save_restore_dialog, create_rolling_save_backup, dir_has_any_entries,
+    discover_external_saves, format_bytes_short, format_mtime_short, import_saves_from,
+    infer_source_label, inspect_saves_dir, inspect_workspace_saves, list_save_backups,
+    resolve_saves_dir, restore_save_backup, toggle_save_backup_lock, workspace_saves_dir,
+};
+use crate::uninstall::{
+    build_uninstall_plan, confirm_uninstall_dialog, default_shortcut_paths, execute_uninstall_plan,
+    is_path_equal_or_child_ci, register_hkcu_uninstall_if_managed,
+};
+
+pub const LOGICAL_W: f32 = 1080.0;
+pub const LOGICAL_H: f32 = 680.0;
+pub const TITLEBAR_H: f32 = 38.0;
+const SIDEBAR_W: f32 = 208.0;
+
+// Scrollable Graphics viewport geometry (DIP).
+const GFX_VIEW_TOP: f32 = 152.0;
+const GFX_VIEW_BOTTOM: f32 = 648.0;
+const GFX_VIEW_H: f32 = GFX_VIEW_BOTTOM - GFX_VIEW_TOP;
+const GFX_ROW_H: f32 = 42.0;
+const GFX_CONTENT_H: f32 = 546.0;
+pub const GFX_MAX_SCROLL: f32 = GFX_CONTENT_H - GFX_VIEW_H;
+
+pub const MAIN_WINDOW_CLASS_NAME: PCWSTR = w!("LivingPrismMainWindowClass");
+
+const WM_APP_GAME_EXITED: u32 = WM_APP + 101;
+const WM_APP_DL_PROGRESS: u32 = WM_APP + 102;
+const WM_APP_NV_HEAP_PROBED: u32 = WM_APP + 103;
+const WM_APP_TDR_PROBED: u32 = WM_APP + 104;
+const WM_APP_CACHE_STATS: u32 = WM_APP + 105;
+const WM_APP_CACHE_PRUNED: u32 = WM_APP + 106;
+const TIMER_ANIM_ID: usize = 1;
+const TIMER_ANIM_MS: u32 = 16;
+
+const STARTUP_FADE_SECS: f32 = 0.24;
+const STARTUP_TOTAL_SECS: f32 = 0.38;
+const TAB_ANIM_SECS: f32 = 0.18;
+
+const GWL_USERDATA_IDX: windows::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX =
+    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
+
+/// Smooth cubic ease-out curve (`0.0 -> 1.0`, clamped).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Ar,
+}
+
+impl Lang {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::En => Self::Ar,
+            Self::Ar => Self::En,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Play,
+    Graphics,
+    Mods,
+    Runtime,
+}
+
+impl ActiveTab {
+    const fn nav_y(self) -> f32 {
+        match self {
+            Self::Play => 56.0,
+            Self::Graphics => 102.0,
+            Self::Mods => 148.0,
+            Self::Runtime => 194.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlId {
+    // Custom integrated titlebar window controls
+    BtnWinMin,
+    BtnWinClose,
+    // Sidebar navigation & utilities
+    NavPlay,
+    NavGraphics,
+    NavMods,
+    NavRuntime,
+    BtnLang,
+    BtnOpenLogs,
+    BtnRollback,
+    // Play tab
+    BtnFixNvidiaHeap,
+    BtnProfileSeriesX,
+    BtnProfileSeriesS,
+    BtnPlay,
+    BtnPresetMaxFps,
+    BtnPresetBalanced,
+    BtnPresetUltraRr,
+    BtnApplySmart,
+    // Graphics tab (AAA PC Settings)
+    BtnGfxPresetMaxFps,
+    BtnGfxPresetBalanced,
+    BtnGfxPresetUltraRr,
+    BtnGfxRecommended,
+    BtnGfxRollback,
+    BtnGfxApply,
+    BtnGetAmdnr,
+    GfxStepPrev(GraphicsSettingId),
+    GfxStepNext(GraphicsSettingId),
+    // Mods & Arabic tab
+    BtnToggleLivingVice,
+    BtnToggleArabicVice,
+    BtnCycleFont,
+    BtnToggleCustomLoading,
+    BtnPrewarmSmart,
+    BtnPrewarmFull,
+    BtnImportSaveBrowse,
+    BtnImportSaveLatest,
+    BtnSaveBackupPrev,
+    BtnSaveBackupNext,
+    BtnSaveBackupToggleLock,
+    BtnSaveBackupRestore,
+    BtnBrowseGameDir,
+    // Runtime & About tab
+    BtnSetupMissingRuntimes,
+    BtnDownloadAgilitySdk,
+    BtnDownloadFsr,
+    BtnDownloadDlss,
+    BtnDownloadXess,
+    BtnNvidiaHeap2048,
+    BtnCancelDownload,
+    BtnImportAmdnr,
+    BtnFetchAmdnrRelease,
+    BtnToggleTdrGuard,
+    BtnCacheCapOff,
+    BtnCacheCap10,
+    BtnCacheCap15,
+    BtnCacheCap20,
+    BtnPruneCacheNow,
+    BtnUninstall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct Toast {
+    kind: ToastKind,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HitBox {
+    id: ControlId,
+    rect: D2D_RECT_F,
+    enabled: bool,
+}
+
+/// Visual animation snapshot passed into the renderer (static settled state for offscreen PNGs).
+#[derive(Debug, Clone, Copy)]
+struct RenderAnim {
+    nav_y: f32,
+    slide_y: f32,
+    fade_dim: f32,
+    sweep_x: Option<f32>,
+}
+
+impl RenderAnim {
+    fn settled(tab: ActiveTab) -> Self {
+        Self {
+            nav_y: tab.nav_y(),
+            slide_y: 0.0,
+            fade_dim: 0.0,
+            sweep_x: None,
+        }
+    }
+}
+
+/// Lightweight timer-driven animation controller; strictly kills its Win32 timer once done (`0%` idle CPU).
+struct AnimState {
+    startup_start: Option<Instant>,
+    layered_active: bool,
+    nav_y_from: f32,
+    nav_y_to: f32,
+    nav_y_current: f32,
+    tab_start: Option<Instant>,
+    timer_active: bool,
+}
+
+impl AnimState {
+    fn new(initial_tab: ActiveTab, start_fade: bool) -> Self {
+        let y = initial_tab.nav_y();
+        Self {
+            startup_start: if start_fade { Some(Instant::now()) } else { None },
+            layered_active: start_fade,
+            nav_y_from: y,
+            nav_y_to: y,
+            nav_y_current: y,
+            tab_start: None,
+            timer_active: false,
+        }
+    }
+
+    fn trigger_tab(&mut self, next_tab: ActiveTab) {
+        self.nav_y_from = self.nav_y_current;
+        self.nav_y_to = next_tab.nav_y();
+        self.tab_start = Some(Instant::now());
+    }
+
+    fn is_running(&self) -> bool {
+        self.startup_start.is_some() || self.tab_start.is_some()
+    }
+
+    /// Immediately settle all in-flight animations to their final resting pose.
+    /// Returns `(had_timer, had_layered)` so callers can release Win32 timer & layered style outside `with_app`.
+    fn settle(&mut self, tab: ActiveTab) -> (bool, bool) {
+        let had_timer = self.timer_active;
+        let had_layered = self.layered_active;
+        let y = tab.nav_y();
+        self.startup_start = None;
+        self.tab_start = None;
+        self.layered_active = false;
+        self.timer_active = false;
+        self.nav_y_from = y;
+        self.nav_y_to = y;
+        self.nav_y_current = y;
+        (had_timer, had_layered)
+    }
+
+    /// Advance animation state at `now`. Returns `(layered_alpha_opt, drop_layered, stop_timer)`.
+    fn tick(&mut self, now: Instant) -> (Option<u8>, bool, bool) {
+        let mut set_alpha: Option<u8> = None;
+        let mut drop_layered = false;
+
+        if let Some(st) = self.startup_start {
+            let secs = now.saturating_duration_since(st).as_secs_f32();
+            if self.layered_active {
+                if secs >= STARTUP_FADE_SECS {
+                    set_alpha = Some(255);
+                    drop_layered = true;
+                    self.layered_active = false;
+                } else {
+                    let e = ease_out_cubic(secs / STARTUP_FADE_SECS);
+                    set_alpha = Some((e * 255.0).round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            if secs >= STARTUP_TOTAL_SECS {
+                self.startup_start = None;
+            }
+        }
+
+        if let Some(tt) = self.tab_start {
+            let secs = now.saturating_duration_since(tt).as_secs_f32();
+            let e = ease_out_cubic(secs / TAB_ANIM_SECS);
+            self.nav_y_current = self.nav_y_from + (self.nav_y_to - self.nav_y_from) * e;
+            if secs >= TAB_ANIM_SECS {
+                self.nav_y_current = self.nav_y_to;
+                self.tab_start = None;
+            }
+        }
+
+        let stop_timer = self.timer_active && !self.is_running();
+        if stop_timer {
+            self.timer_active = false;
+        }
+        (set_alpha, drop_layered, stop_timer)
+    }
+
+    fn current_render_anim(&self, tab: ActiveTab) -> RenderAnim {
+        let now = Instant::now();
+        let mut slide_y = 0.0f32;
+        let mut fade_dim = 0.0f32;
+        let mut sweep_x: Option<f32> = None;
+
+        if let Some(st) = self.startup_start {
+            let t = (now.saturating_duration_since(st).as_secs_f32() / STARTUP_TOTAL_SECS)
+                .clamp(0.0, 1.0);
+            let e = ease_out_cubic(t);
+            slide_y = 10.0 * (1.0 - e);
+            if t < 0.98 {
+                sweep_x = Some(LOGICAL_W * e);
+            }
+        }
+
+        if let Some(tt) = self.tab_start {
+            let t = (now.saturating_duration_since(tt).as_secs_f32() / TAB_ANIM_SECS)
+                .clamp(0.0, 1.0);
+            let e = ease_out_cubic(t);
+            slide_y = slide_y.max(8.0 * (1.0 - e));
+            fade_dim = 0.24 * (1.0 - e);
+        }
+
+        let nav_y = if self.tab_start.is_some() {
+            self.nav_y_current
+        } else {
+            tab.nav_y()
+        };
+
+        RenderAnim {
+            nav_y,
+            slide_y,
+            fade_dim,
+            sweep_x,
+        }
+    }
+}
+
+/// Pure application UI state shared by the live window and offscreen WIC renderer.
+pub struct UiState {
+    pub workspace: WorkspacePaths,
+    pub root: PathBuf,
+    pub lang: Lang,
+    pub active_tab: ActiveTab,
+    pub specs: SystemSpecs,
+    pub mem_commit: MemoryCommitInfo,
+    pub tdr: TdrStatus,
+    pub cache_stats: ShaderCacheStats,
+    pub health: HealthReport,
+    pub addons: AddonsStatus,
+    pub tweaks: EngineTweaksStatus,
+    pub active_save: Option<SaveSummary>,
+    pub external_saves: Vec<DetectedSave>,
+    pub save_backups: Vec<SaveBackupSlot>,
+    pub selected_save_backup: usize,
+    pub amdnr: AmdnrStatus,
+    pub nv_shader_heap_mb: Option<u32>,
+    pub nv_heap_probe_done: bool,
+    pub cache_pruning: bool,
+    pub preset: Preset,
+    pub recommendation: Recommendation,
+    pub console_profile: ConsoleProfile,
+    pub gfx: GraphicsSettings,
+    pub gfx_dirty: bool,
+    pub gfx_scroll: f32,
+    pub download: DownloadState,
+    pub game_running: bool,
+    hovered: Option<ControlId>,
+    toast: Option<Toast>,
+}
+
+impl UiState {
+    pub fn load_read_only(root: PathBuf, lang: Lang) -> Self {
+        Self::load_read_only_with_tab(root, lang, ActiveTab::Play)
+    }
+
+    pub fn load_read_only_with_tab(root: PathBuf, lang: Lang, active_tab: ActiveTab) -> Self {
+        Self::load_read_only_with_options(root, lang, active_tab, true)
+    }
+
+    /// Load launcher state read-only. Interactive GUI passes `probe_cache_sync = false` and runs
+    /// shader cache size scanning strictly off-thread (`WM_APP_CACHE_STATS`) so startup never stalls.
+    pub fn load_read_only_with_options(
+        root: PathBuf,
+        lang: Lang,
+        active_tab: ActiveTab,
+        probe_cache_sync: bool,
+    ) -> Self {
+        let workspace = WorkspacePaths::from_root(&root);
+        let specs = detect_system_specs(&root);
+        let mem_commit = detect_memory_commit_info();
+        let tdr = probe_tdr_status();
+        let cache_stats = if probe_cache_sync {
+            inspect_shader_cache(&root)
+        } else {
+            ShaderCacheStats::default()
+        };
+        let health = inspect_health(&root);
+        let addons = inspect_addons(&root);
+        let tweaks = inspect_engine_tweaks(&root);
+        let active_save = inspect_workspace_saves(&workspace);
+        let external_saves = discover_external_saves(&workspace, health.game_dir.as_deref());
+        let save_backups = list_save_backups(&workspace);
+        let amdnr = inspect_amdnr(&root);
+        let preset = Preset::Balanced;
+        let recommendation = recommend(&specs, preset, &amdnr);
+        let console_profile = recommendation.console_profile;
+        let gfx = GraphicsSettings::load_read_only(&root, &specs, &amdnr);
+        let nv_heap_probe_done = specs.gpu.vendor != GpuVendor::Nvidia || !health.has_engine;
+        Self {
+            workspace,
+            root,
+            lang,
+            active_tab,
+            specs,
+            mem_commit,
+            tdr,
+            cache_stats,
+            health,
+            addons,
+            tweaks,
+            active_save,
+            external_saves,
+            save_backups,
+            selected_save_backup: 0,
+            amdnr,
+            // Always initialized non-blocking (`None`); live GUI probes off-thread via `WM_APP_NV_HEAP_PROBED`.
+            nv_shader_heap_mb: None,
+            nv_heap_probe_done,
+            cache_pruning: false,
+            preset,
+            recommendation,
+            console_profile,
+            gfx,
+            gfx_dirty: false,
+            gfx_scroll: 0.0,
+            download: DownloadState::Idle,
+            game_running: false,
+            hovered: None,
+            toast: None,
+        }
+    }
+
+    /// True when the Play-tab Hero strip should surface the 1-click NVIDIA 2048 MB Shader Heap banner.
+    pub fn needs_nvidia_heap_banner(&self) -> bool {
+        self.specs.gpu.vendor == GpuVendor::Nvidia
+            && self.health.has_engine
+            && self
+                .health
+                .missing_required_runtimes(self.specs.gpu.vendor)
+                .is_empty()
+            && self.nv_shader_heap_mb.is_none_or(|mb| mb < 2048)
+    }
+
+    fn refresh_from_disk(&mut self) {
+        self.workspace = WorkspacePaths::from_root(&self.root);
+        self.tdr = probe_tdr_status();
+        self.health = inspect_health(&self.root);
+        self.addons = inspect_addons(&self.root);
+        self.tweaks = inspect_engine_tweaks(&self.root);
+        self.active_save = inspect_workspace_saves(&self.workspace);
+        self.external_saves = discover_external_saves(&self.workspace, self.health.game_dir.as_deref());
+        self.save_backups = list_save_backups(&self.workspace);
+        if self.save_backups.is_empty() {
+            self.selected_save_backup = 0;
+        } else {
+            self.selected_save_backup = self
+                .selected_save_backup
+                .min(self.save_backups.len().saturating_sub(1));
+        }
+        self.amdnr = inspect_amdnr(&self.root);
+        self.recommendation = recommend(&self.specs, self.preset, &self.amdnr);
+        self.gfx = GraphicsSettings::load_read_only(&self.root, &self.specs, &self.amdnr);
+        self.gfx_dirty = false;
+    }
+
+    fn select_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        self.recommendation = recommend(&self.specs, self.preset, &self.amdnr);
+        self.console_profile = self.recommendation.console_profile;
+    }
+
+    fn stage_graphics_preset(&mut self, preset: Preset) {
+        self.select_preset(preset);
+        self.gfx = GraphicsSettings::from_preset(&self.specs, preset, &self.amdnr);
+        self.gfx_dirty = true;
+    }
+
+    /// Apply a raw Win32 `WM_MOUSEWHEEL` delta (120 per notch) when on the Graphics tab.
+    pub fn apply_wheel_delta(&mut self, wheel_delta: i16) -> bool {
+        if self.active_tab != ActiveTab::Graphics {
+            return false;
+        }
+        let next = clamp_gfx_scroll(self.gfx_scroll - (f32::from(wheel_delta) / 120.0) * 46.0);
+        if (next - self.gfx_scroll).abs() > 0.01 {
+            self.gfx_scroll = next;
+            self.hovered = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_downloading(&self) -> bool {
+        matches!(self.download, DownloadState::Running { .. })
+    }
+
+    fn hit_boxes(&self) -> Vec<HitBox> {
+        let l = self.lang;
+        let has_rb = self.health.backup_count > 0;
+        let mut boxes = vec![
+            // Custom integrated titlebar buttons
+            hb(ControlId::BtnWinMin, win_min_rect(l), true),
+            hb(ControlId::BtnWinClose, win_close_rect(l), true),
+            // Sidebar 4-tab navigation (always active)
+            hb(ControlId::NavPlay, mr(l, 0.0, 56.0, SIDEBAR_W, 42.0), true),
+            hb(ControlId::NavGraphics, mr(l, 0.0, 102.0, SIDEBAR_W, 42.0), true),
+            hb(ControlId::NavMods, mr(l, 0.0, 148.0, SIDEBAR_W, 42.0), true),
+            hb(ControlId::NavRuntime, mr(l, 0.0, 194.0, SIDEBAR_W, 42.0), true),
+            // Sidebar bottom utilities
+            hb(ControlId::BtnLang, mr(l, 16.0, 508.0, 176.0, 32.0), true),
+            hb(ControlId::BtnOpenLogs, mr(l, 16.0, 544.0, 176.0, 32.0), true),
+            hb(ControlId::BtnRollback, mr(l, 16.0, 580.0, 176.0, 32.0), has_rb),
+        ];
+
+        match self.active_tab {
+            ActiveTab::Play => {
+                let dl_busy = self.is_downloading();
+                let missing_rt = self.health.missing_required_runtimes(self.specs.gpu.vendor);
+                if dl_busy {
+                    boxes.push(hb(
+                        ControlId::BtnCancelDownload,
+                        mr(l, 576.0, 232.0, 94.0, 26.0),
+                        true,
+                    ));
+                } else if !missing_rt.is_empty() {
+                    boxes.push(hb(
+                        ControlId::BtnSetupMissingRuntimes,
+                        mr(l, 244.0, 232.0, 176.0, 26.0),
+                        !self.game_running,
+                    ));
+                } else if self.needs_nvidia_heap_banner() {
+                    boxes.push(hb(
+                        ControlId::BtnFixNvidiaHeap,
+                        mr(l, 244.0, 232.0, 194.0, 26.0),
+                        !self.game_running,
+                    ));
+                }
+                boxes.push(hb(
+                    ControlId::BtnProfileSeriesX,
+                    mr(l, 689.0, 203.0, 79.0, 38.0),
+                    !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnProfileSeriesS,
+                    mr(l, 770.0, 203.0, 79.0, 38.0),
+                    !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnPlay,
+                    mr(l, 866.0, 198.0, 178.0, 48.0),
+                    !self.game_running && !dl_busy && !self.cache_pruning && self.health.can_launch(),
+                ));
+                boxes.push(hb(ControlId::BtnApplySmart, mr(l, 924.0, 280.0, 120.0, 30.0), true));
+                boxes.push(hb(ControlId::BtnPresetMaxFps, mr(l, 244.0, 320.0, 256.0, 84.0), true));
+                boxes.push(hb(ControlId::BtnPresetBalanced, mr(l, 516.0, 320.0, 256.0, 84.0), true));
+                boxes.push(hb(ControlId::BtnPresetUltraRr, mr(l, 788.0, 320.0, 256.0, 84.0), true));
+            }
+            ActiveTab::Graphics => {
+                boxes.push(hb(ControlId::BtnGfxRollback, mr(l, 758.0, 55.0, 124.0, 32.0), has_rb));
+                boxes.push(hb(ControlId::BtnGfxApply, mr(l, 890.0, 55.0, 154.0, 32.0), true));
+                boxes.push(hb(ControlId::BtnGfxPresetMaxFps, mr(l, 314.0, 100.0, 110.0, 32.0), true));
+                boxes.push(hb(ControlId::BtnGfxPresetBalanced, mr(l, 432.0, 100.0, 110.0, 32.0), true));
+                boxes.push(hb(ControlId::BtnGfxPresetUltraRr, mr(l, 550.0, 100.0, 110.0, 32.0), true));
+                boxes.push(hb(ControlId::BtnGfxRecommended, mr(l, 672.0, 100.0, 122.0, 32.0), true));
+                boxes.push(hb(ControlId::BtnGetAmdnr, mr(l, 894.0, 100.0, 150.0, 32.0), true));
+
+                let scroll = self.gfx_scroll;
+                for (idx, id) in GraphicsSettingId::DISPLAY_PERF.iter().copied().enumerate() {
+                    push_stepper_hitboxes(
+                        &mut boxes,
+                        l,
+                        id,
+                        idx,
+                        28.0,
+                        scroll,
+                        GraphicsSettings::is_enabled(id, &self.specs, &self.amdnr),
+                    );
+                }
+                for (idx, id) in GraphicsSettingId::VISUAL_QUALITY.iter().copied().enumerate() {
+                    push_stepper_hitboxes(
+                        &mut boxes,
+                        l,
+                        id,
+                        idx,
+                        236.0,
+                        scroll,
+                        GraphicsSettings::is_enabled(id, &self.specs, &self.amdnr),
+                    );
+                }
+            }
+            ActiveTab::Mods => {
+                boxes.push(hb(
+                    ControlId::BtnToggleLivingVice,
+                    mr(l, 944.0, 110.0, 84.0, 28.0),
+                    self.addons.living_vice != AddonState::NotInstalled,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnCycleFont,
+                    mr(l, 808.0, 160.0, 124.0, 28.0),
+                    self.addons.arabic_vice_installed,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnToggleArabicVice,
+                    mr(l, 944.0, 160.0, 84.0, 28.0),
+                    self.addons.arabic_vice_installed,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnToggleCustomLoading,
+                    mr(l, 944.0, 230.0, 84.0, 28.0),
+                    true,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnPrewarmSmart,
+                    mr(l, 722.0, 282.0, 148.0, 28.0),
+                    true,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnPrewarmFull,
+                    mr(l, 878.0, 282.0, 150.0, 28.0),
+                    true,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnImportSaveBrowse,
+                    mr(l, 890.0, 359.0, 138.0, 28.0),
+                    !self.game_running,
+                ));
+                if !self.external_saves.is_empty() {
+                    boxes.push(hb(
+                        ControlId::BtnImportSaveLatest,
+                        mr(l, 890.0, 413.0, 138.0, 28.0),
+                        !self.game_running,
+                    ));
+                }
+                let has_bk = !self.save_backups.is_empty();
+                let multi_bk = self.save_backups.len() > 1;
+                boxes.push(hb(
+                    ControlId::BtnSaveBackupPrev,
+                    mr(l, 262.0, 481.0, 28.0, 28.0),
+                    multi_bk && !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnSaveBackupNext,
+                    mr(l, 744.0, 481.0, 28.0, 28.0),
+                    multi_bk && !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnSaveBackupToggleLock,
+                    mr(l, 782.0, 481.0, 114.0, 28.0),
+                    has_bk && !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnSaveBackupRestore,
+                    mr(l, 904.0, 481.0, 124.0, 28.0),
+                    has_bk && !self.game_running,
+                ));
+                boxes.push(hb(ControlId::BtnBrowseGameDir, mr(l, 928.0, 574.0, 100.0, 34.0), true));
+            }
+            ActiveTab::Runtime => {
+                let dl_busy = self.is_downloading();
+                let has_missing = !self
+                    .health
+                    .missing_required_runtimes(self.specs.gpu.vendor)
+                    .is_empty();
+                if dl_busy {
+                    boxes.push(hb(
+                        ControlId::BtnCancelDownload,
+                        mr(l, 884.0, 80.0, 160.0, 24.0),
+                        true,
+                    ));
+                } else {
+                    boxes.push(hb(
+                        ControlId::BtnSetupMissingRuntimes,
+                        mr(l, 884.0, 80.0, 160.0, 24.0),
+                        has_missing && !self.game_running,
+                    ));
+                }
+                boxes.push(hb(
+                    ControlId::BtnDownloadAgilitySdk,
+                    mr(l, 916.0, 156.0, 112.0, 26.0),
+                    !dl_busy && !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnDownloadFsr,
+                    mr(l, 916.0, 197.0, 112.0, 26.0),
+                    !dl_busy && !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnDownloadDlss,
+                    mr(l, 916.0, 238.0, 112.0, 26.0),
+                    !dl_busy && !self.game_running,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnDownloadXess,
+                    mr(l, 916.0, 279.0, 112.0, 26.0),
+                    !dl_busy && !self.game_running,
+                ));
+                if self.specs.gpu.vendor == GpuVendor::Amd {
+                    boxes.push(hb(
+                        ControlId::BtnImportAmdnr,
+                        mr(l, 774.0, 197.0, 132.0, 26.0),
+                        !dl_busy && !self.game_running && !self.cache_pruning,
+                    ));
+                    boxes.push(hb(
+                        ControlId::BtnFetchAmdnrRelease,
+                        mr(l, 774.0, 238.0, 132.0, 26.0),
+                        true,
+                    ));
+                } else if self.specs.gpu.vendor == GpuVendor::Nvidia {
+                    boxes.push(hb(
+                        ControlId::BtnNvidiaHeap2048,
+                        mr(l, 738.0, 238.0, 168.0, 26.0),
+                        self.health.has_engine && !self.game_running,
+                    ));
+                }
+                // System Health & Maintenance (L1 TDR Guard + L3 Shader Cache Pruner)
+                boxes.push(hb(
+                    ControlId::BtnToggleTdrGuard,
+                    mr(l, 846.0, 383.0, 182.0, 28.0),
+                    !self.game_running && self.tdr.can_toggle(),
+                ));
+                boxes.push(hb(
+                    ControlId::BtnCacheCapOff,
+                    mr(l, 662.0, 430.0, 54.0, 26.0),
+                    !self.game_running && !self.cache_pruning,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnCacheCap10,
+                    mr(l, 722.0, 430.0, 56.0, 26.0),
+                    !self.game_running && !self.cache_pruning,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnCacheCap15,
+                    mr(l, 784.0, 430.0, 56.0, 26.0),
+                    !self.game_running && !self.cache_pruning,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnCacheCap20,
+                    mr(l, 846.0, 430.0, 56.0, 26.0),
+                    !self.game_running && !self.cache_pruning,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnPruneCacheNow,
+                    mr(l, 910.0, 430.0, 118.0, 26.0),
+                    !self.game_running
+                        && !self.cache_pruning
+                        && self.tweaks.shader_cache_cap != ShaderCacheCap::Off,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnUninstall,
+                    mr(l, 898.0, 584.0, 130.0, 30.0),
+                    !self.game_running && !dl_busy && !self.cache_pruning,
+                ));
+            }
+        }
+        boxes
+    }
+}
+
+fn push_stepper_hitboxes(
+    boxes: &mut Vec<HitBox>,
+    lang: Lang,
+    id: GraphicsSettingId,
+    idx: usize,
+    section_vy: f32,
+    scroll: f32,
+    enabled: bool,
+) {
+    let col = idx % 2;
+    let row = idx / 2;
+    let cell_x = if col == 0 { 244.0 } else { 644.0 };
+    let row_y = GFX_VIEW_TOP + section_vy + (row as f32) * GFX_ROW_H - scroll;
+    let btn_y = row_y + 6.0;
+    let btn_h = 30.0;
+    if btn_y + btn_h <= GFX_VIEW_TOP || btn_y >= GFX_VIEW_BOTTOM {
+        return;
+    }
+    let clipped_top = btn_y.max(GFX_VIEW_TOP);
+    let clipped_bottom = (btn_y + btn_h).min(GFX_VIEW_BOTTOM);
+    let clipped_h = clipped_bottom - clipped_top;
+    if clipped_h < 6.0 {
+        return;
+    }
+    let prev_r = mr(lang, cell_x + 184.0, clipped_top, 30.0, clipped_h);
+    let next_r = mr(lang, cell_x + 348.0, clipped_top, 30.0, clipped_h);
+    boxes.push(hb(ControlId::GfxStepPrev(id), prev_r, enabled));
+    boxes.push(hb(ControlId::GfxStepNext(id), next_r, enabled));
+}
+
+pub fn clamp_gfx_scroll(val: f32) -> f32 {
+    val.clamp(0.0, GFX_MAX_SCROLL)
+}
+
+fn win_min_rect(lang: Lang) -> D2D_RECT_F {
+    mr(lang, LOGICAL_W - 88.0, 0.0, 44.0, TITLEBAR_H)
+}
+
+fn win_close_rect(lang: Lang) -> D2D_RECT_F {
+    mr(lang, LOGICAL_W - 44.0, 0.0, 44.0, TITLEBAR_H)
+}
+
+/// Classify a logical DIP point `(x, y)` for Win32 `WM_NCHITTEST`:
+/// returns `HTCAPTION` (`2`) on the integrated titlebar drag strip outside window buttons,
+/// and `HTCLIENT` (`1`) on Minimize/Close buttons and all content below the titlebar.
+pub fn classify_nchittest(lang: Lang, x: f32, y: f32) -> u32 {
+    if (0.0..TITLEBAR_H).contains(&y) {
+        if pt_in_rect(x, y, win_min_rect(lang)) || pt_in_rect(x, y, win_close_rect(lang)) {
+            HTCLIENT
+        } else {
+            HTCAPTION
+        }
+    } else {
+        HTCLIENT
+    }
+}
+
+fn hb(id: ControlId, rect: D2D_RECT_F, enabled: bool) -> HitBox {
+    HitBox { id, rect, enabled }
+}
+
+/// Mirror logical LTR `(x, y, w, h)` horizontally when rendering Arabic RTL.
+fn mr(lang: Lang, x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    match lang {
+        Lang::En => D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        },
+        Lang::Ar => D2D_RECT_F {
+            left: LOGICAL_W - (x + w),
+            top: y,
+            right: LOGICAL_W - x,
+            bottom: y + h,
+        },
+    }
+}
+
+fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+// ============================================================================
+// Color Palette — Editorial Matte Charcoal + Warm Gold
+// ZERO purple, ZERO violet, ZERO cyan, ZERO neon gradients!
+// ============================================================================
+
+const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: (r as f32) / 255.0,
+        g: (g as f32) / 255.0,
+        b: (b as f32) / 255.0,
+        a,
+    }
+}
+
+const C_BG: D2D1_COLOR_F = rgba(16, 17, 20, 1.0); // #101114 Matte Charcoal Canvas
+const C_SIDEBAR: D2D1_COLOR_F = rgba(12, 13, 16, 1.0); // #0C0D10 Sidebar & Titlebar Chrome
+const C_HERO: D2D1_COLOR_F = rgba(21, 23, 28, 1.0); // #15171C Hero Band
+const C_PANEL: D2D1_COLOR_F = rgba(22, 24, 29, 1.0); // #16181D Flat Panel
+const C_PANEL_DIM: D2D1_COLOR_F = rgba(18, 20, 25, 1.0); // #121419 Table / Inset
+const C_HOVER: D2D1_COLOR_F = rgba(29, 32, 39, 1.0); // #1D2027 Subtle Hover
+const C_WIN_MIN_HOVER: D2D1_COLOR_F = rgba(31, 34, 42, 1.0); // #1F222A
+const C_WIN_CLOSE_HOVER: D2D1_COLOR_F = rgba(200, 62, 62, 1.0); // #C83E3E Muted Crimson
+const C_DANGER_BG: D2D1_COLOR_F = rgba(38, 22, 24, 1.0);
+const C_DANGER_BORDER: D2D1_COLOR_F = rgba(145, 58, 62, 1.0);
+const C_ACTIVE_BG: D2D1_COLOR_F = rgba(28, 26, 21, 1.0); // Subtle Warm Charcoal Active
+const C_BORDER: D2D1_COLOR_F = rgba(37, 40, 48, 1.0); // #252830 Crisp 1px Hairline
+const C_SIDEBAR_BORDER: D2D1_COLOR_F = rgba(35, 38, 46, 1.0); // #23262E
+
+const C_GOLD: D2D1_COLOR_F = rgba(229, 169, 60, 1.0); // #E5A93C Warm Gold Accent
+const C_GOLD_HOVER: D2D1_COLOR_F = rgba(240, 186, 82, 1.0); // #F0BA52 Bright Gold
+const C_GOLD_MID: D2D1_COLOR_F = rgba(196, 138, 36, 1.0); // #C48A24 Deep Gold Facet
+const C_GOLD_SHADOW: D2D1_COLOR_F = rgba(158, 109, 24, 1.0); // #9E6D18 Shadow Gold Facet
+const C_GOLD_INK: D2D1_COLOR_F = rgba(13, 14, 16, 1.0); // #0D0E10 Dark Ink on Gold
+const C_GOLD_SUBTLE_BG: D2D1_COLOR_F = rgba(34, 29, 19, 1.0); // Subtle Gold Tint
+
+const C_DOT_OK: D2D1_COLOR_F = rgba(74, 222, 128, 1.0); // #4ADE80 Subtle Healthy Dot
+const C_DOT_WARN: D2D1_COLOR_F = rgba(229, 169, 60, 1.0); // Warm Gold Warning Dot
+const C_DOT_ERR: D2D1_COLOR_F = rgba(248, 113, 113, 1.0); // #F87171 Muted Error Dot
+const C_DOT_OFF: D2D1_COLOR_F = rgba(75, 80, 92, 1.0); // #4B505C Inactive Dot
+
+const C_TEXT: D2D1_COLOR_F = rgba(240, 242, 245, 1.0); // #F0F2F5 Primary Ink
+const C_TEXT_LABEL: D2D1_COLOR_F = rgba(188, 193, 204, 1.0); // #BCC1CC Clean Setting Label
+const C_TEXT_SEC: D2D1_COLOR_F = rgba(143, 149, 163, 1.0); // #8F95A3 Secondary Ink
+const C_TEXT_MUTED: D2D1_COLOR_F = rgba(92, 97, 110, 1.0); // #5C616E Muted Metadata
+const C_WHITE: D2D1_COLOR_F = rgba(255, 255, 255, 1.0);
+
+// ============================================================================
+// Direct2D + DirectWrite Editorial Scene Renderer
+// ============================================================================
+
+struct Canvas<'a> {
+    rt: &'a ID2D1RenderTarget,
+    d2d: &'a ID2D1Factory,
+    dw: &'a IDWriteFactory,
+    lang: Lang,
+}
+
+#[derive(Clone, Copy)]
+struct FlatStyle {
+    bg: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    fg: D2D1_COLOR_F,
+}
+
+const fn flat(bg: D2D1_COLOR_F, border: D2D1_COLOR_F, fg: D2D1_COLOR_F) -> FlatStyle {
+    FlatStyle { bg, border, fg }
+}
+
+impl<'a> Canvas<'a> {
+    fn brush(&self, color: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
+        unsafe { self.rt.CreateSolidColorBrush(&color, None) }.ok()
+    }
+
+    fn fill_rect(&self, rect: D2D_RECT_F, color: D2D1_COLOR_F) {
+        if let Some(b) = self.brush(color) {
+            unsafe { self.rt.FillRectangle(&rect, &b) };
+        }
+    }
+
+    fn fill_round_rect(&self, rect: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {
+        if let Some(b) = self.brush(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe { self.rt.FillRoundedRectangle(&rr, &b) };
+        }
+    }
+
+    fn stroke_round_rect(&self, rect: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush(color) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe { self.rt.DrawRoundedRectangle(&rr, &b, width, None) };
+        }
+    }
+
+    fn fill_quad(&self, pts: [(f32, f32); 4], color: D2D1_COLOR_F) {
+        let Ok(geo) = (unsafe { self.d2d.CreatePathGeometry() }) else {
+            return;
+        };
+        let Ok(sink) = (unsafe { geo.Open() }) else {
+            return;
+        };
+        unsafe {
+            sink.BeginFigure(
+                Vector2 {
+                    X: pts[0].0,
+                    Y: pts[0].1,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            let rest = [
+                Vector2 {
+                    X: pts[1].0,
+                    Y: pts[1].1,
+                },
+                Vector2 {
+                    X: pts[2].0,
+                    Y: pts[2].1,
+                },
+                Vector2 {
+                    X: pts[3].0,
+                    Y: pts[3].1,
+                },
+            ];
+            sink.AddLines(&rest);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok()
+                && let Some(b) = self.brush(color)
+            {
+                self.rt.FillGeometry(&geo, &b, None);
+            }
+        }
+    }
+
+    fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush(color) {
+            unsafe {
+                self.rt.DrawLine(
+                    Vector2 { X: x1, Y: y1 },
+                    Vector2 { X: x2, Y: y2 },
+                    &b,
+                    width,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn hline(&self, x: f32, y: f32, w: f32, color: D2D1_COLOR_F) {
+        let r = mr(self.lang, x, y, w, 1.0);
+        self.draw_line(r.left, y + 0.5, r.right, y + 0.5, color, 1.0);
+    }
+
+    fn vline(&self, x: f32, y: f32, h: f32, color: D2D1_COLOR_F) {
+        let r = mr(self.lang, x, y, 1.0, h);
+        let px = match self.lang {
+            Lang::En => r.left + 0.5,
+            Lang::Ar => r.right - 0.5,
+        };
+        self.draw_line(px, y, px, y + h, color, 1.0);
+    }
+
+    /// Subtle `6px` status dot (ONLY semantic indicator — zero bubbly pills).
+    fn dot(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let mapped_x = match self.lang {
+            Lang::En => cx,
+            Lang::Ar => LOGICAL_W - cx,
+        };
+        if let Some(b) = self.brush(color) {
+            let e = D2D1_ELLIPSE {
+                point: Vector2 { X: mapped_x, Y: cy },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            unsafe { self.rt.FillEllipse(&e, &b) };
+        }
+    }
+
+    fn flat_button(
+        &self,
+        rect: D2D_RECT_F,
+        text: &str,
+        style: FlatStyle,
+        font_size: f32,
+        hovered: bool,
+        enabled: bool,
+    ) {
+        let bg = if !enabled {
+            rgba(20, 22, 27, 0.7)
+        } else if hovered {
+            C_HOVER
+        } else {
+            style.bg
+        };
+        let border = if !enabled {
+            rgba(37, 40, 48, 0.5)
+        } else if hovered {
+            C_GOLD
+        } else {
+            style.border
+        };
+        let fg = if enabled { style.fg } else { C_TEXT_MUTED };
+        self.fill_round_rect(rect, 4.0, bg);
+        self.stroke_round_rect(rect, 4.0, border, 1.0);
+        self.draw_text(
+            text,
+            rect,
+            font_size,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            fg,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    fn solid_gold_button(
+        &self,
+        rect: D2D_RECT_F,
+        text: &str,
+        font_size: f32,
+        hovered: bool,
+        enabled: bool,
+    ) {
+        let bg = if !enabled {
+            C_PANEL
+        } else if hovered {
+            C_GOLD_HOVER
+        } else {
+            C_GOLD
+        };
+        self.fill_round_rect(rect, 4.0, bg);
+        if !enabled {
+            self.stroke_round_rect(rect, 4.0, C_BORDER, 1.0);
+        }
+        self.draw_text(
+            text,
+            rect,
+            font_size,
+            DWRITE_FONT_WEIGHT_BOLD,
+            if enabled { C_GOLD_INK } else { C_TEXT_MUTED },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_layout(
+        &self,
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        h_align: DWRITE_TEXT_ALIGNMENT,
+        v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+        wrap: bool,
+        force_ltr: bool,
+    ) -> Option<IDWriteTextLayout> {
+        let locale = if !force_ltr && self.lang == Lang::Ar {
+            w!("ar-SA")
+        } else {
+            w!("en-US")
+        };
+        let format: IDWriteTextFormat = unsafe {
+            self.dw.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                locale,
+            )
+        }
+        .ok()?;
+        let reading = if !force_ltr && self.lang == Lang::Ar {
+            DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+        } else {
+            DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+        };
+        let _ = unsafe { format.SetReadingDirection(reading) };
+        let _ = unsafe { format.SetTextAlignment(h_align) };
+        let _ = unsafe { format.SetParagraphAlignment(v_align) };
+        let _ = unsafe {
+            format.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            })
+        };
+        if !wrap {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            if let Ok(ellipsis) = unsafe { self.dw.CreateEllipsisTrimmingSign(&format) } {
+                let _ = unsafe { format.SetTrimming(&trimming, Some(&ellipsis)) };
+            }
+        }
+
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe {
+            self.dw
+                .CreateTextLayout(&wide, &format, width.max(1.0), height.max(1.0))
+        }
+        .ok()?;
+        let _ = unsafe { layout.SetReadingDirection(reading) };
+        Some(layout)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &self,
+        text: &str,
+        rect: D2D_RECT_F,
+        font_size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        color: D2D1_COLOR_F,
+        h_align: DWRITE_TEXT_ALIGNMENT,
+        v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+        wrap: bool,
+        force_ltr: bool,
+    ) {
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        if let (Some(layout), Some(brush)) = (
+            self.make_layout(text, w, h, font_size, weight, h_align, v_align, wrap, force_ltr),
+            self.brush(color),
+        ) {
+            unsafe {
+                self.rt.DrawTextLayout(
+                    Vector2 {
+                        X: rect.left,
+                        Y: rect.top,
+                    },
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+        }
+    }
+}
+
+/// Render the editorial `LivingPrism v2.4.1` interface onto any `ID2D1RenderTarget` (settled state).
+pub fn render_scene(
+    rt: &ID2D1RenderTarget,
+    d2d: &ID2D1Factory,
+    dw: &IDWriteFactory,
+    state: &UiState,
+    offscreen: bool,
+) {
+    render_scene_animated(
+        rt,
+        d2d,
+        dw,
+        state,
+        offscreen,
+        RenderAnim::settled(state.active_tab),
+    );
+}
+
+fn render_scene_animated(
+    rt: &ID2D1RenderTarget,
+    d2d: &ID2D1Factory,
+    dw: &IDWriteFactory,
+    state: &UiState,
+    offscreen: bool,
+    anim: RenderAnim,
+) {
+    unsafe {
+        rt.SetTextAntialiasMode(if offscreen {
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+        } else {
+            D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+        });
+        rt.Clear(Some(&C_BG));
+    }
+
+    let c = Canvas {
+        rt,
+        d2d,
+        dw,
+        lang: state.lang,
+    };
+
+    draw_sidebar(&c, state, anim.nav_y);
+
+    // Subtle vertical slide-in on startup / tab change using D2D transform (zero offscreen layer cost).
+    let content_clip = mr(state.lang, SIDEBAR_W, TITLEBAR_H, LOGICAL_W - SIDEBAR_W, LOGICAL_H - TITLEBAR_H);
+    let has_slide = anim.slide_y.abs() > 0.05;
+    if has_slide {
+        unsafe {
+            rt.PushAxisAlignedClip(&content_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, anim.slide_y));
+        }
+    }
+
+    match state.active_tab {
+        ActiveTab::Play => draw_play_tab(&c, state),
+        ActiveTab::Graphics => draw_graphics_tab(&c, state),
+        ActiveTab::Mods => draw_mods_tab(&c, state),
+        ActiveTab::Runtime => draw_runtime_tab(&c, state),
+    }
+
+    if has_slide {
+        unsafe {
+            rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+            rt.PopAxisAlignedClip();
+        }
+    }
+
+    if anim.fade_dim > 0.005 {
+        c.fill_rect(content_clip, rgba(16, 17, 20, anim.fade_dim));
+    }
+
+    // Integrated borderless titlebar drawn on top so nothing ever clips into chrome.
+    draw_titlebar(&c, state, anim.sweep_x);
+
+    if let Some(toast) = &state.toast {
+        draw_toast(&c, state.lang, toast);
+    }
+
+    // Crisp 1px outer frame border.
+    c.stroke_round_rect(
+        D2D_RECT_F {
+            left: 0.5,
+            top: 0.5,
+            right: LOGICAL_W - 0.5,
+            bottom: LOGICAL_H - 0.5,
+        },
+        0.0,
+        C_SIDEBAR_BORDER,
+        1.0,
+    );
+}
+
+// ============================================================================
+// Custom Integrated Borderless Titlebar + Geometric Gold Logo
+// ============================================================================
+
+fn draw_titlebar(c: &Canvas<'_>, state: &UiState, sweep_x: Option<f32>) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+
+    c.fill_rect(
+        D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: LOGICAL_W,
+            bottom: TITLEBAR_H,
+        },
+        C_SIDEBAR,
+    );
+    c.hline(0.0, TITLEBAR_H - 1.0, LOGICAL_W, C_SIDEBAR_BORDER);
+
+    // Subtle startup Gold Prism accent sweep along the titlebar hairline (fades cleanly to 0).
+    if let Some(sx) = sweep_x {
+        let progress = (sx / LOGICAL_W).clamp(0.0, 1.0);
+        let alpha = (1.0 - progress).clamp(0.0, 1.0) * 0.85;
+        let seg_w = 180.0;
+        let x1 = (sx - seg_w).max(0.0);
+        let x2 = sx.min(LOGICAL_W);
+        if x2 > x1 && alpha > 0.02 {
+            c.draw_line(
+                x1,
+                TITLEBAR_H - 0.5,
+                x2,
+                TITLEBAR_H - 0.5,
+                rgba(229, 169, 60, alpha),
+                1.5,
+            );
+        }
+    }
+
+    draw_livingprism_logo(c, mr(l, 16.0, 8.0, 22.0, 22.0));
+
+    let brand_align = if is_ar {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    };
+    c.draw_text(
+        "LIVINGPRISM",
+        mr(l, 46.0, 0.0, 84.0, TITLEBAR_H),
+        12.0,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        brand_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    c.draw_text(
+        "2.4.1",
+        mr(l, 132.0, 0.0, 38.0, TITLEBAR_H),
+        10.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_GOLD,
+        brand_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+
+    // Flat Minimize button (—)
+    let min_rect = win_min_rect(l);
+    let min_hover = state.hovered == Some(ControlId::BtnWinMin);
+    if min_hover {
+        c.fill_rect(
+            D2D_RECT_F {
+                left: min_rect.left,
+                top: 1.0,
+                right: min_rect.right,
+                bottom: TITLEBAR_H - 1.0,
+            },
+            C_WIN_MIN_HOVER,
+        );
+    }
+    let min_cx = (min_rect.left + min_rect.right) * 0.5;
+    let min_cy = TITLEBAR_H * 0.5;
+    c.draw_line(
+        min_cx - 5.0,
+        min_cy,
+        min_cx + 5.0,
+        min_cy,
+        if min_hover { C_TEXT } else { C_TEXT_SEC },
+        1.25,
+    );
+
+    // Flat Close button (✕)
+    let close_rect = win_close_rect(l);
+    let close_hover = state.hovered == Some(ControlId::BtnWinClose);
+    if close_hover {
+        c.fill_rect(
+            D2D_RECT_F {
+                left: close_rect.left,
+                top: 1.0,
+                right: close_rect.right - 1.0,
+                bottom: TITLEBAR_H - 1.0,
+            },
+            C_WIN_CLOSE_HOVER,
+        );
+    }
+    let ccx = (close_rect.left + close_rect.right) * 0.5;
+    let ccy = TITLEBAR_H * 0.5;
+    let x_col = if close_hover { C_WHITE } else { C_TEXT_SEC };
+    c.draw_line(ccx - 4.5, ccy - 4.5, ccx + 4.5, ccy + 4.5, x_col, 1.25);
+    c.draw_line(ccx + 4.5, ccy - 4.5, ccx - 4.5, ccy + 4.5, x_col, 1.25);
+}
+
+fn draw_livingprism_logo(c: &Canvas<'_>, rect: D2D_RECT_F) {
+    c.fill_round_rect(rect, 4.5, rgba(20, 22, 27, 1.0));
+    c.stroke_round_rect(rect, 4.5, rgba(44, 48, 58, 1.0), 1.0);
+
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let r_out = 7.4;
+    let r_in = 3.5;
+
+    c.fill_quad(
+        [
+            (cx, cy - r_out),
+            (cx - r_out, cy),
+            (cx - r_in, cy),
+            (cx, cy - r_in),
+        ],
+        C_GOLD_HOVER,
+    );
+    c.fill_quad(
+        [
+            (cx, cy - r_out),
+            (cx + r_out, cy),
+            (cx + r_in, cy),
+            (cx, cy - r_in),
+        ],
+        C_GOLD,
+    );
+    c.fill_quad(
+        [
+            (cx - r_out, cy),
+            (cx, cy + r_out),
+            (cx, cy + r_in),
+            (cx - r_in, cy),
+        ],
+        C_GOLD_MID,
+    );
+    c.fill_quad(
+        [
+            (cx + r_out, cy),
+            (cx, cy + r_out),
+            (cx, cy + r_in),
+            (cx + r_in, cy),
+        ],
+        C_GOLD_SHADOW,
+    );
+}
+
+// ============================================================================
+// Left Sidebar Navigation (Mirrored Right in Arabic RTL)
+// ============================================================================
+
+fn draw_sidebar(c: &Canvas<'_>, state: &UiState, nav_indicator_y: f32) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+
+    c.fill_rect(
+        mr(l, 0.0, TITLEBAR_H, SIDEBAR_W, LOGICAL_H - TITLEBAR_H),
+        C_SIDEBAR,
+    );
+    c.vline(
+        SIDEBAR_W - 1.0,
+        TITLEBAR_H,
+        LOGICAL_H - TITLEBAR_H,
+        C_SIDEBAR_BORDER,
+    );
+
+    let nav_items = [
+        (
+            ActiveTab::Play,
+            ControlId::NavPlay,
+            ActiveTab::Play.nav_y(),
+            if is_ar { "التشغيل" } else { "Play" },
+        ),
+        (
+            ActiveTab::Graphics,
+            ControlId::NavGraphics,
+            ActiveTab::Graphics.nav_y(),
+            if is_ar { "الرسوميات" } else { "Graphics" },
+        ),
+        (
+            ActiveTab::Mods,
+            ControlId::NavMods,
+            ActiveTab::Mods.nav_y(),
+            if is_ar {
+                "المودات والتعريب"
+            } else {
+                "Mods & Arabic"
+            },
+        ),
+        (
+            ActiveTab::Runtime,
+            ControlId::NavRuntime,
+            ActiveTab::Runtime.nav_y(),
+            if is_ar {
+                "المحرك وحول"
+            } else {
+                "Runtime & About"
+            },
+        ),
+    ];
+
+    for (tab, cid, y, label) in nav_items {
+        let active = state.active_tab == tab;
+        let hovered = state.hovered == Some(cid);
+        let row = mr(l, 0.0, y, SIDEBAR_W - 1.0, 42.0);
+        if active {
+            c.fill_rect(row, C_PANEL);
+        } else if hovered {
+            c.fill_rect(row, rgba(19, 21, 26, 1.0));
+        }
+
+        c.draw_text(
+            label,
+            mr(l, 24.0, y, SIDEBAR_W - 36.0, 42.0),
+            12.5,
+            if active {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            if active {
+                C_TEXT
+            } else if hovered {
+                rgba(208, 212, 220, 1.0)
+            } else {
+                C_TEXT_SEC
+            },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    // Smoothly gliding Warm Gold 3px active indicator bar
+    c.fill_rect(mr(l, 0.0, nav_indicator_y, 3.0, 42.0), C_GOLD);
+
+    // Bottom utility divider + 3 clean utility buttons
+    c.hline(20.0, 496.0, SIDEBAR_W - 40.0, C_SIDEBAR_BORDER);
+
+    let lang_txt = if is_ar { "English" } else { "العربية" };
+    draw_sidebar_utility(
+        c,
+        mr(l, 16.0, 508.0, 176.0, 32.0),
+        lang_txt,
+        C_TEXT,
+        state.hovered == Some(ControlId::BtnLang),
+        true,
+    );
+
+    let logs_txt = if is_ar { "ملفات اللوق" } else { "Open Logs" };
+    draw_sidebar_utility(
+        c,
+        mr(l, 16.0, 544.0, 176.0, 32.0),
+        logs_txt,
+        C_TEXT_SEC,
+        state.hovered == Some(ControlId::BtnOpenLogs),
+        true,
+    );
+
+    let has_rb = state.health.backup_count > 0;
+    let rb_txt = if is_ar {
+        format!("تراجع ({})", state.health.backup_count)
+    } else {
+        format!("Rollback ({})", state.health.backup_count)
+    };
+    draw_sidebar_utility(
+        c,
+        mr(l, 16.0, 580.0, 176.0, 32.0),
+        &rb_txt,
+        if has_rb { C_GOLD } else { C_TEXT_MUTED },
+        state.hovered == Some(ControlId::BtnRollback),
+        has_rb,
+    );
+
+    // Compact 2-line respectful upstream credits & GPLv3 footer
+    let foot_align = if is_ar {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    };
+    c.draw_text(
+        "LarpCity · VIctory · Darner · XCL",
+        mr(l, 20.0, 628.0, SIDEBAR_W - 32.0, 16.0),
+        8.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_MUTED,
+        foot_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    c.draw_text(
+        "AMDNR Project · GPL-3.0",
+        mr(l, 20.0, 645.0, SIDEBAR_W - 32.0, 16.0),
+        8.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_MUTED,
+        foot_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+}
+
+fn draw_sidebar_utility(
+    c: &Canvas<'_>,
+    rect: D2D_RECT_F,
+    label: &str,
+    fg: D2D1_COLOR_F,
+    hovered: bool,
+    enabled: bool,
+) {
+    if hovered && enabled {
+        c.fill_round_rect(rect, 4.0, C_PANEL);
+    }
+    let text_rect = D2D_RECT_F {
+        left: rect.left + 8.0,
+        top: rect.top,
+        right: rect.right - 8.0,
+        bottom: rect.bottom,
+    };
+    c.draw_text(
+        label,
+        text_rect,
+        11.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        if enabled { fg } else { C_TEXT_MUTED },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+}
+
+// ============================================================================
+// Tab 1 — Play (Editorial Hero + Verified Profile + Preset + Runtime Summary)
+// ============================================================================
+
+fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let specs = &state.specs;
+
+    // 1. Editorial Hero Header Band (#15171C + 1px bottom hairline)
+    c.fill_rect(
+        mr(l, SIDEBAR_W, TITLEBAR_H, LOGICAL_W - SIDEBAR_W, 226.0),
+        C_HERO,
+    );
+    c.hline(SIDEBAR_W, 264.0, LOGICAL_W - SIDEBAR_W, C_BORDER);
+
+    // Eyebrow: Verified Hardware Profile badge if matched, else clean "LIVINGPRISM v2.4.1"
+    let eyebrow = if is_ar {
+        state
+            .recommendation
+            .verified_profile_ar
+            .as_deref()
+            .unwrap_or("محرك LIVINGPRISM v2.4.1")
+    } else {
+        state
+            .recommendation
+            .verified_profile_en
+            .as_deref()
+            .unwrap_or("LIVINGPRISM v2.4.1")
+    };
+    c.draw_text(
+        eyebrow,
+        mr(l, 244.0, 58.0, 560.0, 20.0),
+        10.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_GOLD,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    // Large crisp editorial Hero Title (30pt Bold — 100% LivingPrism branded)
+    c.draw_text(
+        if is_ar {
+            "محرك LivingPrism"
+        } else {
+            "LivingPrism Engine"
+        },
+        mr(l, 244.0, 80.0, 520.0, 44.0),
+        30.0,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    // Single crisp technical metadata line
+    let vram_gb = (specs.gpu.vram_mb + 512) / 1024;
+    let ram_gb = (specs.ram_total_mb + 512) / 1024;
+    let short_gpu = compact_gpu_name(&specs.gpu.name);
+    let short_cpu = compact_cpu_short(&specs.cpu.brand);
+    let meta = if is_ar {
+        format!(
+            "\u{2066}{short_gpu}\u{2069} ({vram_gb} غيغابايت) \u{200F}·\u{200F} \u{2066}{short_cpu}\u{2069} \u{200F}·\u{200F} {ram_gb} غيغابايت رام \u{200F}·\u{200F} \u{2066}{}p {}Hz\u{2069}",
+            specs.display.height, specs.display.refresh_hz
+        )
+    } else {
+        format!(
+            "{short_gpu} ({vram_gb} GB) · {short_cpu} · {ram_gb} GB RAM · {}p {}Hz",
+            specs.display.height, specs.display.refresh_hz
+        )
+    };
+    c.draw_text(
+        &meta,
+        mr(l, 244.0, 134.0, 620.0, 22.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        !is_ar,
+    );
+
+    // Conditional amber/red warning when GPU unsupported, low Windows pagefile, or disk < 10 GB
+    if !specs.gpu.arch.is_supported() {
+        c.dot(248.0, 172.0, C_DOT_ERR);
+        let msg = if is_ar {
+            "هذه البطاقة لا تدعم DXR 1.1 العتادي المطلوب للتشغيل"
+        } else {
+            "GPU lacks required hardware DXR 1.1 support"
+        };
+        c.draw_text(
+            msg,
+            mr(l, 260.0, 162.0, 560.0, 20.0),
+            10.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_DOT_ERR,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    } else if let Some(pf_warn) = state.mem_commit.warning_banner(is_ar) {
+        c.dot(248.0, 172.0, C_DOT_WARN);
+        c.draw_text(
+            &pf_warn,
+            mr(l, 260.0, 162.0, 770.0, 20.0),
+            10.3,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    } else if specs.disk.low_space_warning {
+        c.dot(248.0, 172.0, C_DOT_WARN);
+        let free_gb = specs.disk.free_mb as f64 / 1024.0;
+        let msg = if is_ar {
+            format!("{free_gb:.1} غيغابايت متاحة — يُنصح بإبقاء 10+ غيغابايت لكاش الشيدرات")
+        } else {
+            format!("{free_gb:.1} GB free — keep 10+ GB free for shader cache")
+        };
+        c.draw_text(
+            &msg,
+            mr(l, 260.0, 162.0, 560.0, 20.0),
+            10.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    // Launch readiness line (bottom-left of Hero)
+    let ready = state.health.can_launch();
+    c.dot(248.0, 222.0, if ready { C_DOT_OK } else { C_DOT_ERR });
+    let ready_txt = if state.game_running {
+        if is_ar {
+            "اللعبة قيد التشغيل"
+        } else {
+            "Game running"
+        }
+    } else if ready {
+        if is_ar {
+            "جاهز للتشغيل"
+        } else {
+            "Ready to launch"
+        }
+    } else if !state.health.has_engine {
+        if is_ar {
+            "ملفات المحرك مفقودة — راجع تبويب المحرك وحول"
+        } else {
+            "Engine missing — check Runtime & About"
+        }
+    } else if is_ar {
+        "حدد مجلد اللعبة في تبويب المودات للتشغيل"
+    } else {
+        "Configure game folder in Mods & Arabic to launch"
+    };
+    c.draw_text(
+        ready_txt,
+        mr(l, 260.0, 212.0, 410.0, 20.0),
+        11.0,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        if ready { C_TEXT_SEC } else { C_DOT_ERR },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    // Compact official runtime setup action / live download progress / external-save hint
+    // (zero clutter for fully installed setups that already have saves).
+    let missing_rt = state
+        .health
+        .missing_required_runtimes(state.specs.gpu.vendor);
+    if let DownloadState::Running {
+        stage_en,
+        stage_ar,
+        downloaded_bytes,
+        total_bytes,
+    } = &state.download
+    {
+        let stage = if is_ar { stage_ar } else { stage_en };
+        let ratio = match total_bytes {
+            Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
+            _ => 0.35,
+        };
+        c.draw_text(
+            stage,
+            mr(l, 244.0, 232.0, 322.0, 16.0),
+            9.8,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+        c.fill_round_rect(mr(l, 244.0, 251.0, 322.0, 5.0), 2.5, C_BG);
+        c.fill_round_rect(mr(l, 244.0, 251.0, 322.0 * ratio, 5.0), 2.5, C_GOLD);
+        c.flat_button(
+            mr(l, 576.0, 232.0, 94.0, 26.0),
+            if is_ar { "إلغاء" } else { "Cancel" },
+            flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
+            10.2,
+            state.hovered == Some(ControlId::BtnCancelDownload),
+            true,
+        );
+    } else if !missing_rt.is_empty() {
+        c.flat_button(
+            mr(l, 244.0, 232.0, 176.0, 26.0),
+            if is_ar {
+                "تجهيز المكتبات تلقائياً"
+            } else {
+                "Setup Runtimes"
+            },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+            10.4,
+            state.hovered == Some(ControlId::BtnSetupMissingRuntimes),
+            !state.game_running,
+        );
+        let tags = missing_rt.join(" · ");
+        let miss_txt = if is_ar {
+            format!("ناقص: {tags}")
+        } else {
+            format!("Missing: {tags}")
+        };
+        c.draw_text(
+            &miss_txt,
+            mr(l, 428.0, 235.0, 244.0, 20.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    } else if state.needs_nvidia_heap_banner() {
+        c.flat_button(
+            mr(l, 244.0, 232.0, 194.0, 26.0),
+            if is_ar {
+                "رفع ذاكرة الشيدر (2048 MB)"
+            } else {
+                "Fix NVIDIA Heap (2048 MB)"
+            },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+            10.0,
+            state.hovered == Some(ControlId::BtnFixNvidiaHeap),
+            !state.game_running,
+        );
+        let warn_txt = if should_inject_nvidia_resident_cap(
+            state.specs.gpu.vendor,
+            state.nv_shader_heap_mb,
+        ) {
+            match state.nv_shader_heap_mb {
+                Some(mb) => {
+                    if is_ar {
+                        format!("ذاكرة {mb} MB · حد 250 MB تلقائي")
+                    } else {
+                        format!("{mb} MB heap · Auto 250 MB cap active")
+                    }
+                }
+                None => {
+                    if is_ar {
+                        "ذاكرة 512 MB · حد 250 MB تلقائي".to_string()
+                    } else {
+                        "512 MB default · Auto 250 MB cap active".to_string()
+                    }
+                }
+            }
+        } else if let Some(mb) = state.nv_shader_heap_mb {
+            if is_ar {
+                format!("ذاكرة {mb} MB — ارفعها إلى 2048 MB")
+            } else {
+                format!("{mb} MB heap — raise to 2048 MB")
+            }
+        } else if is_ar {
+            "512 MB الافتراضي يسبب كراش".to_string()
+        } else {
+            "512 MB default causes crashes".to_string()
+        };
+        c.draw_text(
+            &warn_txt,
+            mr(l, 446.0, 235.0, 228.0, 20.0),
+            10.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    } else if state.active_save.is_none()
+        && let Some(top_ext) = state.external_saves.first()
+    {
+        c.dot(248.0, 244.0, C_GOLD);
+        let hint = if is_ar {
+            format!(
+                "تم رصد تخزينة خارجية ({}) — استوردها من المودات والتعريب",
+                top_ext.source_label
+            )
+        } else {
+            format!(
+                "External save detected ({}) — import in Mods & Arabic",
+                top_ext.source_label
+            )
+        };
+        c.draw_text(
+            &hint,
+            mr(l, 260.0, 234.0, 415.0, 20.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    // Console Profile Segmented Control (Series X | Series S)
+    let seg_outer = mr(l, 686.0, 200.0, 166.0, 44.0);
+    c.fill_round_rect(seg_outer, 4.0, C_BG);
+    c.stroke_round_rect(seg_outer, 4.0, C_BORDER, 1.0);
+    for (prof, cid, x) in [
+        (ConsoleProfile::SeriesX, ControlId::BtnProfileSeriesX, 689.0f32),
+        (ConsoleProfile::SeriesS, ControlId::BtnProfileSeriesS, 770.0f32),
+    ] {
+        let r = mr(l, x, 203.0, 79.0, 38.0);
+        let active = state.console_profile == prof;
+        let hovered = !state.game_running && state.hovered == Some(cid);
+        if active {
+            c.fill_round_rect(r, 3.0, C_ACTIVE_BG);
+            c.stroke_round_rect(r, 3.0, C_GOLD, 1.0);
+        } else if hovered {
+            c.fill_round_rect(r, 3.0, C_HOVER);
+        }
+        c.draw_text(
+            prof.label(),
+            r,
+            11.5,
+            if active {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            if active { C_TEXT } else { C_TEXT_SEC },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+        );
+    }
+
+    // Solid Warm Gold PLAY Button
+    let play_rect = mr(l, 866.0, 198.0, 178.0, 48.0);
+    let can_play = !state.game_running && !state.is_downloading() && !state.cache_pruning && ready;
+    let play_lbl = if state.game_running {
+        if is_ar { "قيد التشغيل" } else { "RUNNING" }
+    } else if is_ar {
+        "تشغيل  ◀"
+    } else {
+        "▶  PLAY"
+    };
+    c.solid_gold_button(
+        play_rect,
+        play_lbl,
+        14.5,
+        can_play && state.hovered == Some(ControlId::BtnPlay),
+        can_play,
+    );
+
+    // 2. Middle Section — Performance Preset
+    c.draw_text(
+        if is_ar {
+            "ملف الأداء"
+        } else {
+            "PERFORMANCE PRESET"
+        },
+        mr(l, 244.0, 284.0, 320.0, 20.0),
+        10.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.flat_button(
+        mr(l, 924.0, 280.0, 120.0, 30.0),
+        if is_ar { "تطبيق" } else { "Apply" },
+        flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+        11.5,
+        state.hovered == Some(ControlId::BtnApplySmart),
+        true,
+    );
+
+    let presets = [
+        (Preset::MaxFps, ControlId::BtnPresetMaxFps, 244.0f32),
+        (Preset::Balanced, ControlId::BtnPresetBalanced, 516.0f32),
+        (Preset::UltraRr, ControlId::BtnPresetUltraRr, 788.0f32),
+    ];
+    for (preset, cid, x) in presets {
+        let rect = mr(l, x, 320.0, 256.0, 84.0);
+        let selected = state.preset == preset;
+        let hovered = state.hovered == Some(cid);
+        let bg = if selected {
+            C_ACTIVE_BG
+        } else if hovered {
+            C_HOVER
+        } else {
+            C_PANEL
+        };
+        let border = if selected { C_GOLD } else { C_BORDER };
+        c.fill_round_rect(rect, 4.0, bg);
+        c.stroke_round_rect(rect, 4.0, border, if selected { 1.5 } else { 1.0 });
+
+        let title = preset_editorial_title(preset, is_ar);
+        c.draw_text(
+            title,
+            mr(l, x + 16.0, 333.0, 130.0, 22.0),
+            13.5,
+            DWRITE_FONT_WEIGHT_BOLD,
+            C_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+
+        if preset == Preset::Balanced {
+            c.draw_text(
+                if is_ar { "موصى به" } else { "Recommended" },
+                mr(l, x + 146.0, 335.0, 94.0, 18.0),
+                9.8,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                C_GOLD,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+        }
+
+        let spec_line = preset_factual_summary(specs, preset, &state.amdnr, is_ar);
+        c.draw_text(
+            &spec_line,
+            mr(l, x + 16.0, 363.0, 224.0, 24.0),
+            10.8,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_TEXT_SEC,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    // 3. Bottom Section — Runtime Summary (4 clean flat hairline rows, ZERO pills)
+    c.draw_text(
+        if is_ar {
+            "ملخص التشغيل"
+        } else {
+            "RUNTIME SUMMARY"
+        },
+        mr(l, 244.0, 428.0, 320.0, 20.0),
+        10.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let table_rect = mr(l, 244.0, 456.0, 800.0, 152.0);
+    c.fill_round_rect(table_rect, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(table_rect, 4.0, C_BORDER, 1.0);
+
+    let ws_tag = state.health.workspace_mode.label(is_ar);
+    let eng_val = if state.health.has_engine {
+        match (
+            state.health.play_log.last_fps,
+            state.health.play_log.last_vram_used_mb,
+        ) {
+            (Some(fps), Some(vram)) => {
+                let vgb = vram as f32 / 1024.0;
+                if is_ar {
+                    format!("جاهز ({ws_tag})  ·  آخر جلسة {fps:.0} إطار/ث  ·  {vgb:.1} غيغابايت")
+                } else {
+                    format!("Ready ({ws_tag})  ·  Last {fps:.0} FPS / {vgb:.1} GB VRAM")
+                }
+            }
+            _ => {
+                if is_ar {
+                    format!("جاهز · {ws_tag}")
+                } else {
+                    format!("Ready · {ws_tag}")
+                }
+            }
+        }
+    } else if is_ar {
+        "غير مثبّت".to_string()
+    } else {
+        "Not installed".to_string()
+    };
+
+    let rr_base = state
+        .gfx
+        .ray_reconstruction
+        .label(specs, &state.amdnr, is_ar);
+    let rr_val = if specs.gpu.vendor == GpuVendor::Amd && state.amdnr.has_mochi_dll_only {
+        if is_ar {
+            format!("\u{2066}{rr_base}\u{2069} \u{200F}·\u{200F} ملفات Mochi ناقصة (مفقود \u{2066}dlssnr-amd\\\u{200E}\u{2069})")
+        } else {
+            format!("{rr_base} · Mochi incomplete (missing dlssnr-amd\\)")
+        }
+    } else if specs.gpu.vendor == GpuVendor::Amd && state.amdnr.has_dani_partial {
+        if is_ar {
+            format!("\u{2066}{rr_base}\u{2069} \u{200F}·\u{200F} ملفات Dani-RR ناقصة")
+        } else {
+            format!("{rr_base} · Dani-RR incomplete")
+        }
+    } else {
+        rr_base.to_string()
+    };
+
+    let lv_s = match state.addons.living_vice {
+        AddonState::Enabled => {
+            if is_ar { "مفعّل" } else { "ON" }
+        }
+        AddonState::Disabled => {
+            if is_ar { "معطّل" } else { "OFF" }
+        }
+        AddonState::NotInstalled => {
+            if is_ar { "غير متوفر" } else { "N/A" }
+        }
+    };
+    let av_s = if !state.addons.arabic_vice_installed {
+        if is_ar { "غير متوفر" } else { "N/A" }.to_string()
+    } else if state.addons.arabic_vice_enabled {
+        if is_ar {
+            format!("مفعّل ({})", state.addons.arabic_vice_font)
+        } else {
+            format!("ON ({})", state.addons.arabic_vice_font)
+        }
+    } else if is_ar {
+        "معطّل".to_string()
+    } else {
+        "OFF".to_string()
+    };
+    let pack_s = if state.addons.arabic_pack.present {
+        if state.addons.arabic_pack.version >= 2 {
+            if is_ar { " \u{200F}·\u{200F} \u{2066}AVPK v2\u{2069}" } else { " · AVPK v2" }
+        } else if is_ar {
+            " \u{200F}·\u{200F} \u{2066}AVPK v1\u{2069}"
+        } else {
+            " · AVPK v1"
+        }
+    } else {
+        ""
+    };
+    let addons_val = if is_ar {
+        format!(
+            "\u{2066}LivingVice\u{2069}: {lv_s} \u{200F}·\u{200F} \u{2066}ArabicVice\u{2069}: {av_s}{pack_s}"
+        )
+    } else {
+        format!("LivingVice {lv_s} · ArabicVice {av_s}{pack_s}")
+    };
+
+    let gd_val = state
+        .health
+        .game_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if is_ar {
+                "غير محدد".to_string()
+            } else {
+                "Not set".to_string()
+            }
+        });
+
+    draw_summary_row(
+        c,
+        456.0,
+        if is_ar { "المحرك" } else { "Engine" },
+        &eng_val,
+        Some(if state.health.has_engine {
+            C_DOT_OK
+        } else {
+            C_DOT_ERR
+        }),
+        false,
+    );
+    c.hline(244.0, 494.0, 800.0, C_BORDER);
+
+    draw_summary_row(
+        c,
+        494.0,
+        if is_ar {
+            "تنقية تتبع الأشعة"
+        } else {
+            "Ray Reconstruction"
+        },
+        &rr_val,
+        Some(if state.amdnr.is_installed() {
+            if !state.amdnr.dxgi_spoofing_safe {
+                C_DOT_ERR
+            } else if state.amdnr.has_incomplete_components() {
+                C_DOT_WARN
+            } else {
+                C_DOT_OK
+            }
+        } else if state.amdnr.has_incomplete_components() {
+            C_DOT_WARN
+        } else {
+            C_DOT_OFF
+        }),
+        state.amdnr.is_installed() && !(is_ar && state.amdnr.has_incomplete_components()),
+    );
+    c.hline(244.0, 532.0, 800.0, C_BORDER);
+
+    draw_summary_row(
+        c,
+        532.0,
+        if is_ar { "الإضافات" } else { "Addons" },
+        &addons_val,
+        None,
+        !is_ar,
+    );
+    c.hline(244.0, 570.0, 800.0, C_BORDER);
+
+    draw_summary_row(
+        c,
+        570.0,
+        if is_ar { "مجلد اللعبة" } else { "Game Folder" },
+        &gd_val,
+        Some(if state.health.game_dir_valid {
+            C_DOT_OK
+        } else {
+            C_DOT_ERR
+        }),
+        state.health.game_dir.is_some(),
+    );
+}
+
+fn draw_summary_row(
+    c: &Canvas<'_>,
+    y: f32,
+    label: &str,
+    value: &str,
+    dot_color: Option<D2D1_COLOR_F>,
+    force_val_ltr: bool,
+) {
+    let l = c.lang;
+    let is_ar = l == Lang::Ar;
+    let h = 38.0;
+
+    c.draw_text(
+        label,
+        mr(l, 260.0, y, 210.0, h),
+        11.5,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    if let Some(col) = dot_color {
+        c.dot(1024.0, y + h * 0.5, col);
+    }
+
+    let val_w = if dot_color.is_some() { 526.0 } else { 544.0 };
+    let val_align = if is_ar && force_val_ltr {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    };
+    c.draw_text(
+        value,
+        mr(l, 480.0, y, val_w, h),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        val_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        force_val_ltr,
+    );
+}
+
+// ============================================================================
+// Tab 2 — Graphics (Full AAA PC-Game Graphics Settings, Zero Emulator Jargon!)
+// ============================================================================
+
+fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let specs = &state.specs;
+
+    c.draw_text(
+        if is_ar { "الرسوميات" } else { "Graphics" },
+        mr(l, 244.0, 54.0, 320.0, 34.0),
+        20.0,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let has_rb = state.health.backup_count > 0;
+    let rb_txt = if is_ar {
+        format!("تراجع ({})", state.health.backup_count)
+    } else {
+        format!("Rollback ({})", state.health.backup_count)
+    };
+    c.flat_button(
+        mr(l, 758.0, 55.0, 124.0, 32.0),
+        &rb_txt,
+        flat(C_PANEL, C_BORDER, if has_rb { C_TEXT } else { C_TEXT_MUTED }),
+        11.2,
+        state.hovered == Some(ControlId::BtnGfxRollback),
+        has_rb,
+    );
+
+    let apply_rect = mr(l, 890.0, 55.0, 154.0, 32.0);
+    let apply_lbl = if is_ar {
+        if state.gfx_dirty {
+            "حفظ التغييرات •"
+        } else {
+            "حفظ التغييرات"
+        }
+    } else if state.gfx_dirty {
+        "Apply Changes •"
+    } else {
+        "Apply Changes"
+    };
+    if state.gfx_dirty {
+        c.solid_gold_button(
+            apply_rect,
+            apply_lbl,
+            11.5,
+            state.hovered == Some(ControlId::BtnGfxApply),
+            true,
+        );
+    } else {
+        c.flat_button(
+            apply_rect,
+            apply_lbl,
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+            11.5,
+            state.hovered == Some(ControlId::BtnGfxApply),
+            true,
+        );
+    }
+
+    c.draw_text(
+        if is_ar { "الإعداد" } else { "PRESET" },
+        mr(l, 244.0, 100.0, 62.0, 32.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    for (preset, cid, x) in [
+        (Preset::MaxFps, ControlId::BtnGfxPresetMaxFps, 314.0f32),
+        (Preset::Balanced, ControlId::BtnGfxPresetBalanced, 432.0f32),
+        (Preset::UltraRr, ControlId::BtnGfxPresetUltraRr, 550.0f32),
+    ] {
+        let active = state.preset == preset;
+        let style = if active {
+            flat(C_ACTIVE_BG, C_GOLD, C_TEXT)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT_SEC)
+        };
+        c.flat_button(
+            mr(l, x, 100.0, 110.0, 32.0),
+            preset_editorial_title(preset, is_ar),
+            style,
+            11.2,
+            state.hovered == Some(cid),
+            true,
+        );
+    }
+    c.flat_button(
+        mr(l, 672.0, 100.0, 122.0, 32.0),
+        if is_ar { "الموصى به" } else { "Recommended" },
+        flat(C_PANEL, C_BORDER, C_GOLD),
+        11.0,
+        state.hovered == Some(ControlId::BtnGfxRecommended),
+        true,
+    );
+    c.flat_button(
+        mr(l, 894.0, 100.0, 150.0, 32.0),
+        if is_ar {
+            "إصدارات AMDNR ↗"
+        } else {
+            "AMDNR Releases ↗"
+        },
+        flat(C_PANEL, C_BORDER, C_TEXT_SEC),
+        10.5,
+        state.hovered == Some(ControlId::BtnGetAmdnr),
+        true,
+    );
+
+    c.hline(244.0, 146.0, 800.0, C_BORDER);
+
+    let clip_rect = mr(l, 240.0, GFX_VIEW_TOP, 808.0, GFX_VIEW_H);
+    unsafe {
+        c.rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+
+    let scroll = state.gfx_scroll;
+
+    let sec1_hdr_y = GFX_VIEW_TOP + 2.0 - scroll;
+    c.draw_text(
+        if is_ar {
+            "العرض والأداء"
+        } else {
+            "DISPLAY & PERFORMANCE"
+        },
+        mr(l, 244.0, sec1_hdr_y, 320.0, 20.0),
+        10.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    draw_graphics_grid(
+        c,
+        state,
+        &GraphicsSettingId::DISPLAY_PERF,
+        GFX_VIEW_TOP + 28.0 - scroll,
+    );
+
+    let sec2_hdr_y = GFX_VIEW_TOP + 210.0 - scroll;
+    c.draw_text(
+        if is_ar {
+            "جودة الرسوميات"
+        } else {
+            "VISUAL QUALITY"
+        },
+        mr(l, 244.0, sec2_hdr_y, 320.0, 20.0),
+        10.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    draw_graphics_grid(
+        c,
+        state,
+        &GraphicsSettingId::VISUAL_QUALITY,
+        GFX_VIEW_TOP + 236.0 - scroll,
+    );
+
+    let hw_y = GFX_VIEW_TOP + 502.0 - scroll;
+    let hw_box = mr(l, 244.0, hw_y, 788.0, 34.0);
+    c.fill_round_rect(hw_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(hw_box, 4.0, C_BORDER, 1.0);
+    let vram_gb = (specs.gpu.vram_mb + 512) / 1024;
+    let ram_gb = (specs.ram_total_mb + 512) / 1024;
+    let disk_gb = specs.disk.free_mb as f64 / 1024.0;
+    let hw_summary = if is_ar {
+        format!(
+            "\u{2066}{}\u{2069} ({vram_gb} غيغابايت \u{200F}·\u{200F} \u{2066}{}\u{2069}) \u{200F}·\u{200F} التعريف \u{2066}{}\u{2069} \u{200F}·\u{200F} \u{2066}{}\u{2069} \u{200F}·\u{200F} {ram_gb} غيغابايت رام \u{200F}·\u{200F} {disk_gb:.1} غيغابايت متاحة",
+            compact_gpu_name(&specs.gpu.name),
+            specs.gpu.arch.badge_label(),
+            specs.gpu.driver_version,
+            compact_cpu_short(&specs.cpu.brand),
+        )
+    } else {
+        format!(
+            "{} ({vram_gb} GB · {}) · Driver {} · {} · {ram_gb} GB RAM · {disk_gb:.1} GB Free",
+            compact_gpu_name(&specs.gpu.name),
+            specs.gpu.arch.badge_label(),
+            specs.gpu.driver_version,
+            compact_cpu_short(&specs.cpu.brand),
+        )
+    };
+    c.draw_text(
+        &hw_summary,
+        mr(l, 258.0, hw_y, 760.0, 34.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        !is_ar,
+    );
+
+    unsafe {
+        c.rt.PopAxisAlignedClip();
+    }
+
+    if GFX_MAX_SCROLL > 0.5 {
+        let track_y = GFX_VIEW_TOP + 6.0;
+        let track_h = GFX_VIEW_H - 12.0;
+        let thumb_h = (track_h * (GFX_VIEW_H / GFX_CONTENT_H)).max(36.0);
+        let ratio = (state.gfx_scroll / GFX_MAX_SCROLL).clamp(0.0, 1.0);
+        let thumb_y = track_y + (track_h - thumb_h) * ratio;
+        c.fill_round_rect(mr(l, 1040.0, track_y, 4.0, track_h), 2.0, rgba(24, 27, 34, 1.0));
+        c.fill_round_rect(
+            mr(l, 1040.0, thumb_y, 4.0, thumb_h),
+            2.0,
+            if state.gfx_scroll > 0.5 {
+                C_GOLD
+            } else {
+                rgba(66, 72, 86, 1.0)
+            },
+        );
+    }
+}
+
+fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingId], top_y: f32) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let rows = items.len().div_ceil(2);
+    let total_h = (rows as f32) * GFX_ROW_H;
+
+    let grid_box = mr(l, 244.0, top_y, 788.0, total_h);
+    c.fill_round_rect(grid_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(grid_box, 4.0, C_BORDER, 1.0);
+
+    c.vline(638.0, top_y, total_h, C_BORDER);
+    for r in 1..rows {
+        c.hline(244.0, top_y + (r as f32) * GFX_ROW_H, 788.0, C_BORDER);
+    }
+
+    for (idx, &id) in items.iter().enumerate() {
+        let col = idx % 2;
+        let row = idx / 2;
+        let cell_x = if col == 0 { 244.0 } else { 644.0 };
+        let row_y = top_y + (row as f32) * GFX_ROW_H;
+        let enabled = GraphicsSettings::is_enabled(id, &state.specs, &state.amdnr);
+
+        c.draw_text(
+            id.title(is_ar),
+            mr(l, cell_x + 14.0, row_y, 164.0, GFX_ROW_H),
+            11.5,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            if enabled { C_TEXT_LABEL } else { C_TEXT_MUTED },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+
+        let box_r = mr(l, cell_x + 184.0, row_y + 6.0, 194.0, 30.0);
+        c.fill_round_rect(box_r, 4.0, C_BG);
+        c.stroke_round_rect(box_r, 4.0, C_BORDER, 1.0);
+
+        let prev_r = mr(l, cell_x + 184.0, row_y + 6.0, 30.0, 30.0);
+        let next_r = mr(l, cell_x + 348.0, row_y + 6.0, 30.0, 30.0);
+        let prev_hov = enabled && state.hovered == Some(ControlId::GfxStepPrev(id));
+        let next_hov = enabled && state.hovered == Some(ControlId::GfxStepNext(id));
+
+        if prev_hov {
+            c.fill_round_rect(prev_r, 3.0, C_HOVER);
+        }
+        if next_hov {
+            c.fill_round_rect(next_r, 3.0, C_HOVER);
+        }
+
+        let (prev_glyph, next_glyph) = if is_ar { ("›", "‹") } else { ("‹", "›") };
+        c.draw_text(
+            prev_glyph,
+            prev_r,
+            14.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            if !enabled {
+                rgba(60, 64, 74, 1.0)
+            } else if prev_hov {
+                C_GOLD
+            } else {
+                C_TEXT_SEC
+            },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+        );
+        c.draw_text(
+            next_glyph,
+            next_r,
+            14.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            if !enabled {
+                rgba(60, 64, 74, 1.0)
+            } else if next_hov {
+                C_GOLD
+            } else {
+                C_TEXT_SEC
+            },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+        );
+
+        let val_str = state
+            .gfx
+            .value_label(id, &state.specs, &state.amdnr, is_ar);
+        let has_arabic = val_str.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch));
+        let accent_val = enabled
+            && matches!(id, GraphicsSettingId::RayReconstruction)
+            && !matches!(
+                state.gfx.ray_reconstruction,
+                crate::graphics::RayReconChoice::Off
+            );
+        let val_color = if !enabled {
+            C_TEXT_MUTED
+        } else if accent_val {
+            C_GOLD
+        } else {
+            C_TEXT
+        };
+        c.draw_text(
+            val_str,
+            mr(l, cell_x + 214.0, row_y + 6.0, 134.0, 30.0),
+            11.2,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            val_color,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            !has_arabic,
+        );
+    }
+}
+
+// ============================================================================
+// Tab 3 — Mods & Arabic (Addons + Offline Arabic Pack + v4.8 Switches + Game Dir)
+// ============================================================================
+
+fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+
+    c.draw_text(
+        if is_ar {
+            "المودات والتعريب"
+        } else {
+            "Mods & Arabic"
+        },
+        mr(l, 244.0, 46.0, 480.0, 28.0),
+        19.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.hline(244.0, 78.0, 800.0, C_BORDER);
+
+    // 1. Addons & Offline Arabic Pack (`84..198`)
+    c.draw_text(
+        if is_ar { "الإضافات والتعريب" } else { "ADDONS & LOCALIZATION" },
+        mr(l, 244.0, 84.0, 260.0, 14.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let addons_box = mr(l, 244.0, 100.0, 800.0, 98.0);
+    c.fill_round_rect(addons_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(addons_box, 4.0, C_BORDER, 1.0);
+    c.hline(244.0, 149.0, 800.0, C_BORDER);
+
+    // Row 1: LivingVice (`100..149`)
+    c.draw_text(
+        "LivingVice",
+        mr(l, 262.0, 106.0, 320.0, 18.0),
+        12.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        if is_ar {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        },
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    c.draw_text(
+        if is_ar {
+            "تحسينات الواقعية وتفاصيل العالم"
+        } else {
+            "World & realism gameplay enhancements"
+        },
+        mr(l, 262.0, 126.0, 620.0, 16.0),
+        10.4,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let (lv_lbl, lv_style, lv_en) = match state.addons.living_vice {
+        AddonState::Enabled => (
+            if is_ar { "مفعّل" } else { "ON" },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+            true,
+        ),
+        AddonState::Disabled => (
+            if is_ar { "متوقف" } else { "OFF" },
+            flat(C_PANEL, C_BORDER, C_TEXT_SEC),
+            true,
+        ),
+        AddonState::NotInstalled => (
+            if is_ar { "غير مثبّت" } else { "N/A" },
+            flat(C_PANEL, C_BORDER, C_TEXT_MUTED),
+            false,
+        ),
+    };
+    c.flat_button(
+        mr(l, 944.0, 110.0, 84.0, 28.0),
+        lv_lbl,
+        lv_style,
+        11.2,
+        state.hovered == Some(ControlId::BtnToggleLivingVice),
+        lv_en,
+    );
+
+    // Row 2: ArabicVice + Offline Arabic Pack status (`149..198`)
+    c.draw_text(
+        "ArabicVice",
+        mr(l, 262.0, 155.0, 120.0, 18.0),
+        12.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        if is_ar {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        },
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    let pack_badge = state.addons.arabic_pack.badge(is_ar);
+    let pack_col = if state.addons.arabic_pack.present {
+        C_GOLD
+    } else {
+        C_TEXT_MUTED
+    };
+    c.draw_text(
+        &pack_badge,
+        mr(l, 390.0, 156.0, 402.0, 16.0),
+        10.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        pack_col,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let av_desc = if state.addons.hijazi_subs_present {
+        if is_ar {
+            "تعريب القوائم والخطوط · حماية ترجمة HijaziSubs مفعّلة"
+        } else {
+            "Offline Arabic pack & menus · HijaziSubs subtitle guard active"
+        }
+    } else if is_ar {
+        "حزمة التعريب المحلية والخطوط العربية"
+    } else {
+        "Offline Arabic pack & native menu localization"
+    };
+    c.draw_text(
+        av_desc,
+        mr(l, 262.0, 175.0, 520.0, 16.0),
+        10.4,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let font_lbl = if is_ar {
+        format!("الخط: {}", state.addons.arabic_vice_font)
+    } else {
+        format!("Font: {}", state.addons.arabic_vice_font)
+    };
+    c.flat_button(
+        mr(l, 808.0, 160.0, 124.0, 28.0),
+        &font_lbl,
+        flat(C_PANEL, C_BORDER, C_TEXT),
+        10.8,
+        state.hovered == Some(ControlId::BtnCycleFont),
+        state.addons.arabic_vice_installed,
+    );
+    let (av_lbl, av_style) = if !state.addons.arabic_vice_installed {
+        (
+            if is_ar { "غير مثبّت" } else { "N/A" },
+            flat(C_PANEL, C_BORDER, C_TEXT_MUTED),
+        )
+    } else if state.addons.arabic_vice_enabled {
+        (
+            if is_ar { "مفعّل" } else { "ON" },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+        )
+    } else {
+        (
+            if is_ar { "متوقف" } else { "OFF" },
+            flat(C_PANEL, C_BORDER, C_TEXT_SEC),
+        )
+    };
+    c.flat_button(
+        mr(l, 944.0, 160.0, 84.0, 28.0),
+        av_lbl,
+        av_style,
+        11.2,
+        state.hovered == Some(ControlId::BtnToggleArabicVice),
+        state.addons.arabic_vice_installed,
+    );
+
+    // 2. LivingPrism Engine Experience (`204..324`)
+    c.draw_text(
+        if is_ar {
+            "تجربة محرك LivingPrism"
+        } else {
+            "ENGINE EXPERIENCE"
+        },
+        mr(l, 244.0, 204.0, 300.0, 14.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let exp_box = mr(l, 244.0, 220.0, 800.0, 104.0);
+    c.fill_round_rect(exp_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(exp_box, 4.0, C_BORDER, 1.0);
+    c.hline(244.0, 268.0, 800.0, C_BORDER);
+
+    draw_toggle_row(
+        c,
+        220.0,
+        if is_ar {
+            "شاشة التحميل المخصّصة"
+        } else {
+            "Custom Loading Screen"
+        },
+        if is_ar {
+            "عرض لوحات LivingPrism الفنية أثناء تحميل اللعبة"
+        } else {
+            "LivingPrism artwork slideshow & subtle attribution pill during load"
+        },
+        state.tweaks.custom_loading_screen,
+        state.hovered == Some(ControlId::BtnToggleCustomLoading),
+    );
+
+    // Row 2: Shader Prewarm (`smart` default vs `full` zero-stutter) (`268..324`)
+    let is_full_prewarm = state.tweaks.prewarm_mode.eq_ignore_ascii_case("full");
+    c.draw_text(
+        if is_ar { "تجهيز الشيدرز" } else { "Shader Prewarm" },
+        mr(l, 262.0, 274.0, 134.0, 18.0),
+        12.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let cached_cnt = format_u64_commas(state.tweaks.cached_warm_pipelines);
+    let cached_hint = if is_ar {
+        format!("البايبلاينز المخزّنة: {cached_cnt}")
+    } else {
+        format!("Cached pipelines: {cached_cnt}")
+    };
+    c.draw_text(
+        &cached_hint,
+        mr(l, 404.0, 275.0, 308.0, 16.0),
+        10.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        if state.tweaks.cached_warm_pipelines > 0 {
+            C_GOLD
+        } else {
+            C_TEXT_MUTED
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let prewarm_desc = match (is_full_prewarm, is_ar) {
+        (false, false) => {
+            "Prewarms 100% of unique shaders (~3 min once), finishes rest silently in background."
+        }
+        (false, true) => {
+            "يجهّز 100% من الشيدرز الفريدة (~3 د مرة واحدة) ويكمل الباقي بهدوء بالخلفية."
+        }
+        (true, false) => {
+            "Compiles all ~83k pipelines upfront once (~4-5 min) for zero stutter."
+        }
+        (true, true) => {
+            "يبني كل ~83 ألف بايبلاين مسبقاً مرة واحدة (~4-5 د) بدون أي تقطيع."
+        }
+    };
+    c.draw_text(
+        prewarm_desc,
+        mr(l, 262.0, 294.0, 450.0, 24.0),
+        9.6,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        true,
+        false,
+    );
+    let smart_style = if !is_full_prewarm {
+        flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+    } else {
+        flat(C_PANEL, C_BORDER, C_TEXT_SEC)
+    };
+    let full_style = if is_full_prewarm {
+        flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+    } else {
+        flat(C_PANEL, C_BORDER, C_TEXT_SEC)
+    };
+    c.flat_button(
+        mr(l, 722.0, 282.0, 148.0, 28.0),
+        if is_ar { "سريع + خلفية" } else { "Fast + BG Warm" },
+        smart_style,
+        10.3,
+        state.hovered == Some(ControlId::BtnPrewarmSmart),
+        true,
+    );
+    c.flat_button(
+        mr(l, 878.0, 282.0, 150.0, 28.0),
+        if is_ar { "كامل (بدون تقطيع)" } else { "Full (Zero Stutter)" },
+        full_style,
+        10.3,
+        state.hovered == Some(ControlId::BtnPrewarmFull),
+        true,
+    );
+
+    // 3. Saves, Import & Rolling 10-Slot Auto Backups (`330..518`)
+    c.draw_text(
+        if is_ar {
+            "التخزينات والنسخ التلقائية"
+        } else {
+            "SAVES & ROLLING BACKUPS"
+        },
+        mr(l, 244.0, 330.0, 360.0, 14.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let saves_box = mr(l, 244.0, 346.0, 800.0, 172.0);
+    c.fill_round_rect(saves_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(saves_box, 4.0, C_BORDER, 1.0);
+    c.hline(244.0, 400.0, 800.0, C_BORDER);
+    c.hline(244.0, 454.0, 800.0, C_BORDER);
+
+    // Saves Row 1: Current Active Workspace Save + Manual Import Folder (`346..400`)
+    let has_active_save = state.active_save.is_some();
+    c.dot(266.0, 373.0, if has_active_save { C_DOT_OK } else { C_DOT_OFF });
+    let (active_title, active_sub) = if let Some(s) = &state.active_save {
+        let when = format_mtime_short(s.newest_mtime);
+        let size = format_bytes_short(s.total_bytes);
+        let cnt = s.file_count;
+        if is_ar {
+            (
+                format!("التخزينات الحالية: {cnt} ملف ({size})"),
+                format!("آخر تعديل: {when}  ·  يُحفظ احتياطياً تلقائياً قبل التشغيل وبعد الإغلاق"),
+            )
+        } else {
+            (
+                format!("Active Save: {when} · {cnt} files ({size})"),
+                "Stored in data\\7952987A\\saves · Auto-snapshotted pre-launch & post-exit"
+                    .to_string(),
+            )
+        }
+    } else if is_ar {
+        (
+            "لا توجد تخزينات حالياً في مساحة العمل".to_string(),
+            "استورد تخزينتك من لانشر سابق أو ابدأ لعبة جديدة".to_string(),
+        )
+    } else {
+        (
+            "No saves yet in this workspace".to_string(),
+            "Import saves from a previous launcher or start a fresh playthrough".to_string(),
+        )
+    };
+    c.draw_text(
+        &active_title,
+        mr(l, 278.0, 353.0, 598.0, 18.0),
+        11.8,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.draw_text(
+        &active_sub,
+        mr(l, 278.0, 373.0, 598.0, 16.0),
+        10.0,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.flat_button(
+        mr(l, 890.0, 359.0, 138.0, 28.0),
+        if is_ar { "استيراد مجلد..." } else { "Import Folder..." },
+        flat(C_PANEL, C_BORDER, C_TEXT),
+        10.6,
+        state.hovered == Some(ControlId::BtnImportSaveBrowse),
+        !state.game_running,
+    );
+
+    // Saves Row 2: Smart Auto-Detected Latest External Save (`400..454`)
+    if let Some(top) = state.external_saves.first() {
+        let when = format_mtime_short(top.summary.newest_mtime);
+        let size = format_bytes_short(top.summary.total_bytes);
+        let cnt = top.summary.file_count;
+        let more = state.external_saves.len().saturating_sub(1);
+        c.dot(266.0, 427.0, C_GOLD);
+        let det_title = if is_ar {
+            format!("تم رصد أحدث تخزينة: {} · {when}", top.source_label)
+        } else {
+            format!("Detected latest save: {} · {when}", top.source_label)
+        };
+        let det_sub = if is_ar {
+            if more > 0 {
+                format!("{cnt} ملف ({size}) · +{more} مصادر أخرى · لن يتم تعديل المصدر أو settings.ini")
+            } else {
+                format!("{cnt} ملف ({size}) · نسخ التخزينات فقط دون تعديل المصدر أو settings.ini")
+            }
+        } else if more > 0 {
+            format!("{cnt} files ({size}) · +{more} other source(s) · Source & settings.ini untouched")
+        } else {
+            format!("{cnt} files ({size}) · Copies saves only; source & settings.ini untouched")
+        };
+        c.draw_text(
+            &det_title,
+            mr(l, 278.0, 407.0, 598.0, 18.0),
+            11.3,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+        c.draw_text(
+            &det_sub,
+            mr(l, 278.0, 427.0, 598.0, 16.0),
+            10.0,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_TEXT_SEC,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+        c.flat_button(
+            mr(l, 890.0, 413.0, 138.0, 28.0),
+            if is_ar { "استيراد الأحدث" } else { "Import Latest" },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+            10.6,
+            state.hovered == Some(ControlId::BtnImportSaveLatest),
+            !state.game_running,
+        );
+    } else {
+        c.dot(266.0, 427.0, C_DOT_OFF);
+        c.draw_text(
+            if is_ar {
+                "لم يتم رصد تخزينات خارجية تلقائياً — استخدم «استيراد مجلد...» لاختيار لانشر قديم أو مجلد saves."
+            } else {
+                "No external saves auto-detected — click Import Folder... to select any old launcher or saves folder."
+            },
+            mr(l, 278.0, 416.0, 742.0, 22.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    // Saves Row 3: Rolling 10-Slot Lockable Auto Save Backups (`454..518`)
+    let unlocked_cnt = state.save_backups.iter().filter(|b| !b.locked).count();
+    let locked_cnt = state.save_backups.iter().filter(|b| b.locked).count();
+    let bk_hdr = if is_ar {
+        format!("النسخ الاحتياطية التلقائية ({unlocked_cnt}/10 متجددة · {locked_cnt} مقفلة)")
+    } else {
+        format!("Rolling Save Backups ({unlocked_cnt}/10 unlocked · {locked_cnt} locked milestones)")
+    };
+    c.draw_text(
+        &bk_hdr,
+        mr(l, 262.0, 459.0, 760.0, 16.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        if state.save_backups.is_empty() {
+            C_TEXT_MUTED
+        } else {
+            C_TEXT_SEC
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let has_bk = !state.save_backups.is_empty();
+    let multi_bk = state.save_backups.len() > 1;
+    let selected_slot = state
+        .save_backups
+        .get(state.selected_save_backup)
+        .or_else(|| state.save_backups.first());
+
+    c.flat_button(
+        mr(l, 262.0, 481.0, 28.0, 28.0),
+        if is_ar { "›" } else { "‹" },
+        flat(C_PANEL, C_BORDER, C_TEXT),
+        13.0,
+        state.hovered == Some(ControlId::BtnSaveBackupPrev),
+        multi_bk && !state.game_running,
+    );
+
+    let slot_pill = mr(l, 294.0, 481.0, 446.0, 28.0);
+    c.fill_round_rect(slot_pill, 4.0, C_BG);
+    c.stroke_round_rect(
+        slot_pill,
+        4.0,
+        if selected_slot.is_some_and(|s| s.locked) {
+            C_GOLD
+        } else {
+            C_BORDER
+        },
+        1.0,
+    );
+    let slot_text = if let Some(slot) = selected_slot {
+        let idx1 = state.selected_save_backup.min(state.save_backups.len() - 1) + 1;
+        let tot = state.save_backups.len();
+        let when = format_mtime_short(slot.created_mtime);
+        let size = format_bytes_short(slot.total_bytes);
+        let reason = SaveBackupReason::label_from_slug(&slot.reason, is_ar);
+        let lock_tag = if slot.locked {
+            if is_ar { " · مقفل" } else { " · LOCKED" }
+        } else {
+            ""
+        };
+        if is_ar {
+            format!(
+                "\u{2066}{idx1}/{tot}\u{2069} \u{200F}·\u{200F} \u{2066}{when}\u{2069} \u{200F}·\u{200F} {reason} \u{200F}·\u{200F} {} ملف (\u{2066}{size}\u{2069}){lock_tag}",
+                slot.file_count
+            )
+        } else {
+            format!("{idx1}/{tot} · {when} · {reason} · {} files ({size}){lock_tag}", slot.file_count)
+        }
+    } else if is_ar {
+        "لا توجد نسخ تلقائية بعد — تُنشأ تلقائياً قبل التشغيل وبعد الخروج".to_string()
+    } else {
+        "No snapshots yet — created automatically on Play & Clean Exit".to_string()
+    };
+    c.draw_text(
+        &slot_text,
+        D2D_RECT_F {
+            left: slot_pill.left + 10.0,
+            top: slot_pill.top,
+            right: slot_pill.right - 10.0,
+            bottom: slot_pill.bottom,
+        },
+        10.2,
+        if selected_slot.is_some_and(|s| s.locked) {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        },
+        if selected_slot.is_some_and(|s| s.locked) {
+            C_GOLD
+        } else if has_bk {
+            C_TEXT
+        } else {
+            C_TEXT_MUTED
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    c.flat_button(
+        mr(l, 744.0, 481.0, 28.0, 28.0),
+        if is_ar { "‹" } else { "›" },
+        flat(C_PANEL, C_BORDER, C_TEXT),
+        13.0,
+        state.hovered == Some(ControlId::BtnSaveBackupNext),
+        multi_bk && !state.game_running,
+    );
+
+    let is_locked = selected_slot.is_some_and(|s| s.locked);
+    c.flat_button(
+        mr(l, 782.0, 481.0, 114.0, 28.0),
+        if is_locked {
+            if is_ar { "فك القفل" } else { "Unlock" }
+        } else if is_ar {
+            "قفل النسخة"
+        } else {
+            "Lock Milestone"
+        },
+        if is_locked {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        },
+        10.2,
+        state.hovered == Some(ControlId::BtnSaveBackupToggleLock),
+        has_bk && !state.game_running,
+    );
+    c.flat_button(
+        mr(l, 904.0, 481.0, 124.0, 28.0),
+        if is_ar { "استرجاع النسخة" } else { "Restore Backup" },
+        if has_bk {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT_MUTED)
+        },
+        10.2,
+        state.hovered == Some(ControlId::BtnSaveBackupRestore),
+        has_bk && !state.game_running,
+    );
+
+    // 4. Game Directory (Read-Only) (`524..622`)
+    c.draw_text(
+        if is_ar {
+            "مجلد اللعبة (قراءة فقط)"
+        } else {
+            "GAME DIRECTORY (READ-ONLY)"
+        },
+        mr(l, 244.0, 524.0, 340.0, 14.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let gd_box = mr(l, 244.0, 540.0, 800.0, 82.0);
+    c.fill_round_rect(gd_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(gd_box, 4.0, C_BORDER, 1.0);
+
+    let gd_ok = state.health.game_dir_valid;
+    c.dot(266.0, 558.0, if gd_ok { C_DOT_OK } else { C_DOT_ERR });
+    c.draw_text(
+        if gd_ok {
+            if is_ar {
+                "تم التحقق من مجلد اللعبة بنجاح"
+            } else {
+                "Game installation verified"
+            }
+        } else if is_ar {
+            "مجلد اللعبة غير صالح — اختر المجلد الرئيسي للعبة"
+        } else {
+            "Game folder not verified — select the main game folder"
+        },
+        mr(l, 278.0, 548.0, 560.0, 20.0),
+        10.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        if gd_ok { C_TEXT_SEC } else { C_DOT_ERR },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let path_rect = mr(l, 260.0, 574.0, 656.0, 34.0);
+    c.fill_round_rect(path_rect, 4.0, C_BG);
+    c.stroke_round_rect(path_rect, 4.0, C_BORDER, 1.0);
+    let path_str = state
+        .health
+        .game_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if is_ar {
+                "لم يتم تحديد مجلد اللعبة".to_string()
+            } else {
+                "Not configured".to_string()
+            }
+        });
+    let has_path = state.health.game_dir.is_some();
+    c.draw_text(
+        &path_str,
+        D2D_RECT_F {
+            left: path_rect.left + 12.0,
+            top: path_rect.top,
+            right: path_rect.right - 12.0,
+            bottom: path_rect.bottom,
+        },
+        11.2,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        if has_path { C_TEXT } else { C_TEXT_MUTED },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        has_path,
+    );
+
+    c.flat_button(
+        mr(l, 928.0, 574.0, 100.0, 34.0),
+        if is_ar { "استعراض..." } else { "Browse..." },
+        flat(C_PANEL, C_BORDER, C_TEXT),
+        11.0,
+        state.hovered == Some(ControlId::BtnBrowseGameDir),
+        true,
+    );
+}
+
+fn draw_toggle_row(
+    c: &Canvas<'_>,
+    y: f32,
+    title: &str,
+    desc: &str,
+    on: bool,
+    hovered: bool,
+) {
+    let l = c.lang;
+    let is_ar = l == Lang::Ar;
+    c.draw_text(
+        title,
+        mr(l, 262.0, y + 6.0, 580.0, 18.0),
+        12.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.draw_text(
+        desc,
+        mr(l, 262.0, y + 25.0, 620.0, 16.0),
+        10.0,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let (lbl, style) = if on {
+        (
+            if is_ar { "مفعّل" } else { "ON" },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+        )
+    } else {
+        (
+            if is_ar { "متوقف" } else { "OFF" },
+            flat(C_PANEL, C_BORDER, C_TEXT_SEC),
+        )
+    };
+    c.flat_button(mr(l, 944.0, y + 10.0, 84.0, 28.0), lbl, style, 11.0, hovered, true);
+}
+
+// ============================================================================
+// Tab 4 — Runtime & About (Official WinHTTP Downloader, System Health Tools, Credits, Uninstall)
+// ============================================================================
+
+fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let dl_busy = state.is_downloading();
+    let missing_rt = state
+        .health
+        .missing_required_runtimes(state.specs.gpu.vendor);
+
+    c.draw_text(
+        if is_ar {
+            "المحرك وحول"
+        } else {
+            "Runtime & About"
+        },
+        mr(l, 244.0, 46.0, 480.0, 26.0),
+        19.5,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.hline(244.0, 76.0, 800.0, C_BORDER);
+
+    // 1. Runtime Components & Official Downloader (`81..349`)
+    c.draw_text(
+        if is_ar {
+            "مكوّنات المحرك والتنزيل الرسمي"
+        } else {
+            "RUNTIME COMPONENTS & OFFICIAL DOWNLOADER"
+        },
+        mr(l, 244.0, 83.0, 460.0, 18.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    if dl_busy {
+        c.flat_button(
+            mr(l, 884.0, 80.0, 160.0, 24.0),
+            if is_ar { "إلغاء العملية" } else { "Cancel" },
+            flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
+            10.2,
+            state.hovered == Some(ControlId::BtnCancelDownload),
+            true,
+        );
+    } else {
+        let has_missing = !missing_rt.is_empty();
+        let setup_lbl = if has_missing {
+            if is_ar { "تجهيز الناقص تلقائياً" } else { "Setup All Missing" }
+        } else if is_ar {
+            "جميع المكتبات جاهزة"
+        } else {
+            "All Runtimes Ready"
+        };
+        let setup_style = if has_missing {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT_MUTED)
+        };
+        c.flat_button(
+            mr(l, 884.0, 80.0, 160.0, 24.0),
+            setup_lbl,
+            setup_style,
+            10.2,
+            state.hovered == Some(ControlId::BtnSetupMissingRuntimes),
+            has_missing && !state.game_running,
+        );
+    }
+
+    let rt_box = mr(l, 244.0, 109.0, 800.0, 240.0);
+    c.fill_round_rect(rt_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(rt_box, 4.0, C_BORDER, 1.0);
+    c.hline(244.0, 149.0, 800.0, C_BORDER);
+    c.hline(244.0, 190.0, 800.0, C_BORDER);
+    c.hline(244.0, 231.0, 800.0, C_BORDER);
+    c.hline(244.0, 272.0, 800.0, C_BORDER);
+    c.hline(244.0, 313.0, 800.0, C_BORDER);
+
+    // Row 1: LivingPrism Engine + Shader Pack (`109..149`)
+    c.dot(266.0, 129.0, if state.health.has_engine { C_DOT_OK } else { C_DOT_ERR });
+    c.draw_text(
+        if is_ar {
+            "محرك LivingPrism والشيدرات"
+        } else {
+            "LivingPrism Engine & Shaders"
+        },
+        mr(l, 278.0, 113.0, 360.0, 16.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let eng_sub = if state.health.has_engine {
+        let sh = state.health.shader_count;
+        if is_ar {
+            format!("مثبّت · {sh} ملف شيدر · {}", state.health.workspace_mode.label(true))
+        } else {
+            format!("Installed · {sh} shaders · {}", state.health.workspace_mode.label(false))
+        }
+    } else if is_ar {
+        "مفقود — استخدم نسخة LivingPrism المدمجة أو ضع ملفات المحرك في runtime".to_string()
+    } else {
+        "Missing — launch packed LivingPrism or place engine binaries in runtime\\".to_string()
+    };
+    c.draw_text(
+        &eng_sub,
+        mr(l, 278.0, 130.0, 620.0, 15.0),
+        9.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    // Row 2: Direct3D 12 Agility SDK 1.620.2 (`149..190`)
+    let sdk_ok = state.health.has_agility_sdk;
+    c.dot(266.0, 169.0, if sdk_ok { C_DOT_OK } else { C_DOT_WARN });
+    c.draw_text(
+        &format!("Direct3D 12 Agility SDK ({AGILITY_SDK_VERSION})"),
+        mr(l, 278.0, 153.0, 440.0, 16.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        if is_ar {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        },
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    let sdk_sub = if sdk_ok {
+        if is_ar {
+            "مثبّت (D3D12Core.dll) · حزمة Microsoft NuGet v3 الرسمية"
+        } else {
+            "Installed (D3D12Core.dll) · Official Microsoft NuGet v3 package"
+        }
+    } else if is_ar {
+        "مفقود · تنزيل رسمي مباشر من Microsoft NuGet v3"
+    } else {
+        "Missing · Direct 1-click download from official Microsoft NuGet v3"
+    };
+    c.draw_text(
+        sdk_sub,
+        mr(l, 278.0, 171.0, 620.0, 15.0),
+        9.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.flat_button(
+        mr(l, 916.0, 156.0, 112.0, 26.0),
+        if sdk_ok {
+            if is_ar { "تحديث D3D12" } else { "D3D12" }
+        } else if is_ar {
+            "تنزيل D3D12"
+        } else {
+            "Get D3D12"
+        },
+        if sdk_ok {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        } else {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        },
+        10.2,
+        state.hovered == Some(ControlId::BtnDownloadAgilitySdk),
+        !dl_busy && !state.game_running,
+    );
+
+    // Row 3: AMD FidelityFX FSR 2.4.0 (+ Import AMDNR on AMD) (`190..231`)
+    let fsr_ok = state.health.has_fsr_runtime;
+    let amdnr_incomplete = state.amdnr.has_incomplete_components();
+    c.dot(
+        266.0,
+        210.0,
+        if fsr_ok && !amdnr_incomplete {
+            C_DOT_OK
+        } else {
+            C_DOT_WARN
+        },
+    );
+    c.draw_text(
+        &format!("AMD FidelityFX FSR ({FSR_SDK_VERSION})"),
+        mr(l, 278.0, 194.0, 440.0, 16.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        if is_ar {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        },
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    let fsr_sub = if let Some(badge) = state.amdnr.summary_badge(is_ar) {
+        if fsr_ok {
+            if is_ar {
+                format!("مثبّت (3/3) · AMDNR: {badge}")
+            } else {
+                format!("Installed (3/3) · AMDNR: {badge}")
+            }
+        } else if is_ar {
+            format!("FSR مفقود · AMDNR: {badge}")
+        } else {
+            format!("FSR missing · AMDNR: {badge}")
+        }
+    } else if fsr_ok {
+        if is_ar {
+            "مثبّت (3/3 مكتبات) · AMD GPUOpen الرسمي".to_string()
+        } else {
+            "Installed (3/3 DLLs) · Official AMD GPUOpen signed binaries".to_string()
+        }
+    } else if is_ar {
+        "مفقود · تنزيل مباشر من AMD GPUOpen الرسمي (loader · upscaler · FG)".to_string()
+    } else {
+        "Missing · Official AMD GPUOpen signed DLLs (loader · upscaler · FG)".to_string()
+    };
+    c.draw_text(
+        &fsr_sub,
+        mr(l, 278.0, 212.0, 484.0, 15.0),
+        9.8,
+        if amdnr_incomplete {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        },
+        if amdnr_incomplete { C_GOLD } else { C_TEXT_SEC },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    if state.specs.gpu.vendor == GpuVendor::Amd {
+        c.flat_button(
+            mr(l, 774.0, 197.0, 132.0, 26.0),
+            if is_ar { "استيراد AMDNR..." } else { "Import AMDNR..." },
+            if amdnr_incomplete {
+                flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+            } else {
+                flat(C_PANEL, C_BORDER, C_TEXT)
+            },
+            10.2,
+            state.hovered == Some(ControlId::BtnImportAmdnr),
+            !dl_busy && !state.game_running && !state.cache_pruning,
+        );
+    }
+    c.flat_button(
+        mr(l, 916.0, 197.0, 112.0, 26.0),
+        if fsr_ok { "FSR 2.4" } else if is_ar { "تنزيل FSR" } else { "Get FSR 2.4" },
+        if fsr_ok {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        } else {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        },
+        10.2,
+        state.hovered == Some(ControlId::BtnDownloadFsr),
+        !dl_busy && !state.game_running,
+    );
+
+    // Row 4: NVIDIA DLSS 310.9.16 (+ NVIDIA Heap 2048 MB on NVIDIA, or Get AMDNR on AMD) (`231..272`)
+    let dlss_ok = state.health.has_dlss_complete;
+    let dlss_dot = if dlss_ok {
+        C_DOT_OK
+    } else if state.specs.gpu.vendor == GpuVendor::Nvidia {
+        C_DOT_WARN
+    } else {
+        C_DOT_OFF
+    };
+    c.dot(266.0, 251.0, dlss_dot);
+    c.draw_text(
+        &format!("NVIDIA DLSS ({DLSS_SDK_VERSION})"),
+        mr(l, 278.0, 235.0, 440.0, 16.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        if is_ar {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        },
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    let dlss_sub = if dlss_ok {
+        if is_ar {
+            "مثبّت (3/3 مكتبات: DLSS · RR · FG) · NVIDIA الرسمي"
+        } else {
+            "Installed (3/3 DLLs: DLSS · RR · FG) · Official NVIDIA release"
+        }
+    } else if state.specs.gpu.vendor == GpuVendor::Nvidia {
+        if is_ar {
+            "مفقود · مطلوب لبطاقات RTX (DLSS · RR · FG + هامش 2048 MB)"
+        } else {
+            "Missing · Required for RTX GPUs (DLSS · RR · FG + 2048 MB Heap)"
+        }
+    } else if is_ar {
+        "اختياري على بطاقات AMD/Intel · تنزيل رسمي من NVIDIA عند الحاجة"
+    } else {
+        "Optional on AMD/Intel GPUs · Official NVIDIA download if needed"
+    };
+    c.draw_text(
+        dlss_sub,
+        mr(l, 278.0, 253.0, 452.0, 15.0),
+        9.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    if state.specs.gpu.vendor == GpuVendor::Nvidia {
+        let heap_low = state.nv_shader_heap_mb.is_none_or(|mb| mb < 2048);
+        c.flat_button(
+            mr(l, 738.0, 238.0, 168.0, 26.0),
+            if is_ar { "هامش NVIDIA 2048 MB" } else { "NVIDIA Heap 2048 MB" },
+            if heap_low {
+                flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+            } else {
+                flat(C_PANEL, C_BORDER, C_GOLD)
+            },
+            10.0,
+            state.hovered == Some(ControlId::BtnNvidiaHeap2048),
+            state.health.has_engine && !state.game_running,
+        );
+    } else if state.specs.gpu.vendor == GpuVendor::Amd {
+        c.flat_button(
+            mr(l, 774.0, 238.0, 132.0, 26.0),
+            if is_ar { "إصدارات AMDNR ↗" } else { "Get AMDNR ↗" },
+            flat(C_PANEL, C_BORDER, C_GOLD),
+            10.2,
+            state.hovered == Some(ControlId::BtnFetchAmdnrRelease),
+            true,
+        );
+    }
+    let dlss_need = !dlss_ok && state.specs.gpu.vendor == GpuVendor::Nvidia;
+    c.flat_button(
+        mr(l, 916.0, 238.0, 112.0, 26.0),
+        if dlss_ok { "DLSS 310" } else if is_ar { "تنزيل DLSS" } else { "Get DLSS" },
+        if dlss_need {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        },
+        10.2,
+        state.hovered == Some(ControlId::BtnDownloadDlss),
+        !dl_busy && !state.game_running,
+    );
+
+    // Row 5: L4 Intel XeSS 3.0.2 (XeSR · XeFG · XeLL) (`272..313`)
+    let xess_ok = state.health.has_xess_runtime;
+    let xess_dot = if xess_ok {
+        C_DOT_OK
+    } else if state.specs.gpu.vendor == GpuVendor::Intel {
+        C_DOT_WARN
+    } else {
+        C_DOT_OFF
+    };
+    c.dot(266.0, 292.0, xess_dot);
+    c.draw_text(
+        &format!("Intel XeSS ({XESS_SDK_VERSION} · XeSR · XeFG · XeLL)"),
+        mr(l, 278.0, 276.0, 560.0, 16.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        if is_ar {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        },
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        true,
+    );
+    let xess_rel = match state.health.workspace_mode {
+        WorkspaceMode::Portable => "bin\\xess",
+        WorkspaceMode::ManagedLocalAppData => "runtime\\xess",
+    };
+    let xess_sub = if state.health.has_xess_complete {
+        if is_ar {
+            format!("مثبّت (4/4 مكتبات في \u{2066}{xess_rel}\u{2069}) · أرشيف Intel GitHub الرسمي")
+        } else {
+            format!("Installed (4/4 DLLs in {xess_rel}) · Official Intel GitHub release")
+        }
+    } else if xess_ok {
+        if is_ar {
+            "مثبّت (3/3 مكتبات DX12: XeSR · XeFG · XeLL) · Intel الرسمي".to_string()
+        } else {
+            "Installed (3/3 DX12 DLLs: XeSR · XeFG · XeLL) · Official Intel release".to_string()
+        }
+    } else if is_ar {
+        "اختياري (مطلوب لـ XeSS FG / بطاقات Intel) · تنزيل أرشيف Intel XeSS 3.0.2 الرسمي".to_string()
+    } else {
+        "Optional (for XeSS FG / Intel Arc) · Official Intel XeSS 3.0.2 GitHub release".to_string()
+    };
+    c.draw_text(
+        &xess_sub,
+        mr(l, 278.0, 294.0, 620.0, 15.0),
+        9.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let xess_need = !xess_ok && state.specs.gpu.vendor == GpuVendor::Intel;
+    c.flat_button(
+        mr(l, 916.0, 279.0, 112.0, 26.0),
+        if xess_ok { "XeSS 3.0" } else if is_ar { "تنزيل XeSS" } else { "Get XeSS" },
+        if xess_need {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        },
+        10.2,
+        state.hovered == Some(ControlId::BtnDownloadXess),
+        !dl_busy && !state.game_running,
+    );
+
+    // Row 6: Live WinHTTP Download Progress / Status Strip (`313..349`)
+    match &state.download {
+        DownloadState::Running {
+            stage_en,
+            stage_ar,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let stage = if is_ar { stage_ar } else { stage_en };
+            let dl_mb = (*downloaded_bytes as f64) / (1024.0 * 1024.0);
+            let prog_txt = match total_bytes {
+                Some(tot) if *tot > 0 => {
+                    let tot_mb = (*tot as f64) / (1024.0 * 1024.0);
+                    let pct = ((*downloaded_bytes as f64 / *tot as f64) * 100.0).min(100.0);
+                    format!("{stage}  ({dl_mb:.1} / {tot_mb:.1} MB · {pct:.0}%)")
+                }
+                _ => format!("{stage}  ({dl_mb:.1} MB)"),
+            };
+            c.draw_text(
+                &prog_txt,
+                mr(l, 262.0, 317.0, 764.0, 15.0),
+                10.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                C_GOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+            let bar_bg = mr(l, 262.0, 336.0, 764.0, 5.0);
+            c.fill_round_rect(bar_bg, 2.5, C_BG);
+            let ratio = match total_bytes {
+                Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
+                _ => 0.35,
+            };
+            c.fill_round_rect(mr(l, 262.0, 336.0, 764.0 * ratio, 5.0), 2.5, C_GOLD);
+        }
+        DownloadState::Completed {
+            msg_en,
+            msg_ar,
+            warning,
+        } => {
+            let dot_col = if *warning { C_DOT_WARN } else { C_DOT_OK };
+            let txt_col = if *warning { C_GOLD } else { C_DOT_OK };
+            c.dot(266.0, 331.0, dot_col);
+            c.draw_text(
+                if is_ar { msg_ar } else { msg_en },
+                mr(l, 278.0, 321.0, 748.0, 20.0),
+                10.2,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                txt_col,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+        }
+        DownloadState::Cancelled => {
+            c.dot(266.0, 331.0, C_GOLD);
+            c.draw_text(
+                if is_ar {
+                    "تم إلغاء العملية."
+                } else {
+                    "Operation cancelled."
+                },
+                mr(l, 278.0, 321.0, 748.0, 20.0),
+                10.2,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                C_GOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+        }
+        DownloadState::Failed(err) => {
+            let err_txt = if is_ar {
+                format!("فشلت العملية: {err}")
+            } else {
+                err.clone()
+            };
+            c.dot(266.0, 331.0, C_DOT_ERR);
+            c.draw_text(
+                &err_txt,
+                mr(l, 278.0, 321.0, 748.0, 20.0),
+                10.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                C_DOT_ERR,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+        }
+        DownloadState::Idle => {
+            if let Some(warn) = state.amdnr.incomplete_warning(is_ar) {
+                c.dot(266.0, 331.0, C_DOT_WARN);
+                c.draw_text(
+                    warn,
+                    mr(l, 278.0, 321.0, 748.0, 20.0),
+                    10.0,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    C_GOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                );
+            } else {
+                c.draw_text(
+                    if is_ar {
+                        "التنزيل الرسمي يستخدم Windows WinHTTP عبر HTTPS فقط مع التحقق من CRC-32 و PE و SHA-256."
+                    } else {
+                        "Official downloads use native Windows WinHTTP over HTTPS with CRC-32, PE64 & SHA-256 checks."
+                    },
+                    mr(l, 262.0, 321.0, 764.0, 20.0),
+                    10.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    C_TEXT_MUTED,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
+    // 2. System Health & Maintenance Tools (L1 TDR Guard + L3 Shader Cache Cap/Pruner) (`356..467`)
+    c.draw_text(
+        if is_ar {
+            "صحة النظام وصيانة الشيدرز"
+        } else {
+            "SYSTEM HEALTH & MAINTENANCE"
+        },
+        mr(l, 244.0, 356.0, 380.0, 14.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let tools_box = mr(l, 244.0, 373.0, 800.0, 94.0);
+    c.fill_round_rect(tools_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(tools_box, 4.0, C_BORDER, 1.0);
+    c.hline(244.0, 420.0, 800.0, C_BORDER);
+
+    // Tools Row 1: L1 Windows TDR Guard (`373..420`)
+    let tdr_state = state.tdr.state();
+    let tdr_ok = state.tdr.is_protected();
+    let tdr_can_toggle = state.tdr.can_toggle();
+    let tdr_dot = match tdr_state {
+        TdrProtectionState::Protected | TdrProtectionState::Disabled => C_DOT_OK,
+        TdrProtectionState::Unknown => C_DOT_OFF,
+        TdrProtectionState::Default | TdrProtectionState::Custom(_) => C_DOT_WARN,
+    };
+    c.dot(266.0, 396.0, tdr_dot);
+    c.draw_text(
+        if is_ar { "حماية GPU TDR" } else { "Windows TDR Guard" },
+        mr(l, 278.0, 379.0, 168.0, 17.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let tdr_pill = state.tdr.status_pill(is_ar);
+    c.draw_text(
+        &tdr_pill,
+        mr(l, 452.0, 379.0, 220.0, 17.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        if tdr_ok {
+            C_DOT_OK
+        } else if tdr_state == TdrProtectionState::Unknown {
+            C_TEXT_MUTED
+        } else {
+            C_GOLD
+        },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let tdr_sub = state.tdr.detail_line(is_ar);
+    c.draw_text(
+        &tdr_sub,
+        mr(l, 278.0, 398.0, 560.0, 16.0),
+        9.8,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let (tdr_btn_lbl, tdr_btn_style) = match tdr_state {
+        TdrProtectionState::Disabled => (
+            if is_ar { "TdrLevel=0 (يدوي)" } else { "TdrLevel=0 (Manual)" },
+            flat(C_PANEL, C_BORDER, C_TEXT_MUTED),
+        ),
+        TdrProtectionState::Unknown => (
+            if is_ar { "غير متاح" } else { "Unavailable" },
+            flat(C_PANEL, C_BORDER, C_TEXT_MUTED),
+        ),
+        TdrProtectionState::Protected => (
+            if is_ar { "استعادة الافتراضي (UAC)" } else { "Restore Default (UAC)" },
+            flat(C_PANEL, C_BORDER, C_TEXT),
+        ),
+        TdrProtectionState::Default | TdrProtectionState::Custom(_) => (
+            if is_ar { "تفعيل حماية 10ث (UAC)" } else { "Set 10s TDR Guard (UAC)" },
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+        ),
+    };
+    c.flat_button(
+        mr(l, 846.0, 383.0, 182.0, 28.0),
+        tdr_btn_lbl,
+        tdr_btn_style,
+        10.0,
+        state.hovered == Some(ControlId::BtnToggleTdrGuard),
+        !state.game_running && tdr_can_toggle,
+    );
+
+    // Tools Row 2: L3 Shader Cache Cap & Auto-Pruner (`420..467`)
+    let cap = state.tweaks.shader_cache_cap;
+    let over_cap = state.cache_stats.exceeds_cap(cap);
+    c.dot(266.0, 443.0, if over_cap { C_DOT_WARN } else { C_DOT_OK });
+    let cache_sz = format_gb_short(state.cache_stats.total_bytes);
+    let cache_title = if is_ar {
+        format!("كاش الشيدرز: \u{2066}{cache_sz}\u{2069}")
+    } else {
+        format!("Shader Cache: {cache_sz}")
+    };
+    c.draw_text(
+        &cache_title,
+        mr(l, 278.0, 426.0, 376.0, 17.0),
+        11.5,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        if over_cap { C_GOLD } else { C_TEXT },
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.draw_text(
+        if is_ar {
+            "يحذف أقدم الملفات المؤقتة فقط · يحمي warm-manifest والتخزينات دائماً"
+        } else {
+            "Prunes oldest loose cache only · Warm manifest & saves always protected"
+        },
+        mr(l, 278.0, 445.0, 376.0, 16.0),
+        9.6,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    for (opt, cid, x, w) in [
+        (ShaderCacheCap::Off, ControlId::BtnCacheCapOff, 662.0f32, 54.0f32),
+        (ShaderCacheCap::Gb10, ControlId::BtnCacheCap10, 722.0, 56.0),
+        (ShaderCacheCap::Gb15, ControlId::BtnCacheCap15, 784.0, 56.0),
+        (ShaderCacheCap::Gb20, ControlId::BtnCacheCap20, 846.0, 56.0),
+    ] {
+        let sel = cap == opt;
+        c.flat_button(
+            mr(l, x, 430.0, w, 26.0),
+            opt.label(is_ar),
+            if sel {
+                flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+            } else {
+                flat(C_PANEL, C_BORDER, C_TEXT_SEC)
+            },
+            9.8,
+            state.hovered == Some(cid),
+            !state.game_running && !state.cache_pruning,
+        );
+    }
+    c.flat_button(
+        mr(l, 910.0, 430.0, 118.0, 26.0),
+        if state.cache_pruning {
+            if is_ar { "جارٍ التنظيف..." } else { "Pruning..." }
+        } else if is_ar {
+            "تنظيف الآن"
+        } else {
+            "Prune Now"
+        },
+        if over_cap && !state.cache_pruning {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        },
+        10.0,
+        state.hovered == Some(ControlId::BtnPruneCacheNow),
+        !state.game_running && !state.cache_pruning && cap != ShaderCacheCap::Off,
+    );
+
+    // 3. About, GPLv3 Credits & Safe Built-In Uninstaller (`474..623`)
+    c.draw_text(
+        if is_ar {
+            "حول LivingPrism وإلغاء التثبيت"
+        } else {
+            "ABOUT, CREDITS & UNINSTALL"
+        },
+        mr(l, 244.0, 474.0, 360.0, 14.0),
+        10.2,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+
+    let about_box = mr(l, 244.0, 491.0, 800.0, 132.0);
+    c.fill_round_rect(about_box, 4.0, C_PANEL_DIM);
+    c.stroke_round_rect(about_box, 4.0, C_BORDER, 1.0);
+    c.hline(244.0, 520.0, 800.0, C_BORDER);
+    c.hline(244.0, 549.0, 800.0, C_BORDER);
+    c.hline(244.0, 576.0, 800.0, C_BORDER);
+
+    // About Row 1: Workspace (`491..520`)
+    let ws_val = format!(
+        "{} · {}",
+        state.health.workspace_mode.label(is_ar),
+        state.root.display()
+    );
+    draw_about_row(
+        c,
+        491.0,
+        29.0,
+        if is_ar { "مساحة العمل" } else { "Workspace" },
+        &ws_val,
+        true,
+    );
+
+    // About Row 2: Respectful Upstream GPL-3.0 Community Credits (`520..549`)
+    draw_about_row(
+        c,
+        520.0,
+        29.0,
+        if is_ar { "الشكر والتقدير" } else { "Credits" },
+        "LarpCity · VIctory · Darner · XCL · AMDNR · Intel XeSS",
+        true,
+    );
+
+    // About Row 3: License (`549..576`)
+    draw_about_row(
+        c,
+        549.0,
+        27.0,
+        if is_ar { "الترخيص" } else { "License" },
+        "GNU General Public License v3.0 (GPL-3.0-or-later)",
+        true,
+    );
+
+    // About Row 4: Safe Built-In Uninstaller (`576..623`)
+    c.draw_text(
+        if is_ar {
+            "إلغاء تثبيت LivingPrism"
+        } else {
+            "Uninstall LivingPrism"
+        },
+        mr(l, 262.0, 581.0, 420.0, 18.0),
+        11.8,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.draw_text(
+        if is_ar {
+            "ملفات اللعبة وتخزيناتك (مجلد data و save-backups) لن يتم المساس بها نهائياً."
+        } else {
+            "Game files, Saves (data\\) & save-backups\\ will NOT be touched."
+        },
+        mr(l, 262.0, 600.0, 610.0, 17.0),
+        10.0,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    c.flat_button(
+        mr(l, 898.0, 584.0, 130.0, 30.0),
+        if is_ar {
+            "إلغاء التثبيت..."
+        } else {
+            "Uninstall..."
+        },
+        flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
+        10.8,
+        state.hovered == Some(ControlId::BtnUninstall),
+        !state.game_running && !dl_busy && !state.cache_pruning,
+    );
+}
+
+fn draw_about_row(
+    c: &Canvas<'_>,
+    y: f32,
+    h: f32,
+    label: &str,
+    value: &str,
+    force_val_ltr: bool,
+) {
+    let l = c.lang;
+    let is_ar = l == Lang::Ar;
+    c.draw_text(
+        label,
+        mr(l, 262.0, y, 160.0, h),
+        11.2,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let val_align = if is_ar && force_val_ltr {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    };
+    c.draw_text(
+        value,
+        mr(l, 430.0, y, 598.0, h),
+        11.2,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        val_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        force_val_ltr,
+    );
+}
+
+fn draw_toast(c: &Canvas<'_>, lang: Lang, toast: &Toast) {
+    let accent = match toast.kind {
+        ToastKind::Success => C_DOT_OK,
+        ToastKind::Warning => C_GOLD,
+        ToastKind::Error => C_DOT_ERR,
+    };
+    let rect = mr(lang, 244.0, 632.0, 800.0, 34.0);
+    c.fill_round_rect(rect, 4.0, C_PANEL);
+    c.stroke_round_rect(rect, 4.0, C_BORDER, 1.0);
+    c.fill_rect(mr(lang, 244.0, 632.0, 3.0, 34.0), accent);
+    c.draw_text(
+        &toast.text,
+        mr(lang, 258.0, 632.0, 774.0, 34.0),
+        11.0,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        C_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+}
+
+// ============================================================================
+// Compact Editorial Formatting Helpers
+// ============================================================================
+
+fn preset_editorial_title(preset: Preset, is_ar: bool) -> &'static str {
+    match (preset, is_ar) {
+        (Preset::MaxFps, false) => "Performance",
+        (Preset::Balanced, false) => "Balanced",
+        (Preset::UltraRr, false) => "Ultra + RR",
+        (Preset::MaxFps, true) => "الأداء",
+        (Preset::Balanced, true) => "متوازن",
+        (Preset::UltraRr, true) => "ألترا + RR",
+    }
+}
+
+pub fn preset_factual_summary(
+    specs: &SystemSpecs,
+    preset: Preset,
+    amdnr: &AmdnrStatus,
+    is_ar: bool,
+) -> String {
+    let rec = recommend(specs, preset, amdnr);
+    let find = |sec: &str, key: &str| -> &str {
+        rec.settings_ini
+            .iter()
+            .rev()
+            .find(|(s, k, _)| s.eq_ignore_ascii_case(sec) && k.eq_ignore_ascii_case(key))
+            .map(|(_, _, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let upscaler = find("picture", "upscaler").to_ascii_uppercase();
+    let mode = title_case_mode(find("picture", "upscaler_mode"), is_ar);
+    let rr_on = find("picture", "ray_reconstruction").eq_ignore_ascii_case("on");
+    let latency = if find("picture", "reflex").eq_ignore_ascii_case("on") {
+        " · Reflex"
+    } else if find("picture", "antilag2").eq_ignore_ascii_case("on") {
+        " · Anti-Lag 2"
+    } else {
+        ""
+    };
+    if rr_on {
+        if specs.gpu.vendor == GpuVendor::Amd {
+            let rr_name = rec
+                .amdnr_mode
+                .map(|m| m.label_en())
+                .unwrap_or("FSR-RR");
+            if is_ar {
+                format!("{rr_name} · {mode} · إضاءة عالية")
+            } else {
+                format!("{rr_name} · {mode} · High GI")
+            }
+        } else {
+            format!("DLSS-RR · {mode} · Reflex")
+        }
+    } else {
+        let tier = match preset {
+            Preset::MaxFps => if is_ar { "سريع" } else { "Fast" },
+            Preset::Balanced => if is_ar { "عالي" } else { "High" },
+            Preset::UltraRr => if is_ar { "ألترا" } else { "Ultra" },
+        };
+        format!("{upscaler} {mode} · {tier}{latency}")
+    }
+}
+
+pub fn title_case_mode(raw: &str, is_ar: bool) -> &'static str {
+    match (raw.trim().to_ascii_lowercase().as_str(), is_ar) {
+        ("ultra quality", false) => "Ultra Quality",
+        ("ultra quality", true) => "فائق الجودة",
+        ("quality", false) => "Quality",
+        ("quality", true) => "جودة",
+        ("balanced", false) => "Balanced",
+        ("balanced", true) => "متوازن",
+        ("performance", false) => "Performance",
+        ("performance", true) => "أداء",
+        ("ultra performance", false) => "Ultra Performance",
+        ("ultra performance", true) => "أداء فائق",
+        ("native", false) => "Native",
+        ("native", true) => "أصلي",
+        (_, true) => "جودة",
+        (_, false) => "Quality",
+    }
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn compact_gpu_name(name: &str) -> String {
+    name.replace("AMD Radeon(TM) ", "")
+        .replace("AMD Radeon ", "")
+        .replace("NVIDIA GeForce ", "")
+        .replace("Intel(R) ", "")
+        .replace("(TM)", "")
+        .trim()
+        .to_string()
+}
+
+fn compact_cpu_short(brand: &str) -> String {
+    let mut s = brand
+        .replace("AMD ", "")
+        .replace("Intel(R) Core(TM) ", "")
+        .replace("Intel(R) ", "")
+        .replace(" 8-Core Processor", "")
+        .replace(" 12-Core Processor", "")
+        .replace(" 16-Core Processor", "")
+        .replace(" 6-Core Processor", "")
+        .replace(" Processor", "")
+        .trim()
+        .to_string();
+    if s.chars().count() > 22 {
+        s = s.chars().take(22).collect();
+    }
+    s
+}
+
+pub fn compact_cpu_name(brand: &str, threads: usize, is_x3d: bool) -> String {
+    let s = compact_cpu_short(brand);
+    if is_x3d {
+        format!("{s} ({threads}T)")
+    } else {
+        format!("{s} · {threads}T")
+    }
+}
+
+// ============================================================================
+// Headless WIC Offscreen PNG Snapshot Renderer (STRICTLY READ-ONLY on root!)
+// ============================================================================
+
+pub fn render_snapshot_png(root: &Path, lang: Lang, out_png: &Path) -> Result<(), String> {
+    render_snapshot_png_tab(root, lang, ActiveTab::Play, out_png)
+}
+
+pub fn render_snapshot_png_tab(
+    root: &Path,
+    lang: Lang,
+    tab: ActiveTab,
+    out_png: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = out_png.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating output dir {}: {e}", parent.display()))?;
+    }
+
+    let hr_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let uninit = hr_com.is_ok();
+
+    let result = (|| -> Result<(), String> {
+        let state = UiState::load_read_only_with_tab(root.to_path_buf(), lang, tab);
+
+        let wic: IWICImagingFactory = unsafe {
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|e| format!("WIC factory failed: {e}"))?;
+
+        let width = LOGICAL_W as u32;
+        let height = LOGICAL_H as u32;
+        let bitmap: IWICBitmap = unsafe {
+            wic.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )
+        }
+        .map_err(|e| format!("WIC CreateBitmap failed: {e}"))?;
+
+        let opts = D2D1_FACTORY_OPTIONS {
+            debugLevel: D2D1_DEBUG_LEVEL_NONE,
+        };
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts)) }
+                .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let rt: ID2D1RenderTarget = unsafe { d2d.CreateWicBitmapRenderTarget(&bitmap, &rt_props) }
+            .map_err(|e| format!("CreateWicBitmapRenderTarget failed: {e}"))?;
+
+        unsafe {
+            rt.BeginDraw();
+            render_scene(&rt, &d2d, &dw, &state, true);
+            rt.EndDraw(None, None)
+                .map_err(|e| format!("Direct2D EndDraw failed: {e}"))?;
+        }
+
+        let stream = unsafe { wic.CreateStream() }
+            .map_err(|e| format!("WIC CreateStream failed: {e}"))?;
+        let h_out = HSTRING::from(out_png.as_os_str());
+        unsafe { stream.InitializeFromFilename(&h_out, GENERIC_WRITE.0) }
+            .map_err(|e| format!("WIC InitializeFromFilename failed: {e}"))?;
+
+        let encoder = unsafe { wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) }
+            .map_err(|e| format!("WIC CreateEncoder failed: {e}"))?;
+        unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }
+            .map_err(|e| format!("WIC encoder.Initialize failed: {e}"))?;
+
+        let mut frame = None;
+        let mut bag = None;
+        unsafe { encoder.CreateNewFrame(&mut frame, &mut bag) }
+            .map_err(|e| format!("WIC CreateNewFrame failed: {e}"))?;
+        let frame = frame.ok_or_else(|| "WIC CreateNewFrame returned None".to_string())?;
+        unsafe { frame.Initialize(bag.as_ref()) }
+            .map_err(|e| format!("WIC frame.Initialize failed: {e}"))?;
+        unsafe { frame.SetSize(width, height) }
+            .map_err(|e| format!("WIC frame.SetSize failed: {e}"))?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        unsafe { frame.SetPixelFormat(&mut fmt) }
+            .map_err(|e| format!("WIC frame.SetPixelFormat failed: {e}"))?;
+        unsafe { frame.WriteSource(&bitmap, std::ptr::null()) }
+            .map_err(|e| format!("WIC frame.WriteSource failed: {e}"))?;
+        unsafe { frame.Commit() }.map_err(|e| format!("WIC frame.Commit failed: {e}"))?;
+        unsafe { encoder.Commit() }.map_err(|e| format!("WIC encoder.Commit failed: {e}"))?;
+
+        Ok(())
+    })();
+
+    if uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+// ============================================================================
+// Live Native Win32 + Direct2D Application Window (Zero-VRAM CachedSurface)
+// ============================================================================
+
+struct CachedSurface {
+    width: u32,
+    height: u32,
+    dpi: u32,
+    bitmap: IWICBitmap,
+    rt: ID2D1RenderTarget,
+    pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+enum RuntimeDownloadJob {
+    SetupMissing {
+        vendor: GpuVendor,
+        include_dlss: bool,
+    },
+    AgilitySdk,
+    FsrRuntime,
+    DlssRuntime,
+    XessRuntime,
+    ImportAmdnr(PathBuf),
+}
+
+/// Deferred Win32 / Shell / modal operations executed strictly AFTER `&mut AppWindow` is dropped
+/// so synchronous window-message re-entrancy can NEVER create aliased `&mut AppWindow` references.
+enum PostWindowOp {
+    None,
+    StartAnimTimer,
+    BrowseGameDir(Option<PathBuf>),
+    BrowseImportAmdnr,
+    ImportSaveLatest,
+    BrowseImportSave,
+    RestoreSaveBackup(String),
+    ApplyNvidiaHeap2048(PathBuf),
+    ToggleTdrGuard(bool),
+    OpenLogs(PathBuf),
+    OpenUrl(String),
+    FetchAndOpenAmdnrRelease,
+    ConfirmUninstall,
+    Minimize,
+    HideForGame,
+    Restore,
+    Close,
+}
+
+struct AppWindow {
+    hwnd: HWND,
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    dpi: u32,
+    tracking_mouse: bool,
+    wic: IWICImagingFactory,
+    d2d: ID2D1Factory,
+    dw: IDWriteFactory,
+    surface: Option<CachedSurface>,
+    state: UiState,
+    anim: AnimState,
+    exit_rx: Option<Receiver<i32>>,
+    dl_state_shared: Arc<Mutex<DownloadState>>,
+    dl_cancel: Arc<AtomicBool>,
+    cache_stats_shared: Arc<Mutex<ShaderCacheStats>>,
+    cache_prune_result: Arc<Mutex<Option<Result<PruneReport, String>>>>,
+    cache_scan_busy: Arc<AtomicBool>,
+    cache_scan_pending: Arc<AtomicBool>,
+    cache_scan_gen: Arc<AtomicUsize>,
+    cache_prune_busy: Arc<AtomicBool>,
+}
+
+impl AppWindow {
+    fn ensure_surface(&mut self, w: u32, h: u32) -> Option<&mut CachedSurface> {
+        let w = w.max(1);
+        let h = h.max(1);
+        let needs_new = match &self.surface {
+            Some(s) => s.width != w || s.height != h || s.dpi != self.dpi,
+            None => true,
+        };
+        if needs_new {
+            let bitmap = unsafe {
+                self.wic.CreateBitmap(
+                    w,
+                    h,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )
+            }
+            .ok()?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi as f32,
+                dpiY: self.dpi as f32,
+                ..Default::default()
+            };
+            let rt = unsafe { self.d2d.CreateWicBitmapRenderTarget(&bitmap, &rt_props) }.ok()?;
+            let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            self.surface = Some(CachedSurface {
+                width: w,
+                height: h,
+                dpi: self.dpi,
+                bitmap,
+                rt,
+                pixels: vec![0u8; byte_len],
+            });
+        }
+        self.surface.as_mut()
+    }
+
+    fn paint_to_hdc(&mut self, hdc: HDC) {
+        if hdc.is_invalid() {
+            return;
+        }
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = rc.right.saturating_sub(rc.left).max(0) as u32;
+        let h = rc.bottom.saturating_sub(rc.top).max(0) as u32;
+        self.paint_to_hdc_sized(hdc, w, h);
+    }
+
+    fn paint_to_hdc_sized(&mut self, hdc: HDC, w: u32, h: u32) {
+        if hdc.is_invalid() || w == 0 || h == 0 {
+            return;
+        }
+        let Some(stride) = w.checked_mul(4) else {
+            return;
+        };
+        let Ok(bi_w) = i32::try_from(w) else {
+            return;
+        };
+        let Some(bi_h_neg) = i32::try_from(h).ok().and_then(i32::checked_neg) else {
+            return;
+        };
+        let d2d = self.d2d.clone();
+        let dw = self.dw.clone();
+        let render_anim = self.anim.current_render_anim(self.state.active_tab);
+        if self.ensure_surface(w, h).is_none() {
+            return;
+        }
+        let Some(surf) = self.surface.as_mut() else {
+            return;
+        };
+        unsafe {
+            surf.rt.BeginDraw();
+            render_scene_animated(&surf.rt, &d2d, &dw, &self.state, true, render_anim);
+            if surf.rt.EndDraw(None, None).is_err() {
+                self.surface = None;
+                return;
+            }
+        }
+        if unsafe {
+            surf.bitmap
+                .CopyPixels(std::ptr::null(), stride, &mut surf.pixels)
+        }
+        .is_err()
+        {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bi_w,
+                biHeight: bi_h_neg,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        unsafe {
+            let _ = SetDIBitsToDevice(
+                hdc,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                0,
+                h,
+                surf.pixels.as_ptr() as *const core::ffi::c_void,
+                &bmi,
+                DIB_RGB_COLORS,
+            );
+        }
+    }
+
+    fn client_to_dip(&self, px_x: i32, px_y: i32) -> (f32, f32) {
+        let scale = (self.dpi.max(96) as f32) / 96.0;
+        ((px_x as f32) / scale, (px_y as f32) / scale)
+    }
+
+    fn hit_test_nc(&self, client_x: i32, client_y: i32) -> u32 {
+        let (x, y) = self.client_to_dip(client_x, client_y);
+        classify_nchittest(self.state.lang, x, y)
+    }
+
+    fn on_mouse_move(&mut self, px_x: i32, px_y: i32) -> (bool, bool) {
+        let needs_track = !self.tracking_mouse;
+        let (x, y) = self.client_to_dip(px_x, px_y);
+        let next = self
+            .state
+            .hit_boxes()
+            .into_iter()
+            .find(|b| b.enabled && pt_in_rect(x, y, b.rect))
+            .map(|b| b.id);
+        let needs_inv = if next != self.state.hovered {
+            self.state.hovered = next;
+            true
+        } else {
+            false
+        };
+        (needs_track, needs_inv)
+    }
+
+    fn on_mouse_leave(&mut self) -> bool {
+        self.tracking_mouse = false;
+        self.state.hovered.take().is_some()
+    }
+
+    fn on_click(&mut self, px_x: i32, px_y: i32) -> (bool, PostWindowOp) {
+        let (x, y) = self.client_to_dip(px_x, px_y);
+        let hit = self
+            .state
+            .hit_boxes()
+            .into_iter()
+            .find(|b| b.enabled && pt_in_rect(x, y, b.rect))
+            .map(|b| b.id);
+        let Some(id) = hit else {
+            return (false, PostWindowOp::None);
+        };
+        let op = self.handle_action(id);
+        (true, op)
+    }
+
+    fn set_toast(&mut self, kind: ToastKind, en: impl Into<String>, ar: impl Into<String>) {
+        let text = match self.state.lang {
+            Lang::En => en.into(),
+            Lang::Ar => ar.into(),
+        };
+        self.state.toast = Some(Toast { kind, text });
+    }
+
+    fn switch_tab(&mut self, tab: ActiveTab) -> PostWindowOp {
+        if self.state.active_tab == tab {
+            return PostWindowOp::None;
+        }
+        self.state.active_tab = tab;
+        self.state.hovered = None;
+        self.anim.trigger_tab(tab);
+        if tab == ActiveTab::Runtime {
+            self.trigger_async_cache_scan();
+        }
+        PostWindowOp::StartAnimTimer
+    }
+
+    fn trigger_async_cache_scan(&self) {
+        spawn_cache_scan(
+            self.state.root.clone(),
+            Arc::clone(&self.live_hwnd),
+            Arc::clone(&self.cache_stats_shared),
+            Arc::clone(&self.cache_scan_busy),
+            Arc::clone(&self.cache_scan_pending),
+            Arc::clone(&self.cache_scan_gen),
+        );
+    }
+
+    fn handle_action(&mut self, id: ControlId) -> PostWindowOp {
+        match id {
+            ControlId::BtnWinMin => {
+                self.state.hovered = None;
+                PostWindowOp::Minimize
+            }
+            ControlId::BtnWinClose => {
+                self.state.hovered = None;
+                self.dl_cancel.store(true, Ordering::Release);
+                PostWindowOp::Close
+            }
+            ControlId::NavPlay => self.switch_tab(ActiveTab::Play),
+            ControlId::NavGraphics => self.switch_tab(ActiveTab::Graphics),
+            ControlId::NavMods => self.switch_tab(ActiveTab::Mods),
+            ControlId::NavRuntime => self.switch_tab(ActiveTab::Runtime),
+            ControlId::BtnLang => {
+                self.state.lang = self.state.lang.toggle();
+                self.state.hovered = None;
+                self.state.toast = None;
+                PostWindowOp::None
+            }
+            ControlId::BtnOpenLogs => PostWindowOp::OpenLogs(self.state.root.clone()),
+            ControlId::BtnRollback | ControlId::BtnGfxRollback => {
+                match rollback_latest(&self.state.root) {
+                    Ok(rep) => {
+                        self.state.refresh_from_disk();
+                        let n = rep.restored_files.len();
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!("Restored {n} file(s) from backup {}.", rep.backup_id),
+                            format!("تم استرجاع {n} ملف(ات) من النسخة {}.", rep.backup_id),
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("فشل الاسترجاع: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnPresetMaxFps => {
+                self.state.select_preset(Preset::MaxFps);
+                PostWindowOp::None
+            }
+            ControlId::BtnPresetBalanced => {
+                self.state.select_preset(Preset::Balanced);
+                PostWindowOp::None
+            }
+            ControlId::BtnPresetUltraRr => {
+                self.state.select_preset(Preset::UltraRr);
+                PostWindowOp::None
+            }
+            ControlId::BtnApplySmart => {
+                match apply_recommendation(
+                    &self.state.root,
+                    &self.state.recommendation,
+                    &self.state.amdnr,
+                ) {
+                    Ok(rep) => {
+                        self.state.refresh_from_disk();
+                        let n = rep.updated_files.len();
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!("Preset applied ({n} files updated, backup saved)."),
+                            format!("تم تطبيق الإعدادات ({n} ملفات مع نسخة احتياطية)."),
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("فشل تطبيق الإعدادات: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnGfxPresetMaxFps => {
+                self.state.stage_graphics_preset(Preset::MaxFps);
+                PostWindowOp::None
+            }
+            ControlId::BtnGfxPresetBalanced | ControlId::BtnGfxRecommended => {
+                self.state.stage_graphics_preset(Preset::Balanced);
+                PostWindowOp::None
+            }
+            ControlId::BtnGfxPresetUltraRr => {
+                self.state.stage_graphics_preset(Preset::UltraRr);
+                PostWindowOp::None
+            }
+            ControlId::GfxStepPrev(setting) => {
+                if self
+                    .state
+                    .gfx
+                    .step(setting, -1, &self.state.specs, &self.state.amdnr)
+                {
+                    self.state.gfx_dirty = true;
+                }
+                PostWindowOp::None
+            }
+            ControlId::GfxStepNext(setting) => {
+                if self
+                    .state
+                    .gfx
+                    .step(setting, 1, &self.state.specs, &self.state.amdnr)
+                {
+                    self.state.gfx_dirty = true;
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnGfxApply => {
+                match apply_graphics_settings(
+                    &self.state.root,
+                    &self.state.gfx,
+                    &self.state.specs,
+                    &self.state.amdnr,
+                ) {
+                    Ok(rep) => {
+                        self.state.refresh_from_disk();
+                        let n = rep.updated_files.len();
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!("Graphics settings saved ({n} files updated, backup created)."),
+                            format!("تم حفظ إعدادات الرسوميات ({n} ملفات مع نسخة احتياطية)."),
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("فشل حفظ الرسوميات: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnGetAmdnr => PostWindowOp::OpenUrl(AMDNR_OFFICIAL_URL.to_string()),
+            ControlId::BtnToggleLivingVice => {
+                match toggle_living_vice(&self.state.root) {
+                    Ok(next) => {
+                        self.state.refresh_from_disk();
+                        let on = next == AddonState::Enabled;
+                        self.set_toast(
+                            ToastKind::Success,
+                            if on {
+                                "LivingVice enabled."
+                            } else {
+                                "LivingVice disabled."
+                            },
+                            if on {
+                                "تم تفعيل LivingVice."
+                            } else {
+                                "تم إيقاف LivingVice."
+                            },
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر تبديل LivingVice: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnToggleArabicVice => {
+                match toggle_arabic_vice(&self.state.root) {
+                    Ok(on) => {
+                        self.state.refresh_from_disk();
+                        let guard = self.state.addons.hijazi_subs_present;
+                        self.set_toast(
+                            ToastKind::Success,
+                            if on && guard {
+                                "ArabicVice enabled (HijaziSubs guard active)."
+                            } else if on {
+                                "ArabicVice enabled (backup saved)."
+                            } else {
+                                "ArabicVice disabled (backup saved)."
+                            },
+                            if on && guard {
+                                "تم تفعيل ArabicVice (حماية HijaziSubs نشطة)."
+                            } else if on {
+                                "تم تفعيل ArabicVice (مع حفظ نسخة احتياطية)."
+                            } else {
+                                "تم إيقاف ArabicVice (مع حفظ نسخة احتياطية)."
+                            },
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر تبديل ArabicVice: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnCycleFont => {
+                match cycle_arabic_vice_font(&self.state.root) {
+                    Ok(font) => {
+                        self.state.refresh_from_disk();
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!("ArabicVice font set to {font}."),
+                            format!("تم تغيير خط ArabicVice إلى {font}."),
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر تغيير الخط: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnToggleCustomLoading => {
+                match toggle_custom_loading_screen(&self.state.root) {
+                    Ok(on) => {
+                        self.state.refresh_from_disk();
+                        self.set_toast(
+                            ToastKind::Success,
+                            if on {
+                                "Custom Loading Screen enabled."
+                            } else {
+                                "Custom Loading Screen disabled."
+                            },
+                            if on {
+                                "تم تفعيل شاشة التحميل المخصّصة."
+                            } else {
+                                "تم إيقاف شاشة التحميل المخصّصة."
+                            },
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر حفظ الإعداد: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnPrewarmSmart => {
+                match set_prewarm_mode(&self.state.root, "smart") {
+                    Ok(_) => {
+                        self.state.refresh_from_disk();
+                        self.set_toast(
+                            ToastKind::Success,
+                            "Shader Prewarm set to Fast + BG Warm (smart).",
+                            "تم ضبط تجهيز الشيدرز على: سريع + خلفية (smart).",
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر حفظ وضع تجهيز الشيدرز: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnPrewarmFull => {
+                match set_prewarm_mode(&self.state.root, "full") {
+                    Ok(_) => {
+                        self.state.refresh_from_disk();
+                        self.set_toast(
+                            ToastKind::Success,
+                            "Shader Prewarm set to Full (Zero Stutter).",
+                            "تم ضبط تجهيز الشيدرز على: كامل بدون تقطيع (full).",
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر حفظ وضع تجهيز الشيدرز: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnImportSaveBrowse => PostWindowOp::BrowseImportSave,
+            ControlId::BtnImportSaveLatest => PostWindowOp::ImportSaveLatest,
+            ControlId::BtnSaveBackupPrev => {
+                if !self.state.save_backups.is_empty() {
+                    let len = self.state.save_backups.len();
+                    self.state.selected_save_backup =
+                        (self.state.selected_save_backup + len - 1) % len;
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnSaveBackupNext => {
+                if !self.state.save_backups.is_empty() {
+                    let len = self.state.save_backups.len();
+                    self.state.selected_save_backup = (self.state.selected_save_backup + 1) % len;
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnSaveBackupToggleLock => {
+                if let Some(slot) = self
+                    .state
+                    .save_backups
+                    .get(self.state.selected_save_backup)
+                    .cloned()
+                {
+                    match toggle_save_backup_lock(&self.state.workspace, &slot.id) {
+                        Ok(locked) => {
+                            self.state.refresh_from_disk();
+                            self.set_toast(
+                                ToastKind::Success,
+                                if locked {
+                                    "Backup milestone locked (protected from auto-pruning)."
+                                } else {
+                                    "Backup unlocked (returns to 10-slot rolling window)."
+                                },
+                                if locked {
+                                    "تم قفل النسخة الاحتياطية (محمية من الحذف التلقائي)."
+                                } else {
+                                    "تم فك قفل النسخة (عادت للنافذة المتجددة 10 خانات)."
+                                },
+                            );
+                        }
+                        Err(e) => self.set_toast(
+                            ToastKind::Error,
+                            e.clone(),
+                            format!("تعذّر تبديل قفل النسخة: {e}"),
+                        ),
+                    }
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnSaveBackupRestore => {
+                if let Some(slot) = self
+                    .state
+                    .save_backups
+                    .get(self.state.selected_save_backup)
+                    .cloned()
+                {
+                    PostWindowOp::RestoreSaveBackup(slot.id)
+                } else {
+                    PostWindowOp::None
+                }
+            }
+            ControlId::BtnBrowseGameDir => {
+                PostWindowOp::BrowseGameDir(self.state.health.game_dir.clone())
+            }
+            ControlId::BtnSetupMissingRuntimes => {
+                let vendor = self.state.specs.gpu.vendor;
+                self.start_runtime_download_job(RuntimeDownloadJob::SetupMissing {
+                    vendor,
+                    include_dlss: vendor == GpuVendor::Nvidia,
+                });
+                PostWindowOp::None
+            }
+            ControlId::BtnDownloadAgilitySdk => {
+                self.start_runtime_download_job(RuntimeDownloadJob::AgilitySdk);
+                PostWindowOp::None
+            }
+            ControlId::BtnDownloadFsr => {
+                self.start_runtime_download_job(RuntimeDownloadJob::FsrRuntime);
+                PostWindowOp::None
+            }
+            ControlId::BtnDownloadDlss => {
+                self.start_runtime_download_job(RuntimeDownloadJob::DlssRuntime);
+                PostWindowOp::None
+            }
+            ControlId::BtnDownloadXess => {
+                self.start_runtime_download_job(RuntimeDownloadJob::XessRuntime);
+                PostWindowOp::None
+            }
+            ControlId::BtnFixNvidiaHeap | ControlId::BtnNvidiaHeap2048 => {
+                PostWindowOp::ApplyNvidiaHeap2048(self.state.root.clone())
+            }
+            ControlId::BtnCancelDownload => {
+                self.dl_cancel.store(true, Ordering::Release);
+                PostWindowOp::None
+            }
+            ControlId::BtnImportAmdnr => PostWindowOp::BrowseImportAmdnr,
+            ControlId::BtnFetchAmdnrRelease => PostWindowOp::FetchAndOpenAmdnrRelease,
+            ControlId::BtnToggleTdrGuard => {
+                if !self.state.tdr.can_toggle() {
+                    return PostWindowOp::None;
+                }
+                let enable_10s = !self.state.tdr.is_protected();
+                PostWindowOp::ToggleTdrGuard(enable_10s)
+            }
+            ControlId::BtnCacheCapOff
+            | ControlId::BtnCacheCap10
+            | ControlId::BtnCacheCap15
+            | ControlId::BtnCacheCap20 => {
+                let next_cap = match id {
+                    ControlId::BtnCacheCap10 => ShaderCacheCap::Gb10,
+                    ControlId::BtnCacheCap15 => ShaderCacheCap::Gb15,
+                    ControlId::BtnCacheCap20 => ShaderCacheCap::Gb20,
+                    _ => ShaderCacheCap::Off,
+                };
+                match set_shader_cache_cap(&self.state.root, next_cap) {
+                    Ok(saved) => {
+                        self.state.refresh_from_disk();
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!(
+                                "Shader cache auto-prune cap set to {}.",
+                                saved.label(false)
+                            ),
+                            format!(
+                                "تم ضبط حد كاش الشيدرز التلقائي على {}.",
+                                saved.label(true)
+                            ),
+                        );
+                    }
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        e.to_string(),
+                        format!("تعذّر حفظ حد كاش الشيدرز: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnPruneCacheNow => {
+                if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+                    return PostWindowOp::None;
+                }
+                if is_engine_process_running() {
+                    self.set_toast(
+                        ToastKind::Warning,
+                        "Close LivingPrism Engine before pruning shader cache.",
+                        "أغلق محرك LivingPrism قبل تنظيف كاش الشيدرز.",
+                    );
+                } else {
+                    let cap = self.state.tweaks.shader_cache_cap;
+                    if cap != ShaderCacheCap::Off {
+                        self.state.cache_pruning = true;
+                        self.set_toast(
+                            ToastKind::Success,
+                            "Pruning oldest loose shader cache files...",
+                            "جارٍ تنظيف أقدم ملفات كاش الشيدرز المؤقتة...",
+                        );
+                        spawn_cache_prune(
+                            self.state.root.clone(),
+                            cap,
+                            Arc::clone(&self.live_hwnd),
+                            Arc::clone(&self.cache_prune_result),
+                            Arc::clone(&self.cache_prune_busy),
+                        );
+                    }
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnUninstall => {
+                if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+                    self.set_toast(
+                        ToastKind::Warning,
+                        "Wait for shader cache pruning to finish first.",
+                        "انتظر اكتمال تنظيف كاش الشيدرز أولاً.",
+                    );
+                    return PostWindowOp::None;
+                }
+                PostWindowOp::ConfirmUninstall
+            }
+            ControlId::BtnProfileSeriesX => {
+                self.state.console_profile = ConsoleProfile::SeriesX;
+                PostWindowOp::None
+            }
+            ControlId::BtnProfileSeriesS => {
+                self.state.console_profile = ConsoleProfile::SeriesS;
+                PostWindowOp::None
+            }
+            ControlId::BtnPlay => {
+                if self.state.is_downloading() {
+                    return PostWindowOp::None;
+                }
+                if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+                    self.set_toast(
+                        ToastKind::Warning,
+                        "Wait for shader cache pruning to finish first.",
+                        "انتظر اكتمال تنظيف كاش الشيدرز أولاً.",
+                    );
+                    return PostWindowOp::None;
+                }
+                self.launch_game()
+            }
+        }
+    }
+
+    fn start_runtime_download_job(&mut self, job: RuntimeDownloadJob) {
+        if self.state.is_downloading() {
+            return;
+        }
+        self.dl_cancel.store(false, Ordering::Release);
+        let (init_en, init_ar) = match &job {
+            RuntimeDownloadJob::SetupMissing { .. } => (
+                "Preparing official runtime setup...".to_string(),
+                "جارٍ تجهيز المكتبات الرسمية الناقصة...".to_string(),
+            ),
+            RuntimeDownloadJob::AgilitySdk => (
+                format!("Connecting to Microsoft NuGet ({AGILITY_SDK_VERSION})..."),
+                format!("جارٍ الاتصال بـ Microsoft NuGet ({AGILITY_SDK_VERSION})..."),
+            ),
+            RuntimeDownloadJob::FsrRuntime => (
+                format!("Connecting to AMD GPUOpen FSR {FSR_SDK_VERSION}..."),
+                format!("جارٍ الاتصال بـ AMD GPUOpen FSR {FSR_SDK_VERSION}..."),
+            ),
+            RuntimeDownloadJob::DlssRuntime => (
+                format!("Connecting to NVIDIA DLSS {DLSS_SDK_VERSION}..."),
+                format!("جارٍ الاتصال بـ NVIDIA DLSS {DLSS_SDK_VERSION}..."),
+            ),
+            RuntimeDownloadJob::XessRuntime => (
+                format!("Connecting to Intel XeSS {XESS_SDK_VERSION} (GitHub)..."),
+                format!("جارٍ الاتصال بـ Intel XeSS {XESS_SDK_VERSION} (GitHub)..."),
+            ),
+            RuntimeDownloadJob::ImportAmdnr(_) => (
+                "Scanning AMDNR release folder...".to_string(),
+                "جارٍ فحص ملفات مجلد AMDNR...".to_string(),
+            ),
+        };
+        let init_state = DownloadState::Running {
+            stage_en: init_en,
+            stage_ar: init_ar,
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        self.state.download = init_state.clone();
+        *self.dl_state_shared.lock().unwrap_or_else(|e| e.into_inner()) = init_state;
+
+        let root = self.state.root.clone();
+        let cancel = Arc::clone(&self.dl_cancel);
+        let shared = Arc::clone(&self.dl_state_shared);
+        let live_hwnd = Arc::clone(&self.live_hwnd);
+
+        let spawned = thread::Builder::new()
+            .name("livingprism-dl".to_string())
+            .spawn(move || {
+                let notify = || {
+                    if let Some(raw) = *live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) {
+                        let hwnd = HWND(raw as *mut core::ffi::c_void);
+                        let _ = unsafe {
+                            PostMessageW(Some(hwnd), WM_APP_DL_PROGRESS, WPARAM(0), LPARAM(0))
+                        };
+                    }
+                };
+                let mut last_tick = Instant::now();
+                let mut on_prog = |en: &str, ar: &str, dl: u64, tot: Option<u64>| {
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()) = DownloadState::Running {
+                        stage_en: en.to_string(),
+                        stage_ar: ar.to_string(),
+                        downloaded_bytes: dl,
+                        total_bytes: tot,
+                    };
+                    if last_tick.elapsed() >= Duration::from_millis(60) || dl == 0 {
+                        last_tick = Instant::now();
+                        notify();
+                    }
+                };
+
+                let outcome: Result<(String, String, bool), String> = match job {
+                    RuntimeDownloadJob::SetupMissing {
+                        vendor,
+                        include_dlss,
+                    } => download_missing_official_runtimes(
+                        &root,
+                        vendor,
+                        include_dlss,
+                        &cancel,
+                        &mut on_prog,
+                    )
+                    .map(|rep| {
+                        let n = rep.installed_files.len();
+                        (
+                            format!("Official runtimes ready ({n} installed)."),
+                            format!("اكتمل تجهيز المكتبات الرسمية (تم تثبيت {n} ملف)."),
+                            false,
+                        )
+                    }),
+                    RuntimeDownloadJob::AgilitySdk => {
+                        download_and_install_agility_sdk(&root, &cancel, &mut on_prog).map(|dst| {
+                            (
+                                format!(
+                                    "Installed D3D12 Agility SDK {AGILITY_SDK_VERSION} -> {}",
+                                    dst.display()
+                                ),
+                                format!(
+                                    "تم تثبيت D3D12 Agility SDK {AGILITY_SDK_VERSION} بنجاح."
+                                ),
+                                false,
+                            )
+                        })
+                    }
+                    RuntimeDownloadJob::FsrRuntime => {
+                        download_and_install_fsr_runtime(&root, true, &cancel, &mut on_prog).map(
+                            |rep| {
+                                let n = rep.installed_files.len();
+                                (
+                                    format!("Installed AMD FSR {FSR_SDK_VERSION} ({n} DLLs)."),
+                                    format!("تم تثبيت AMD FSR {FSR_SDK_VERSION} ({n} ملفات)."),
+                                    false,
+                                )
+                            },
+                        )
+                    }
+                    RuntimeDownloadJob::DlssRuntime => {
+                        download_and_install_dlss_runtime(&root, true, &cancel, &mut on_prog).map(
+                            |rep| {
+                                let n = rep.installed_files.len();
+                                (
+                                    format!("Installed NVIDIA DLSS {DLSS_SDK_VERSION} ({n} DLLs)."),
+                                    format!("تم تثبيت NVIDIA DLSS {DLSS_SDK_VERSION} ({n} ملفات)."),
+                                    false,
+                                )
+                            },
+                        )
+                    }
+                    RuntimeDownloadJob::XessRuntime => {
+                        let xess_rel = match WorkspacePaths::from_root(&root).mode {
+                            WorkspaceMode::Portable => "bin\\xess",
+                            WorkspaceMode::ManagedLocalAppData => "runtime\\xess",
+                        };
+                        download_and_install_xess_runtime(&root, true, &cancel, &mut on_prog).map(
+                            |rep| {
+                                let n = rep.installed_files.len();
+                                (
+                                    format!(
+                                        "Installed Intel XeSS {XESS_SDK_VERSION} ({n} DLLs -> {xess_rel})."
+                                    ),
+                                    format!(
+                                        "تم تثبيت Intel XeSS {XESS_SDK_VERSION} ({n} ملفات في {xess_rel})."
+                                    ),
+                                    false,
+                                )
+                            },
+                        )
+                    }
+                    RuntimeDownloadJob::ImportAmdnr(src_dir) => {
+                        import_amdnr_from_folder_with_progress(&root, &src_dir, &cancel, &mut on_prog)
+                            .map(|rep| {
+                                let n = rep.files_copied;
+                                let mb = (rep.total_bytes as f64) / (1024.0 * 1024.0);
+                                if let Some(warn_en) = rep.status.incomplete_warning(false) {
+                                    let warn_ar = rep.status.incomplete_warning(true).unwrap_or(warn_en);
+                                    (
+                                        format!("Imported {n} files ({mb:.0} MB, Dxgi=false) — {warn_en}"),
+                                        format!("تم استيراد {n} ملف ({mb:.0} MB، Dxgi=false) — {warn_ar}"),
+                                        true,
+                                    )
+                                } else {
+                                    let badge_en = rep
+                                        .status
+                                        .summary_badge(false)
+                                        .unwrap_or_else(|| "AMDNR".to_string());
+                                    let badge_ar = rep
+                                        .status
+                                        .summary_badge(true)
+                                        .unwrap_or_else(|| "AMDNR".to_string());
+                                    (
+                                        format!("Imported {n} AMDNR files ({mb:.0} MB · {badge_en} · Dxgi=false)."),
+                                        format!("تم استيراد {n} ملف AMDNR ({mb:.0} MB · {badge_ar} · Dxgi=false)."),
+                                        false,
+                                    )
+                                }
+                            })
+                    }
+                };
+
+                let final_state = match outcome {
+                    Ok((msg_en, msg_ar, warning)) => DownloadState::Completed {
+                        msg_en,
+                        msg_ar,
+                        warning,
+                    },
+                    Err(e) if cancel.load(Ordering::Acquire) || e == "Cancelled" => {
+                        DownloadState::Cancelled
+                    }
+                    Err(e) => DownloadState::Failed(e),
+                };
+                *shared.lock().unwrap_or_else(|e| e.into_inner()) = final_state;
+                notify();
+            });
+
+        if let Err(e) = spawned {
+            let err_en = format!("Failed starting download thread: {e}");
+            let err_ar = format!("تعذّر بدء خيط التنزيل: {e}");
+            self.state.download = DownloadState::Failed(err_en.clone());
+            self.set_toast(ToastKind::Error, err_en, err_ar);
+        }
+    }
+
+    fn on_download_progress(&mut self) {
+        let next = self
+            .dl_state_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let finished = !matches!(next, DownloadState::Running { .. });
+        self.state.download = next.clone();
+        if finished {
+            self.state.refresh_from_disk();
+            if self.state.specs.gpu.vendor == GpuVendor::Nvidia
+                && let Some(exe) = self.state.workspace.engine_exe()
+            {
+                spawn_nvidia_heap_probe(exe, Arc::clone(&self.live_hwnd), None, false, false);
+            }
+            match next {
+                DownloadState::Completed {
+                    msg_en,
+                    msg_ar,
+                    warning,
+                } => {
+                    let kind = if warning {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Success
+                    };
+                    self.set_toast(kind, msg_en, msg_ar);
+                }
+                DownloadState::Cancelled => {
+                    self.set_toast(
+                        ToastKind::Warning,
+                        "Operation cancelled.",
+                        "تم إلغاء العملية.",
+                    );
+                }
+                DownloadState::Failed(err) => {
+                    self.set_toast(
+                        ToastKind::Error,
+                        err.clone(),
+                        format!("فشلت العملية: {err}"),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_selected_game_dir(&mut self, dir: &Path) {
+        match write_game_dir(&self.state.root, dir) {
+            Ok(()) => {
+                self.state.refresh_from_disk();
+                self.set_toast(
+                    ToastKind::Success,
+                    format!("Game folder saved: {}", dir.display()),
+                    format!("تم حفظ مجلد اللعبة: {}", dir.display()),
+                );
+            }
+            Err(e) => self.set_toast(
+                ToastKind::Error,
+                e.to_string(),
+                format!("تعذّر حفظ مجلد اللعبة: {e}"),
+            ),
+        }
+    }
+
+    fn apply_imported_amdnr(&mut self, dir: &Path) {
+        if is_engine_process_running() {
+            self.set_toast(
+                ToastKind::Warning,
+                "Close LivingPrism Engine before importing AMDNR.",
+                "أغلق محرك LivingPrism قبل استيراد AMDNR.",
+            );
+            return;
+        }
+        self.start_runtime_download_job(RuntimeDownloadJob::ImportAmdnr(dir.to_path_buf()));
+    }
+
+    fn finish_open_logs(&mut self, res: Result<(), String>) {
+        match res {
+            Ok(()) => self.set_toast(
+                ToastKind::Success,
+                "Opened logs folder.",
+                "تم فتح مجلد السجلات.",
+            ),
+            Err(e) => self.set_toast(
+                ToastKind::Error,
+                e.clone(),
+                format!("تعذّر فتح مجلد السجلات: {e}"),
+            ),
+        }
+    }
+
+    fn finish_open_url(&mut self, res: Result<(), String>) {
+        match res {
+            Ok(()) => self.set_toast(
+                ToastKind::Success,
+                "Opened AMDNR Releases.",
+                "تم فتح صفحة إصدارات AMDNR.",
+            ),
+            Err(e) => self.set_toast(
+                ToastKind::Error,
+                e.clone(),
+                format!("تعذّر فتح الرابط: {e}"),
+            ),
+        }
+    }
+
+    fn launch_game(&mut self) -> PostWindowOp {
+        if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+            self.set_toast(
+                ToastKind::Warning,
+                "Wait for shader cache pruning to finish first.",
+                "انتظر اكتمال تنظيف كاش الشيدرز أولاً.",
+            );
+            return PostWindowOp::None;
+        }
+        // L2 Duplicate-Launch Guard: prevent double-launching two engine instances.
+        if is_engine_process_running() {
+            self.set_toast(
+                ToastKind::Warning,
+                "LivingPrism Engine is already running — close it first to protect saves and caches.",
+                "محرك LivingPrism قيد التشغيل بالفعل — أغلقه أولاً لحماية التخزينات والكاش.",
+            );
+            return PostWindowOp::None;
+        }
+        let engine_guard = match NamedMutexGuard::try_acquire(ENGINE_LAUNCH_MUTEX_NAME) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                self.set_toast(
+                    ToastKind::Warning,
+                    "Another LivingPrism launch is already active — duplicate launch blocked.",
+                    "يوجد تشغيل آخر نشط لـ LivingPrism — تم منع التشغيل المزدوج لحماية التخزينات.",
+                );
+                return PostWindowOp::None;
+            }
+            Err(e) => {
+                self.set_toast(
+                    ToastKind::Error,
+                    e.clone(),
+                    format!("تعذّر تهيئة حارس التشغيل: {e}"),
+                );
+                return PostWindowOp::None;
+            }
+        };
+
+        // L3 Automatic oldest-first shader cache auto-prune before engine opens cache files.
+        if self.state.tweaks.shader_cache_cap != ShaderCacheCap::Off {
+            let _ = prune_shader_cache_if_needed(&self.state.root, self.state.tweaks.shader_cache_cap);
+        }
+
+        // L5 Automatic rolling pre-launch save backup (deduplicated by content SHA-256).
+        let _ = create_rolling_save_backup(
+            &self.state.workspace,
+            SaveBackupReason::PreLaunch,
+            self.state.health.game_dir.as_deref(),
+        );
+
+        // L6 Startup-race guard: if the async NVIDIA shader-heap probe has not finished yet,
+        // run a single bounded probe synchronously before launching so healthy >= 1024 MiB
+        // NVIDIA GPUs are NEVER falsely throttled with LARP_MAX_RESIDENT_MB=250.
+        if self.state.specs.gpu.vendor == GpuVendor::Nvidia && !self.state.nv_heap_probe_done {
+            if let Some(exe) = self.state.workspace.engine_exe() {
+                self.state.nv_shader_heap_mb = probe_nvidia_shader_heap_mb(&exe);
+            }
+            self.state.nv_heap_probe_done = true;
+        }
+
+        let launch_ctx = LaunchContext {
+            launcher_is_ar: self.state.lang == Lang::Ar,
+            gpu_vendor: self.state.specs.gpu.vendor,
+            nv_shader_heap_mb: self.state.nv_shader_heap_mb,
+        };
+        match spawn_game_launcher_with_context(
+            &self.state.root,
+            self.state.console_profile,
+            launch_ctx,
+        ) {
+            Ok(mut spawned) => {
+                let (tx, rx) = mpsc::channel::<i32>();
+                let live_hwnd = Arc::clone(&self.live_hwnd);
+                let ws_for_exit = self.state.workspace.clone();
+                let gd_for_exit = self.state.health.game_dir.clone();
+                let spawn_waiter = thread::Builder::new()
+                    .name("livingprism-wait".to_string())
+                    .spawn(move || {
+                        let _keep_engine_guard = engine_guard;
+                        let code = spawned
+                            .child
+                            .wait()
+                            .ok()
+                            .and_then(|s| s.code())
+                            .unwrap_or(-1);
+                        finalize_game_logs(&spawned.log_path, &spawned.err_log_path);
+                        // L5 Automatic post-exit rolling save backup on clean exit (deduplicated).
+                        if code == 0 {
+                            let _ = create_rolling_save_backup(
+                                &ws_for_exit,
+                                SaveBackupReason::PostExit,
+                                gd_for_exit.as_deref(),
+                            );
+                        }
+                        drop(_keep_engine_guard);
+                        let _ = tx.send(code);
+
+                        let raw_opt = *live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(raw) = raw_opt {
+                            let hwnd = HWND(raw as *mut core::ffi::c_void);
+                            let mut posted = false;
+                            for _ in 0..5 {
+                                if unsafe {
+                                    PostMessageW(
+                                        Some(hwnd),
+                                        WM_APP_GAME_EXITED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    )
+                                }
+                                .is_ok()
+                                {
+                                    posted = true;
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            if !posted {
+                                let _ = unsafe {
+                                    SendNotifyMessageW(
+                                        hwnd,
+                                        WM_APP_GAME_EXITED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    )
+                                };
+                                let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+                            }
+                        }
+                    });
+
+                match spawn_waiter {
+                    Ok(_) => {
+                        self.state.game_running = true;
+                        self.state.hovered = None;
+                        self.exit_rx = Some(rx);
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!("Launching {}...", self.state.console_profile.label()),
+                            format!("جارٍ تشغيل {}...", self.state.console_profile.label()),
+                        );
+                        PostWindowOp::HideForGame
+                    }
+                    Err(e) => {
+                        self.state.game_running = false;
+                        self.exit_rx = None;
+                        self.set_toast(
+                            ToastKind::Warning,
+                            format!("Game launched, but wait monitor failed: {e}"),
+                            format!("تم تشغيل اللعبة، لكن تعذّر إنشاء مراقب الإغلاق: {e}"),
+                        );
+                        PostWindowOp::None
+                    }
+                }
+            }
+            Err(e) => {
+                drop(engine_guard);
+                self.set_toast(
+                    ToastKind::Error,
+                    e.clone(),
+                    format!("فشل تشغيل اللعبة: {e}"),
+                );
+                PostWindowOp::None
+            }
+        }
+    }
+
+    fn on_game_exited(&mut self) -> PostWindowOp {
+        self.state.game_running = false;
+        let code = self
+            .exit_rx
+            .take()
+            .and_then(|rx| rx.try_recv().ok())
+            .unwrap_or(0);
+        self.state.refresh_from_disk();
+        self.trigger_async_cache_scan();
+        if code == 0 {
+            self.set_toast(
+                ToastKind::Success,
+                "Game exited cleanly (code 0).",
+                "انتهت جلسة اللعب بنجاح (رمز الخروج 0).",
+            );
+        } else {
+            self.set_toast(
+                ToastKind::Warning,
+                format!("Game exited with code {code} — check Open Logs."),
+                format!("خرجت اللعبة برمز {code} — راجع ملفات اللوق."),
+            );
+        }
+        PostWindowOp::Restore
+    }
+}
+
+fn load_app_icons(hinstance: windows::Win32::Foundation::HMODULE) -> (HICON, HICON) {
+    let res_id = PCWSTR(std::ptr::without_provenance::<u16>(1));
+    let flags = LR_DEFAULTCOLOR | LR_SHARED;
+    let big = unsafe { LoadImageW(Some(hinstance.into()), res_id, IMAGE_ICON, 32, 32, flags) }
+        .ok()
+        .map(|h| HICON(h.0))
+        .or_else(|| unsafe { LoadIconW(Some(hinstance.into()), res_id) }.ok())
+        .unwrap_or_default();
+
+    let small = unsafe { LoadImageW(Some(hinstance.into()), res_id, IMAGE_ICON, 16, 16, flags) }
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or(big);
+
+    (big, small)
+}
+
+fn register_main_window_class(hinstance: windows::Win32::Foundation::HMODULE) -> PCWSTR {
+    let class_name = MAIN_WINDOW_CLASS_NAME;
+    let (h_icon, h_icon_sm) = load_app_icons(hinstance);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance.into(),
+        hIcon: h_icon,
+        hIconSm: h_icon_sm,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe { RegisterClassExW(&wc) };
+    class_name
+}
+
+fn apply_borderless_dwm_chrome(hwnd: HWND) {
+    let dark: i32 = 1;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    let corner = DWMWCP_ROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&corner) as u32,
+        )
+    };
+    let border_bgr = COLORREF(0x0030_2825);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_bgr as *const COLORREF as *const core::ffi::c_void,
+            std::mem::size_of::<COLORREF>() as u32,
+        )
+    };
+    let shadow_margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 1,
+    };
+    let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &shadow_margins) };
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Regression smoke test exercising the real live borderless window (`WM_NCCALCSIZE`,
+/// `WM_NCHITTEST`, `WM_MOUSEWHEEL`, `WM_APP_GAME_EXITED` hide/restore, `CachedSurface` +
+/// `WM_PRINTCLIENT` + `WM_DPICHANGED`) across ALL 4 tabs in `Lang::En` / `Lang::Ar`.
+pub fn smoke_test_live_cached_surface_paint(root: &Path, lang: Lang) -> Result<(), String> {
+    let hr_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let uninit = hr_init.is_ok();
+
+    let res = (|| -> Result<(), String> {
+        let wic: IWICImagingFactory = unsafe {
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|e| format!("WIC factory failed: {e}"))?;
+        let d2d: ID2D1Factory = unsafe {
+            D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                Some(&D2D1_FACTORY_OPTIONS {
+                    debugLevel: D2D1_DEBUG_LEVEL_NONE,
+                }),
+            )
+        }
+        .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+
+        let state = UiState::load_read_only(root.to_path_buf(), lang);
+        let style: WINDOW_STYLE =
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+        let class_name = register_main_window_class(hinstance);
+
+        let mut app = AppWindow {
+            hwnd: HWND::default(),
+            live_hwnd: Arc::new(Mutex::new(None)),
+            dpi: 96,
+            tracking_mouse: false,
+            wic,
+            d2d,
+            dw,
+            surface: None,
+            anim: AnimState::new(state.active_tab, false),
+            state,
+            exit_rx: None,
+            dl_state_shared: Arc::new(Mutex::new(DownloadState::Idle)),
+            dl_cancel: Arc::new(AtomicBool::new(false)),
+            cache_stats_shared: Arc::new(Mutex::new(ShaderCacheStats::default())),
+            cache_prune_result: Arc::new(Mutex::new(None)),
+            cache_scan_busy: Arc::new(AtomicBool::new(false)),
+            cache_scan_pending: Arc::new(AtomicBool::new(false)),
+            cache_scan_gen: Arc::new(AtomicUsize::new(0)),
+            cache_prune_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let app_ptr: *mut AppWindow = &mut app;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("LivingPrism Surface Smoke"),
+                style,
+                0,
+                0,
+                LOGICAL_W as i32,
+                LOGICAL_H as i32,
+                None,
+                None,
+                Some(hinstance.into()),
+                Some(app_ptr as *const core::ffi::c_void),
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+        let check_res = (|| -> Result<(), String> {
+            apply_borderless_dwm_chrome(hwnd);
+
+            let rc96 = RECT {
+                left: 0,
+                top: 0,
+                right: LOGICAL_W as i32,
+                bottom: LOGICAL_H as i32,
+            };
+            let _ = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(WPARAM((96usize << 16) | 96usize)),
+                    Some(LPARAM(&rc96 as *const RECT as isize)),
+                )
+            };
+
+            let mut client_rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut client_rc) };
+            let cw = client_rc.right.saturating_sub(client_rc.left);
+            let ch = client_rc.bottom.saturating_sub(client_rc.top);
+            // Windows clamps non-minimized top-level windows to SM_CXMAXTRACK/SM_CYMAXTRACK
+            // (e.g., 1044x788 on a 1024x768 headless VM display).
+            let max_track_w = unsafe { GetSystemMetrics(SM_CXMAXTRACK) };
+            let max_track_h = unsafe { GetSystemMetrics(SM_CYMAXTRACK) };
+            let expected_w = if max_track_w > 0 {
+                (LOGICAL_W as i32).min(max_track_w)
+            } else {
+                LOGICAL_W as i32
+            };
+            let expected_h = if max_track_h > 0 {
+                (LOGICAL_H as i32).min(max_track_h)
+            } else {
+                LOGICAL_H as i32
+            };
+            if cw != expected_w || ch != expected_h {
+                return Err(format!(
+                    "Expected borderless client {expected_w}x{expected_h}, got {cw}x{ch}",
+                ));
+            }
+
+            let nc_res =
+                unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, Some(WPARAM(1)), Some(LPARAM(0))) };
+            if nc_res.0 != 0 {
+                return Err(format!("Expected WM_NCCALCSIZE=0, got {}", nc_res.0));
+            }
+
+            let mut win_rc = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut win_rc) };
+            let make_lparam = |lx: i32, ly: i32| -> LPARAM {
+                let sx = (win_rc.left + lx) as i16 as u16 as isize;
+                let sy = (win_rc.top + ly) as i16 as u16 as isize;
+                LPARAM((sy << 16) | sx)
+            };
+            let drag_ht = unsafe {
+                SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(make_lparam(400, 18)))
+            };
+            if drag_ht.0 as u32 != HTCAPTION {
+                return Err(format!(
+                    "Expected HTCAPTION ({HTCAPTION}) on titlebar drag zone, got {}",
+                    drag_ht.0
+                ));
+            }
+            let close_x = match lang {
+                Lang::En => (LOGICAL_W as i32) - 20,
+                Lang::Ar => 20,
+            };
+            let close_ht = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    Some(WPARAM(0)),
+                    Some(make_lparam(close_x, 18)),
+                )
+            };
+            if close_ht.0 as u32 != HTCLIENT {
+                return Err(format!(
+                    "Expected HTCLIENT ({HTCLIENT}) on Close button, got {}",
+                    close_ht.0
+                ));
+            }
+            let body_ht = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_NCHITTEST,
+                    Some(WPARAM(0)),
+                    Some(make_lparam(400, 120)),
+                )
+            };
+            if body_ht.0 as u32 != HTCLIENT {
+                return Err(format!(
+                    "Expected HTCLIENT ({HTCLIENT}) on body, got {}",
+                    body_ht.0
+                ));
+            }
+
+            // Null HDC & 0x0 no-op checks
+            let _ = unsafe { SendMessageW(hwnd, WM_PRINTCLIENT, Some(WPARAM(0)), Some(LPARAM(0))) };
+            let probe_dc = unsafe { CreateCompatibleDC(None) };
+            let _ = unsafe {
+                with_app(hwnd, |a| {
+                    a.paint_to_hdc(HDC::default());
+                    a.paint_to_hdc_sized(probe_dc, 0, 0);
+                })
+            };
+            if !probe_dc.is_invalid() {
+                let _ = unsafe { DeleteDC(probe_dc) };
+            }
+
+            // Wheel clamping on Graphics tab
+            let _ = unsafe {
+                with_app(hwnd, |a| {
+                    a.state.active_tab = ActiveTab::Graphics;
+                    a.state.gfx_scroll = 0.0;
+                })
+            };
+            for _ in 0..10 {
+                let delta_down = (-120i16) as u16 as usize;
+                let _ = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_MOUSEWHEEL,
+                        Some(WPARAM(delta_down << 16)),
+                        Some(LPARAM(0)),
+                    )
+                };
+            }
+            let scroll_max = unsafe { with_app(hwnd, |a| a.state.gfx_scroll) }.unwrap_or(-1.0);
+            if (scroll_max - GFX_MAX_SCROLL).abs() > 0.1 {
+                return Err(format!(
+                    "Expected scroll clamped to {GFX_MAX_SCROLL}, got {scroll_max}"
+                ));
+            }
+            for _ in 0..10 {
+                let delta_up = (120i16) as u16 as usize;
+                let _ = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_MOUSEWHEEL,
+                        Some(WPARAM(delta_up << 16)),
+                        Some(LPARAM(0)),
+                    )
+                };
+            }
+            let scroll_zero = unsafe { with_app(hwnd, |a| a.state.gfx_scroll) }.unwrap_or(-1.0);
+            if scroll_zero.abs() > 0.1 {
+                return Err(format!("Expected scroll clamped to 0.0, got {scroll_zero}"));
+            }
+
+            // Verify ALL 4 tabs at 96 DPI via real WM_PRINTCLIENT
+            let w96 = cw as u32;
+            let h96 = ch as u32;
+            for tab in [
+                ActiveTab::Play,
+                ActiveTab::Graphics,
+                ActiveTab::Mods,
+                ActiveTab::Runtime,
+            ] {
+                let _ = unsafe {
+                    with_app(hwnd, |a| {
+                        a.state.active_tab = tab;
+                    })
+                };
+                let pixels = render_hwnd_into_dib(hwnd, w96, h96)?;
+                verify_editorial_charcoal_dib(
+                    &pixels,
+                    w96,
+                    h96,
+                    lang,
+                    true,
+                    &format!("96 DPI {tab:?}"),
+                )?;
+            }
+
+            let surf96 = unsafe {
+                with_app(hwnd, |a| {
+                    a.surface.as_ref().map(|s| (s.width, s.height, s.dpi))
+                })
+            }
+            .flatten()
+            .ok_or_else(|| "CachedSurface missing after 96 DPI WM_PRINTCLIENT".to_string())?;
+            if surf96 != (w96, h96, 96) {
+                return Err(format!("Expected 96 DPI surface ({w96},{h96},96), got {surf96:?}"));
+            }
+
+            // DPI change 96 -> 144
+            let _ = unsafe {
+                with_app(hwnd, |a| {
+                    a.state.active_tab = ActiveTab::Play;
+                })
+            };
+            let w144 = (LOGICAL_W * 1.5).round() as u32;
+            let h144 = (LOGICAL_H * 1.5).round() as u32;
+            let rc144 = RECT {
+                left: 0,
+                top: 0,
+                right: w144 as i32,
+                bottom: h144 as i32,
+            };
+            let _ = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(WPARAM((144usize << 16) | 144usize)),
+                    Some(LPARAM(&rc144 as *const RECT as isize)),
+                )
+            };
+            let dpi_after = unsafe { with_app(hwnd, |a| (a.dpi, a.surface.is_none())) }
+                .ok_or_else(|| "AppWindow missing after WM_DPICHANGED".to_string())?;
+            if dpi_after != (144, true) {
+                return Err(format!(
+                    "Expected dpi=144 and invalidated surface after WM_DPICHANGED, got {dpi_after:?}"
+                ));
+            }
+            let pixels_144 = render_sized_into_dib(hwnd, w144, h144)?;
+            verify_editorial_charcoal_dib(&pixels_144, w144, h144, lang, true, "144 DPI Play")?;
+            let surf144 = unsafe {
+                with_app(hwnd, |a| {
+                    a.surface.as_ref().map(|s| (s.width, s.height, s.dpi))
+                })
+            }
+            .flatten()
+            .ok_or_else(|| "CachedSurface missing after 144 DPI paint".to_string())?;
+            if surf144 != (w144, h144, 144) {
+                return Err(format!(
+                    "Expected 144 DPI surface ({w144},{h144},144), got {surf144:?}"
+                ));
+            }
+
+            // Verify Hidden -> WM_APP_GAME_EXITED -> Restored (`IsWindowVisible`) lifecycle.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return Err("Window should be hidden after SW_HIDE".to_string());
+            }
+            let _ = unsafe {
+                with_app(hwnd, |a| {
+                    a.state.game_running = true;
+                })
+            };
+            let _ = unsafe {
+                SendMessageW(hwnd, WM_APP_GAME_EXITED, Some(WPARAM(0)), Some(LPARAM(0)))
+            };
+            let restored_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            let still_running =
+                unsafe { with_app(hwnd, |a| a.state.game_running) }.unwrap_or(true);
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            if !restored_visible || still_running {
+                return Err(format!(
+                    "Expected restored visible window and game_running=false after WM_APP_GAME_EXITED, got visible={restored_visible}, running={still_running}"
+                ));
+            }
+            Ok(())
+        })();
+
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let mut qmsg = MSG::default();
+        while unsafe { PeekMessageW(&mut qmsg, None, 0, 0, PM_REMOVE) }.as_bool() {}
+
+        check_res
+    })();
+
+    if uninit {
+        unsafe { CoUninitialize() };
+    }
+    res
+}
+
+fn render_hwnd_into_dib(hwnd: HWND, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    with_memory_dib(w, h, |dc| {
+        let _ = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_PRINTCLIENT,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM(0)),
+            )
+        };
+    })
+}
+
+fn render_sized_into_dib(hwnd: HWND, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    with_memory_dib(w, h, |dc| {
+        let _ = unsafe { with_app(hwnd, |a| a.paint_to_hdc_sized(dc, w, h)) };
+    })
+}
+
+fn with_memory_dib(w: u32, h: u32, paint: impl FnOnce(HDC)) -> Result<Vec<u8>, String> {
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: i32::try_from(w).map_err(|_| "width overflow".to_string())?,
+            biHeight: i32::try_from(h)
+                .ok()
+                .and_then(i32::checked_neg)
+                .ok_or_else(|| "height overflow".to_string())?,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        bmiColors: [Default::default()],
+    };
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib = unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+        .map_err(|e| {
+            let _ = unsafe { DeleteDC(dc) };
+            format!("CreateDIBSection failed: {e}")
+        })?;
+    let old = unsafe { SelectObject(dc, dib.into()) };
+    let byte_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "DIB byte length overflow".to_string())?;
+
+    let slice = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len) };
+    slice.fill(0xFF);
+
+    paint(dc);
+    let out = slice.to_vec();
+
+    unsafe {
+        SelectObject(dc, old);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(dc);
+    }
+    Ok(out)
+}
+
+fn verify_editorial_charcoal_dib(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    lang: Lang,
+    expect_gold: bool,
+    tag: &str,
+) -> Result<(), String> {
+    let stride = (w as usize) * 4;
+    let tb_off = 12 * stride + ((w as usize) / 2) * 4;
+    let (tb_b, tb_g, tb_r) = (pixels[tb_off], pixels[tb_off + 1], pixels[tb_off + 2]);
+    if tb_r.abs_diff(0x0C) > 6 || tb_g.abs_diff(0x0D) > 6 || tb_b.abs_diff(0x10) > 6 {
+        return Err(format!(
+            "{tag}: titlebar pixel ({tb_r:#04X},{tb_g:#04X},{tb_b:#04X}) does not match #0C0D10"
+        ));
+    }
+
+    let canvas_x = match lang {
+        Lang::En => (w as usize).saturating_sub(12),
+        Lang::Ar => 12usize,
+    };
+    let off = ((h as usize).saturating_sub(12)) * stride + canvas_x * 4;
+    let (b, g, r) = (pixels[off], pixels[off + 1], pixels[off + 2]);
+    if r == 0xFF && g == 0xFF && b == 0xFF {
+        return Err(format!("{tag}: rendered DIB is blank white (0xFFFFFF)"));
+    }
+    if r.abs_diff(0x10) > 6 || g.abs_diff(0x11) > 6 || b.abs_diff(0x14) > 6 {
+        return Err(format!(
+            "{tag}: canvas pixel ({r:#04X},{g:#04X},{b:#04X}) does not match matte charcoal #101114"
+        ));
+    }
+
+    let sb_x = match lang {
+        Lang::En => 12usize,
+        Lang::Ar => (w as usize).saturating_sub(12),
+    };
+    let sb_off = ((h as usize) / 2) * stride + sb_x * 4;
+    let (sb_b, sb_g, sb_r) = (pixels[sb_off], pixels[sb_off + 1], pixels[sb_off + 2]);
+    if sb_r.abs_diff(0x0C) > 6 || sb_g.abs_diff(0x0D) > 6 || sb_b.abs_diff(0x10) > 6 {
+        return Err(format!(
+            "{tag}: sidebar pixel ({sb_r:#04X},{sb_g:#04X},{sb_b:#04X}) does not match #0C0D10"
+        ));
+    }
+
+    let mut distinct = HashSet::<u32>::new();
+    let mut non_bg_pixels = 0usize;
+    let mut gold_pixels = 0usize;
+    let mut white_pixels = 0usize;
+    let (chunks, _) = pixels.as_chunks::<64>();
+    for chunk in chunks {
+        let pb = chunk[0];
+        let pg = chunk[1];
+        let pr = chunk[2];
+        if pr == 0xFF && pg == 0xFF && pb == 0xFF {
+            white_pixels += 1;
+        }
+        if pr.abs_diff(0xE5) <= 28 && pg.abs_diff(0xA9) <= 28 && pb.abs_diff(0x3C) <= 28 {
+            gold_pixels += 1;
+        }
+        if pr.abs_diff(0x10) > 10 || pg.abs_diff(0x11) > 10 || pb.abs_diff(0x14) > 10 {
+            non_bg_pixels += 1;
+        }
+        let quantized = ((u32::from(pr) >> 4) << 8)
+            | ((u32::from(pg) >> 4) << 4)
+            | (u32::from(pb) >> 4);
+        distinct.insert(quantized);
+    }
+    if white_pixels > chunks.len() / 2 {
+        return Err(format!(
+            "{tag}: buffer appears mostly blank white ({white_pixels}/{})",
+            chunks.len()
+        ));
+    }
+    if non_bg_pixels < 300 || distinct.len() < 8 {
+        return Err(format!(
+            "{tag}: insufficient UI detail (non_bg={non_bg_pixels}, distinct_buckets={})",
+            distinct.len()
+        ));
+    }
+    if expect_gold && gold_pixels == 0 {
+        return Err(format!("{tag}: Warm Gold accent (#E5A93C) not detected"));
+    }
+    Ok(())
+}
+
+/// Launch the interactive native borderless Win32/Direct2D `LivingPrism v2.4.1` window.
+/// Acquires the GUI single-instance mutex when invoked directly; `main.rs` acquires the mutex
+/// earlier (before bundle extraction) and calls `run_gui_with_guard`.
+pub fn run_gui(root: PathBuf, initial_tab: ActiveTab) -> Result<(), String> {
+    let gui_mutex = match NamedMutexGuard::try_acquire_detailed(LAUNCHER_GUI_MUTEX_NAME) {
+        Ok(MutexAcquireOutcome::Acquired(guard)) => Some(guard),
+        Ok(MutexAcquireOutcome::AlreadyExists | MutexAcquireOutcome::AccessDenied) => {
+            let _ = focus_existing_window_by_class(MAIN_WINDOW_CLASS_NAME);
+            return Ok(());
+        }
+        Err(_) => None,
+    };
+    run_gui_with_guard(root, initial_tab, gui_mutex)
+}
+
+/// Launch the interactive native borderless Win32/Direct2D `LivingPrism v2.4.1` window while
+/// keeping a caller-acquired `NamedMutexGuard` alive for the entire GUI session.
+pub fn run_gui_with_guard(
+    root: PathBuf,
+    initial_tab: ActiveTab,
+    _gui_single_instance: Option<NamedMutexGuard>,
+) -> Result<(), String> {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let hr_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let uninit = hr_com.is_ok();
+
+    let result = (|| -> Result<(), String> {
+        let wic: IWICImagingFactory = unsafe {
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|e| format!("WIC factory failed: {e}"))?;
+
+        let opts = D2D1_FACTORY_OPTIONS {
+            debugLevel: D2D1_DEBUG_LEVEL_NONE,
+        };
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts)) }
+                .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+
+        let state = UiState::load_read_only_with_options(root, Lang::En, initial_tab, false);
+        // Register HKCU Add/Remove Programs ONLY when installed inside %LOCALAPPDATA%\LivingPrism.
+        register_hkcu_uninstall_if_managed(&state.workspace);
+
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let scale = (dpi as f32) / 96.0;
+
+        // Create hidden first (no WS_VISIBLE) so alpha=0 + DWM chrome apply BEFORE the window paints (zero flash).
+        let style: WINDOW_STYLE =
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let ex_style: WINDOW_EX_STYLE = WS_EX_LAYERED;
+        let win_w = (LOGICAL_W * scale).round() as i32;
+        let win_h = (LOGICAL_H * scale).round() as i32;
+        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let pos_x = ((screen_w - win_w) / 2).max(20);
+        let pos_y = ((screen_h - win_h) / 2).max(20);
+
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+        let class_name = register_main_window_class(hinstance);
+
+        let mut app = AppWindow {
+            hwnd: HWND::default(),
+            live_hwnd: Arc::new(Mutex::new(None)),
+            dpi,
+            tracking_mouse: false,
+            wic,
+            d2d,
+            dw,
+            surface: None,
+            anim: AnimState::new(state.active_tab, true),
+            state,
+            exit_rx: None,
+            dl_state_shared: Arc::new(Mutex::new(DownloadState::Idle)),
+            dl_cancel: Arc::new(AtomicBool::new(false)),
+            cache_stats_shared: Arc::new(Mutex::new(ShaderCacheStats::default())),
+            cache_prune_result: Arc::new(Mutex::new(None)),
+            cache_scan_busy: Arc::new(AtomicBool::new(false)),
+            cache_scan_pending: Arc::new(AtomicBool::new(false)),
+            cache_scan_gen: Arc::new(AtomicUsize::new(0)),
+            cache_prune_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let app_ptr: *mut AppWindow = &mut app;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name,
+                w!("LivingPrism v2.4.1"),
+                style,
+                pos_x,
+                pos_y,
+                win_w,
+                win_h,
+                None,
+                None,
+                Some(hinstance.into()),
+                Some(app_ptr as *const core::ffi::c_void),
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) };
+        apply_borderless_dwm_chrome(hwnd);
+
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+        let _ = unsafe { UpdateWindow(hwnd) };
+        ensure_anim_timer_started(hwnd);
+
+        // Non-blocking startup probe of NVIDIA driver shader-heap size (`512`/`1024`/`2048` MiB).
+        if app.state.specs.gpu.vendor == GpuVendor::Nvidia
+            && let Some(exe) = app.state.workspace.engine_exe()
+        {
+            spawn_nvidia_heap_probe(exe, Arc::clone(&app.live_hwnd), None, false, false);
+        }
+        // Non-blocking startup shader cache size scan (`WM_APP_CACHE_STATS`).
+        app.trigger_async_cache_scan();
+
+        let mut msg = MSG::default();
+        loop {
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if ret.0 <= 0 {
+                break;
+            }
+            let _ = unsafe { TranslateMessage(&msg) };
+            unsafe { DispatchMessageW(&msg) };
+        }
+        Ok(())
+    })();
+
+    if uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn clear_layered_style(hwnd: HWND) {
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    if (ex & (WS_EX_LAYERED.0 as isize)) != 0 {
+        let cleared = ex & !(WS_EX_LAYERED.0 as isize);
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared) };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+/// Immediately stop any active animation timer, drop `WS_EX_LAYERED`, and settle `AnimState`
+/// so hidden/minimized windows or failed `SetTimer` calls stay at `0.0%` idle CPU and visible.
+fn stop_and_settle_anim(hwnd: HWND) {
+    let settled = unsafe { with_app(hwnd, |app| app.anim.settle(app.state.active_tab)) };
+    if let Some((had_timer, had_layered)) = settled {
+        if had_timer {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM_ID) };
+        }
+        if had_layered {
+            clear_layered_style(hwnd);
+        }
+    }
+}
+
+fn ensure_anim_timer_started(hwnd: HWND) {
+    let should_start = unsafe {
+        with_app(hwnd, |app| {
+            if app.anim.is_running() && !app.anim.timer_active {
+                app.anim.timer_active = true;
+                true
+            } else {
+                false
+            }
+        })
+    }
+    .unwrap_or(false);
+    if should_start {
+        let timer_id = unsafe { SetTimer(Some(hwnd), TIMER_ANIM_ID, TIMER_ANIM_MS, None) };
+        if timer_id == 0 {
+            // SetTimer failed: immediately drop WS_EX_LAYERED and settle so window is never stuck alpha=0!
+            stop_and_settle_anim(hwnd);
+            clear_layered_style(hwnd);
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+    }
+}
+
+/// Borrow `AppWindow` exclusively for the duration of `f` (dropped immediately before returning).
+/// Callers MUST NOT invoke any message-dispatching / re-entrant Win32 API inside `f`.
+unsafe fn with_app<R>(hwnd: HWND, f: impl FnOnce(&mut AppWindow) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWL_USERDATA_IDX) } as *mut AppWindow;
+    let app = unsafe { ptr.as_mut() }?;
+    Some(f(app))
+}
+
+/// Non-blocking background thread that optionally waits on an elevated `nv-profile --mb 2048`
+/// process handle (in 250ms slices, capped at 120s, respecting window teardown) and probes the
+/// active NVIDIA driver shader-heap size, posting `WM_APP_NV_HEAP_PROBED` while holding `live_hwnd`.
+/// `notify_on_success` controls whether reaching `>= 2048` MiB emits a toast (`true` ONLY for
+/// explicit user clicks on `Fix NVIDIA Heap`, `false` for silent startup/post-download probes).
+fn spawn_nvidia_heap_probe(
+    exe: PathBuf,
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    wait_proc: Option<ElevatedProcessHandle>,
+    fallback_delay_if_no_handle: bool,
+    notify_on_success: bool,
+) {
+    let _ = thread::Builder::new()
+        .name("livingprism-nv-heap".to_string())
+        .spawn(move || {
+            if let Some(proc_handle) = wait_proc {
+                // Wait up to 120s in 250ms slices for the elevated UAC helper to finish.
+                for _ in 0..480 {
+                    if live_hwnd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        return;
+                    }
+                    if proc_handle.wait_slice(250) {
+                        break;
+                    }
+                }
+            } else if fallback_delay_if_no_handle {
+                thread::sleep(Duration::from_millis(1500));
+            }
+
+            if live_hwnd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
+                return;
+            }
+
+            let mb = probe_nvidia_shader_heap_mb(&exe);
+            // ALWAYS post WM_APP_NV_HEAP_PROBED (`0` == None) so `nv_heap_probe_done` becomes true.
+            // Hold `live_hwnd` lock across `PostMessageW` so `WM_DESTROY` cannot race us.
+            let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = *guard {
+                let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target_hwnd),
+                        WM_APP_NV_HEAP_PROBED,
+                        WPARAM(mb.unwrap_or(0) as usize),
+                        LPARAM(usize::from(notify_on_success) as isize),
+                    )
+                };
+            }
+        });
+}
+
+/// Non-blocking background shader cache size scanner with generation-tagged results and
+/// coalesced re-scan (`pending`) so a scan requested during/after pruning is never dropped
+/// and stale pre-prune results can never overwrite fresher post-prune numbers.
+fn spawn_cache_scan(
+    root: PathBuf,
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    shared: Arc<Mutex<ShaderCacheStats>>,
+    busy: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    scan_gen: Arc<AtomicUsize>,
+) {
+    scan_gen.fetch_add(1, Ordering::SeqCst);
+    pending.store(true, Ordering::SeqCst);
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let busy_thread = Arc::clone(&busy);
+    let pending_thread = Arc::clone(&pending);
+    let gen_thread = Arc::clone(&scan_gen);
+    let spawned = thread::Builder::new()
+        .name("livingprism-cache-scan".to_string())
+        .spawn(move || {
+            loop {
+                pending_thread.store(false, Ordering::SeqCst);
+                let run_gen = gen_thread.load(Ordering::SeqCst);
+                let stats = inspect_shader_cache(&root);
+                if gen_thread.load(Ordering::SeqCst) == run_gen {
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+                    let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(raw) = *guard {
+                        let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(target_hwnd),
+                                WM_APP_CACHE_STATS,
+                                WPARAM(run_gen),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                }
+                if !pending_thread.load(Ordering::SeqCst) {
+                    busy_thread.store(false, Ordering::SeqCst);
+                    if !pending_thread.load(Ordering::SeqCst)
+                        || busy_thread.swap(true, Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        pending.store(false, Ordering::SeqCst);
+        busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Non-blocking background shader cache pruner posting `WM_APP_CACHE_PRUNED` on completion.
+fn spawn_cache_prune(
+    root: PathBuf,
+    cap: ShaderCacheCap,
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    result_slot: Arc<Mutex<Option<Result<PruneReport, String>>>>,
+    busy: Arc<AtomicBool>,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let live_hwnd_thread = Arc::clone(&live_hwnd);
+    let result_slot_thread = Arc::clone(&result_slot);
+    let busy_thread = Arc::clone(&busy);
+    let spawned = thread::Builder::new()
+        .name("livingprism-cache-prune".to_string())
+        .spawn(move || {
+            let res = if is_engine_process_running() {
+                Err("Close LivingPrism Engine before pruning shader cache.".to_string())
+            } else {
+                prune_shader_cache_if_needed(&root, cap)
+            };
+            *result_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            busy_thread.store(false, Ordering::Release);
+            let guard = live_hwnd_thread.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = *guard {
+                let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                let _ = unsafe {
+                    PostMessageW(Some(target_hwnd), WM_APP_CACHE_PRUNED, WPARAM(0), LPARAM(0))
+                };
+            }
+        });
+    if spawned.is_err() {
+        *result_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Err("Failed starting shader cache prune thread.".to_string()));
+        busy.store(false, Ordering::Release);
+        let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = *guard {
+            let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+            let _ = unsafe {
+                PostMessageW(Some(target_hwnd), WM_APP_CACHE_PRUNED, WPARAM(0), LPARAM(0))
+            };
+        }
+    }
+}
+
+/// Non-blocking waiter for an elevated TDR registry toggle; notifies `WM_APP_TDR_PROBED` once done.
+fn spawn_tdr_probe(
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    wait_proc: Option<ElevatedProcessHandle>,
+    enable_10s: bool,
+) {
+    let _ = thread::Builder::new()
+        .name("livingprism-tdr".to_string())
+        .spawn(move || {
+            if let Some(proc_handle) = wait_proc {
+                for _ in 0..120 {
+                    if live_hwnd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        return;
+                    }
+                    if proc_handle.wait_slice(250) {
+                        break;
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(800));
+            }
+            let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = *guard {
+                let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target_hwnd),
+                        WM_APP_TDR_PROBED,
+                        WPARAM(usize::from(enable_10s)),
+                        LPARAM(0),
+                    )
+                };
+            }
+        });
+}
+
+unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
+    match op {
+        PostWindowOp::None => {}
+        PostWindowOp::StartAnimTimer => {
+            ensure_anim_timer_started(hwnd);
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        PostWindowOp::BrowseGameDir(initial) => {
+            let is_ar = unsafe { with_app(hwnd, |app| app.state.lang == Lang::Ar) }.unwrap_or(false);
+            let title = if is_ar {
+                "اختر مجلد تثبيت اللعبة"
+            } else {
+                "Select Game Installation Folder"
+            };
+            if let Some(dir) = pick_folder_dialog(hwnd, initial.as_deref(), title) {
+                let _ = unsafe { with_app(hwnd, |app| app.apply_selected_game_dir(&dir)) };
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+        }
+        PostWindowOp::BrowseImportAmdnr => {
+            if is_engine_process_running() {
+                let _ = unsafe {
+                    with_app(hwnd, |app| {
+                        app.set_toast(
+                            ToastKind::Warning,
+                            "Close LivingPrism Engine before importing AMDNR.",
+                            "أغلق محرك LivingPrism قبل استيراد AMDNR.",
+                        );
+                    })
+                };
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                return;
+            }
+            let is_ar = unsafe { with_app(hwnd, |app| app.state.lang == Lang::Ar) }.unwrap_or(false);
+            let title = if is_ar {
+                "اختر مجلد إصدار AMDNR"
+            } else {
+                "Select AMDNR Release Folder"
+            };
+            if let Some(dir) = pick_folder_dialog(hwnd, None, title) {
+                let _ = unsafe { with_app(hwnd, |app| app.apply_imported_amdnr(&dir)) };
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+        }
+        PostWindowOp::ImportSaveLatest => {
+            let snap = unsafe {
+                with_app(hwnd, |app| {
+                    (
+                        app.state.lang == Lang::Ar,
+                        app.state.workspace.clone(),
+                        app.state.health.game_dir.clone(),
+                        app.state.active_save.is_some()
+                            || dir_has_any_entries(&workspace_saves_dir(&app.state.workspace)),
+                        app.state.external_saves.first().cloned(),
+                    )
+                })
+            };
+            if let Some((is_ar, ws, game_dir, has_existing, Some(top))) = snap {
+                if is_engine_process_running() {
+                    let _ = unsafe {
+                        with_app(hwnd, |app| {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "Close LivingPrism Engine before importing saves.",
+                                "أغلق محرك LivingPrism قبل استيراد التخزينات.",
+                            );
+                        })
+                    };
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                    return;
+                }
+                let proceed = !has_existing
+                    || confirm_save_import_dialog(hwnd, is_ar, &top.source_label, &top.summary);
+                if proceed {
+                    if unsafe { with_app(hwnd, |_| ()) }.is_none() {
+                        return;
+                    }
+                    if is_engine_process_running() {
+                        let _ = unsafe {
+                            with_app(hwnd, |app| {
+                                app.set_toast(
+                                    ToastKind::Warning,
+                                    "Close LivingPrism Engine before importing saves.",
+                                    "أغلق محرك LivingPrism قبل استيراد التخزينات.",
+                                );
+                            })
+                        };
+                        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        return;
+                    }
+                    let res = import_saves_from(&ws, &top.saves_dir, game_dir.as_deref());
+                    let mut err_dialog: Option<String> = None;
+                    let alive = unsafe {
+                        with_app(hwnd, |app| match res {
+                            Ok(rep) => {
+                                app.state.refresh_from_disk();
+                                let n = rep.files_copied;
+                                let src = rep.source_label;
+                                if rep.backup_dir.is_some() {
+                                    app.set_toast(
+                                        ToastKind::Success,
+                                        format!(
+                                            "Imported {n} save files from {src} (backup saved)."
+                                        ),
+                                        format!(
+                                            "تم استيراد {n} ملف تخزينة من {src} وحفظ نسخة احتياطية."
+                                        ),
+                                    );
+                                } else {
+                                    app.set_toast(
+                                        ToastKind::Success,
+                                        format!("Imported {n} save files from {src}."),
+                                        format!("تم استيراد {n} ملف تخزينة من {src}."),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                app.set_toast(
+                                    ToastKind::Error,
+                                    e.clone(),
+                                    format!("فشل استيراد التخزينة: {e}"),
+                                );
+                                err_dialog = Some(e);
+                            }
+                        })
+                    }
+                    .is_some();
+                    if !alive {
+                        return;
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                    if let Some(e) = err_dialog {
+                        let (mb_title, mb_body) = if is_ar {
+                            (
+                                "فشل استيراد التخزينة — LivingPrism",
+                                format!("تعذّر استيراد التخزينة:\n\n{e}"),
+                            )
+                        } else {
+                            (
+                                "Save Import Failed — LivingPrism",
+                                format!("Could not import saves:\n\n{e}"),
+                            )
+                        };
+                        let h_title = HSTRING::from(mb_title);
+                        let h_body = HSTRING::from(mb_body);
+                        let _ = unsafe {
+                            MessageBoxW(Some(hwnd), &h_body, &h_title, MB_OK | MB_ICONERROR)
+                        };
+                    }
+                }
+            }
+        }
+        PostWindowOp::BrowseImportSave => {
+            let snap = unsafe {
+                with_app(hwnd, |app| {
+                    (
+                        app.state.lang == Lang::Ar,
+                        app.state.workspace.clone(),
+                        app.state.health.game_dir.clone(),
+                        app.state.active_save.is_some()
+                            || dir_has_any_entries(&workspace_saves_dir(&app.state.workspace)),
+                    )
+                })
+            };
+            if let Some((is_ar, ws, game_dir, has_existing)) = snap {
+                let title = if is_ar {
+                    "اختر مجلد التخزينة أو اللانشر القديم"
+                } else {
+                    "Select Save / Old Launcher Folder"
+                };
+                if let Some(picked) = pick_folder_dialog(hwnd, None, title) {
+                    if unsafe { with_app(hwnd, |_| ()) }.is_none() {
+                        return;
+                    }
+                    let resolved = resolve_saves_dir(&picked, game_dir.as_deref())
+                        .and_then(|sdir| inspect_saves_dir(&sdir).map(|sum| (sdir, sum)));
+                    let Some((sdir, summary)) = resolved else {
+                        let alive = unsafe {
+                            with_app(hwnd, |app| {
+                                app.set_toast(
+                                    ToastKind::Error,
+                                    "No valid saves found in selected folder.",
+                                    "لم يتم العثور على ملفات تخزينة صالحة في المجلد المختار.",
+                                );
+                            })
+                        }
+                        .is_some();
+                        if !alive {
+                            return;
+                        }
+                        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        let (mb_title, mb_body) = if is_ar {
+                            (
+                                "لم يتم العثور على تخزينة — LivingPrism",
+                                format!(
+                                    "لم يتم العثور على ملفات تخزينة صالحة داخل المجلد المختار:\n{}\n\n\
+                                     اختر أحد المجلدات التالية:\n\
+                                     • مجلد اللانشر القديم (مثل Larp أو VODKA أو Legend)\n\
+                                     • مجلد data\\7952987A\\saves\n\
+                                     • مجلد البروفايل 0009000000000001",
+                                    picked.display()
+                                ),
+                            )
+                        } else {
+                            (
+                                "No Valid Saves Found — LivingPrism",
+                                format!(
+                                    "No valid save files were found inside the selected folder:\n{}\n\n\
+                                     Please select one of the following:\n\
+                                     • Your old launcher folder (e.g. Larp, VODKA, or Legend)\n\
+                                     • The data\\7952987A\\saves folder\n\
+                                     • The profile folder 0009000000000001",
+                                    picked.display()
+                                ),
+                            )
+                        };
+                        let h_title = HSTRING::from(mb_title);
+                        let h_body = HSTRING::from(mb_body);
+                        let _ = unsafe {
+                            MessageBoxW(Some(hwnd), &h_body, &h_title, MB_OK | MB_ICONWARNING)
+                        };
+                        return;
+                    };
+                    let own_saves = workspace_saves_dir(&ws);
+                    if is_path_equal_or_child_ci(&sdir, &own_saves)
+                        || is_path_equal_or_child_ci(&own_saves, &sdir)
+                    {
+                        let alive = unsafe {
+                            with_app(hwnd, |app| {
+                                app.set_toast(
+                                    ToastKind::Warning,
+                                    "Selected folder is already this workspace's active saves folder.",
+                                    "المجلد المختار هو بالفعل مجلد التخزينات النشط في مساحة العمل.",
+                                );
+                            })
+                        }
+                        .is_some();
+                        if !alive {
+                            return;
+                        }
+                        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        let (mb_title, mb_body) = if is_ar {
+                            (
+                                "نفس مجلد التخزينات — LivingPrism",
+                                format!(
+                                    "المجلد المختار هو بالفعل مجلد التخزينات النشط حالياً في LivingPrism:\n{}",
+                                    sdir.display()
+                                ),
+                            )
+                        } else {
+                            (
+                                "Already Active Saves Folder — LivingPrism",
+                                format!(
+                                    "The selected folder is already this workspace's active saves folder:\n{}",
+                                    sdir.display()
+                                ),
+                            )
+                        };
+                        let h_title = HSTRING::from(mb_title);
+                        let h_body = HSTRING::from(mb_body);
+                        let _ = unsafe {
+                            MessageBoxW(
+                                Some(hwnd),
+                                &h_body,
+                                &h_title,
+                                MB_OK | MB_ICONINFORMATION,
+                            )
+                        };
+                        return;
+                    }
+                    let label = infer_source_label(&picked, &sdir);
+                    let proceed =
+                        !has_existing || confirm_save_import_dialog(hwnd, is_ar, &label, &summary);
+                    if proceed {
+                        if unsafe { with_app(hwnd, |_| ()) }.is_none() {
+                            return;
+                        }
+                        if is_engine_process_running() {
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.set_toast(
+                                        ToastKind::Warning,
+                                        "Close LivingPrism Engine before importing saves.",
+                                        "أغلق محرك LivingPrism قبل استيراد التخزينات.",
+                                    );
+                                })
+                            };
+                            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                            return;
+                        }
+                        let res = import_saves_from(&ws, &picked, game_dir.as_deref());
+                        let mut err_dialog: Option<String> = None;
+                        let alive = unsafe {
+                            with_app(hwnd, |app| match res {
+                                Ok(rep) => {
+                                    app.state.refresh_from_disk();
+                                    let n = rep.files_copied;
+                                    let src = rep.source_label;
+                                    if rep.backup_dir.is_some() {
+                                        app.set_toast(
+                                            ToastKind::Success,
+                                            format!(
+                                                "Imported {n} save files from {src} (backup saved)."
+                                            ),
+                                            format!(
+                                                "تم استيراد {n} ملف تخزينة من {src} وحفظ نسخة احتياطية."
+                                            ),
+                                        );
+                                    } else {
+                                        app.set_toast(
+                                            ToastKind::Success,
+                                            format!("Imported {n} save files from {src}."),
+                                            format!("تم استيراد {n} ملف تخزينة من {src}."),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    app.set_toast(
+                                        ToastKind::Error,
+                                        e.clone(),
+                                        format!("فشل استيراد التخزينة: {e}"),
+                                    );
+                                    err_dialog = Some(e);
+                                }
+                            })
+                        }
+                        .is_some();
+                        if !alive {
+                            return;
+                        }
+                        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        if let Some(e) = err_dialog {
+                            let (mb_title, mb_body) = if is_ar {
+                                (
+                                    "فشل استيراد التخزينة — LivingPrism",
+                                    format!("تعذّر استيراد التخزينة من:\n{}\n\nالسبب: {e}", picked.display()),
+                                )
+                            } else {
+                                (
+                                    "Save Import Failed — LivingPrism",
+                                    format!("Could not import saves from:\n{}\n\nDetails: {e}", picked.display()),
+                                )
+                            };
+                            let h_title = HSTRING::from(mb_title);
+                            let h_body = HSTRING::from(mb_body);
+                            let _ = unsafe {
+                                MessageBoxW(Some(hwnd), &h_body, &h_title, MB_OK | MB_ICONERROR)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        PostWindowOp::RestoreSaveBackup(slot_id) => {
+            let snap = unsafe {
+                with_app(hwnd, |app| {
+                    let slot = app
+                        .state
+                        .save_backups
+                        .iter()
+                        .find(|s| s.id == slot_id)
+                        .cloned();
+                    (
+                        app.state.lang == Lang::Ar,
+                        app.state.workspace.clone(),
+                        app.state.health.game_dir.clone(),
+                        slot,
+                    )
+                })
+            };
+            if let Some((is_ar, ws, game_dir, Some(slot))) = snap {
+                if is_engine_process_running() {
+                    let _ = unsafe {
+                        with_app(hwnd, |app| {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "Close LivingPrism Engine before restoring a save backup.",
+                                "أغلق محرك LivingPrism قبل استرجاع نسخة التخزينة.",
+                            );
+                        })
+                    };
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                    return;
+                }
+                if confirm_save_restore_dialog(hwnd, is_ar, &slot) {
+                    if is_engine_process_running() {
+                        let _ = unsafe {
+                            with_app(hwnd, |app| {
+                                app.set_toast(
+                                    ToastKind::Warning,
+                                    "Close LivingPrism Engine before restoring a save backup.",
+                                    "أغلق محرك LivingPrism قبل استرجاع نسخة التخزينة.",
+                                );
+                            })
+                        };
+                        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        return;
+                    }
+                    let res = restore_save_backup(&ws, &slot.id, game_dir.as_deref());
+                    let _ = unsafe {
+                        with_app(hwnd, |app| match res {
+                            Ok(rep) => {
+                                app.state.refresh_from_disk();
+                                let n = rep.files_restored;
+                                app.set_toast(
+                                    ToastKind::Success,
+                                    format!("Restored {n} save file(s) safely (pre-restore snapshot saved)."),
+                                    format!("تم استرجاع {n} ملف تخزينة بأمان (مع حفظ لقطة أمان مسبقة)."),
+                                );
+                            }
+                            Err(e) => app.set_toast(
+                                ToastKind::Error,
+                                e.clone(),
+                                format!("فشل استرجاع النسخة: {e}"),
+                            ),
+                        })
+                    };
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+            }
+        }
+        PostWindowOp::ApplyNvidiaHeap2048(root) => {
+            let res = launch_nvidia_shader_heap_2048_elevated(&root);
+            let mut proc_handle_opt: Option<ElevatedProcessHandle> = None;
+            let probe_ctx = unsafe {
+                with_app(hwnd, |app| match res {
+                    Ok(ElevatedLaunchOutcome::Started(proc_opt)) => {
+                        proc_handle_opt = proc_opt;
+                        app.set_toast(
+                            ToastKind::Success,
+                            "Launched NVIDIA 2048 MB Shader Heap profile setup.",
+                            "تم تشغيل إعداد NVIDIA 2048 MB Shader Heap بنجاح.",
+                        );
+                        app.state
+                            .workspace
+                            .engine_exe()
+                            .map(|exe| (exe, Arc::clone(&app.live_hwnd)))
+                    }
+                    Ok(ElevatedLaunchOutcome::UserCancelled) => {
+                        if should_inject_nvidia_resident_cap(
+                            app.state.specs.gpu.vendor,
+                            app.state.nv_shader_heap_mb,
+                        ) {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "UAC declined — automatic safe fallback (LARP_MAX_RESIDENT_MB=250) stays active.",
+                                "تم إلغاء صلاحيات المسؤول — الحماية التلقائية (LARP_MAX_RESIDENT_MB=250) نشطة لمنع الكراش.",
+                            );
+                        } else {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "UAC prompt cancelled — NVIDIA profile was not modified.",
+                                "تم إلغاء طلب الصلاحيات — لم يتم تعديل ملف NVIDIA.",
+                            );
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        app.set_toast(
+                            ToastKind::Error,
+                            e.clone(),
+                            format!("تعذّر تطبيق NVIDIA Shader Heap: {e}"),
+                        );
+                        None
+                    }
+                })
+            }
+            .flatten();
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+
+            if let Some((exe, live_hwnd)) = probe_ctx {
+                spawn_nvidia_heap_probe(exe, live_hwnd, proc_handle_opt, true, true);
+            }
+        }
+        PostWindowOp::ToggleTdrGuard(enable_10s) => {
+            let res = launch_tdr_guard_elevated(enable_10s);
+            let mut proc_handle_opt: Option<ElevatedProcessHandle> = None;
+            let live_opt = unsafe {
+                with_app(hwnd, |app| match res {
+                    Ok(ElevatedLaunchOutcome::Started(proc_opt)) => {
+                        proc_handle_opt = proc_opt;
+                        app.set_toast(
+                            ToastKind::Success,
+                            if enable_10s {
+                                "Applying 10s Windows TDR Guard (reboot required)..."
+                            } else {
+                                "Restoring default Windows TDR settings (reboot required)..."
+                            },
+                            if enable_10s {
+                                "جارٍ تفعيل حماية TDR 10 ثوانٍ (يتطلب إعادة تشغيل ويندوز)..."
+                            } else {
+                                "جارٍ استعادة إعدادات TDR الافتراضية (يتطلب إعادة تشغيل ويندوز)..."
+                            },
+                        );
+                        Some(Arc::clone(&app.live_hwnd))
+                    }
+                    Ok(ElevatedLaunchOutcome::UserCancelled) => {
+                        app.set_toast(
+                            ToastKind::Warning,
+                            "UAC prompt cancelled — Windows TDR registry was not modified.",
+                            "تم إلغاء طلب الصلاحيات — لم يتم تعديل سجل Windows TDR.",
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        app.set_toast(
+                            ToastKind::Error,
+                            e.clone(),
+                            format!("تعذّر تعديل سجل Windows TDR: {e}"),
+                        );
+                        None
+                    }
+                })
+            }
+            .flatten();
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            if let Some(live_hwnd) = live_opt {
+                spawn_tdr_probe(live_hwnd, proc_handle_opt, enable_10s);
+            }
+        }
+        PostWindowOp::OpenLogs(root) => {
+            let res = open_logs_folder(&root);
+            let _ = unsafe { with_app(hwnd, |app| app.finish_open_logs(res)) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        PostWindowOp::OpenUrl(url) => {
+            let res = open_url(&url);
+            let _ = unsafe { with_app(hwnd, |app| app.finish_open_url(res)) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        PostWindowOp::FetchAndOpenAmdnrRelease => {
+            let cancel_opt = unsafe {
+                with_app(hwnd, |app| {
+                    app.set_toast(
+                        ToastKind::Success,
+                        "Opening latest official AMDNR release...",
+                        "جاري فتح أحدث إصدار رسمي من AMDNR...",
+                    );
+                    Arc::clone(&app.dl_cancel)
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            let cancel = cancel_opt.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let spawned = std::thread::Builder::new()
+                .name("livingprism-rel".to_string())
+                .spawn(move || {
+                    struct StaComGuard(bool);
+                    impl Drop for StaComGuard {
+                        fn drop(&mut self) {
+                            if self.0 {
+                                unsafe { CoUninitialize() };
+                            }
+                        }
+                    }
+                    let hr = unsafe {
+                        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                    };
+                    let _com = StaComGuard(hr.is_ok());
+                    let url = fetch_latest_amdnr_release_url(&cancel);
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = open_url(&url);
+                    }
+                });
+            if spawned.is_err() {
+                let res = open_url(AMDNR_OFFICIAL_URL);
+                let _ = unsafe { with_app(hwnd, |app| app.finish_open_url(res)) };
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+        }
+        PostWindowOp::ConfirmUninstall => {
+            let snapshot = unsafe {
+                with_app(hwnd, |app| {
+                    (app.state.lang == Lang::Ar, app.state.workspace.clone())
+                })
+            };
+            if let Some((is_ar, ws)) = snapshot {
+                let cur_exe = std::env::current_exe().ok();
+                let managed_root = WorkspacePaths::default_managed_dir();
+                let shortcuts = default_shortcut_paths();
+                let plan = build_uninstall_plan(
+                    &ws,
+                    cur_exe.as_deref(),
+                    &managed_root,
+                    &shortcuts,
+                );
+                if confirm_uninstall_dialog(hwnd, is_ar, &plan) {
+                    match execute_uninstall_plan(&plan, true) {
+                        Ok(rep) => {
+                            if rep.scheduled_self_delete {
+                                let _ = unsafe { DestroyWindow(hwnd) };
+                                return;
+                            }
+                            let n = rep.removed_paths.len();
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.state.refresh_from_disk();
+                                    app.set_toast(
+                                        ToastKind::Success,
+                                        format!(
+                                            "Uninstall complete ({n} item(s) removed). Game files & Saves untouched."
+                                        ),
+                                        format!(
+                                            "اكتمل إلغاء التثبيت (إزالة {n} عنصر). ملفات اللعبة والتخزينات لم تُمس."
+                                        ),
+                                    );
+                                })
+                            };
+                            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        }
+                        Err(e) => {
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.set_toast(
+                                        ToastKind::Error,
+                                        e.clone(),
+                                        format!("فشل إلغاء التثبيت: {e}"),
+                                    )
+                                })
+                            };
+                            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                        }
+                    }
+                }
+            }
+        }
+        PostWindowOp::Minimize => {
+            stop_and_settle_anim(hwnd);
+            let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        }
+        PostWindowOp::HideForGame => {
+            stop_and_settle_anim(hwnd);
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+        PostWindowOp::Restore => {
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        PostWindowOp::Close => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        return LRESULT(0);
+    }
+
+    if msg == WM_CREATE {
+        let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        let mut initial_resize: Option<(i32, i32)> = None;
+        if let Some(cs_ref) = unsafe { cs.as_ref() } {
+            let ptr = cs_ref.lpCreateParams as *mut AppWindow;
+            let cur_dpi = unsafe { GetDpiForWindow(hwnd) };
+            if let Some(app) = unsafe { ptr.as_mut() } {
+                app.hwnd = hwnd;
+                *app.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = Some(hwnd.0 as isize);
+                if cur_dpi >= 96 && cur_dpi != app.dpi {
+                    app.dpi = cur_dpi;
+                    let scale = (cur_dpi as f32) / 96.0;
+                    initial_resize = Some((
+                        (LOGICAL_W * scale).round() as i32,
+                        (LOGICAL_H * scale).round() as i32,
+                    ));
+                }
+            }
+            unsafe { SetWindowLongPtrW(hwnd, GWL_USERDATA_IDX, ptr as isize) };
+            if let Some((rw, rh)) = initial_resize {
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        rw,
+                        rh,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIM_ID {
+                let tick_res =
+                    unsafe { with_app(hwnd, |app| app.anim.tick(Instant::now())) };
+                if let Some((alpha_opt, drop_layered, stop_timer)) = tick_res {
+                    if let Some(alpha) = alpha_opt {
+                        let _ = unsafe {
+                            SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)
+                        };
+                    }
+                    if drop_layered {
+                        clear_layered_style(hwnd);
+                    }
+                    if stop_timer {
+                        let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM_ID) };
+                    }
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            if let Some(ht) = unsafe { with_app(hwnd, |app| app.hit_test_nc(pt.x, pt.y)) } {
+                LRESULT(ht as isize)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_NCMOUSEMOVE => {
+            if let Some(needs_inv) = unsafe { with_app(hwnd, AppWindow::on_mouse_leave) }
+                && needs_inv
+            {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            if let Some(needs_inv) =
+                unsafe { with_app(hwnd, |app| app.state.apply_wheel_delta(delta)) }
+            {
+                if needs_inv {
+                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                }
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_PAINT => {
+            if wparam.0 != 0 {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                if unsafe { with_app(hwnd, |app| app.paint_to_hdc(hdc)) }.is_some() {
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            if unsafe { GetWindowLongPtrW(hwnd, GWL_USERDATA_IDX) } == 0 {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let _ = unsafe { with_app(hwnd, |app| app.paint_to_hdc(hdc)) };
+            let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+        WM_PRINTCLIENT => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            if unsafe { with_app(hwnd, |app| app.paint_to_hdc(hdc)) }.is_some() {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_SIZE => {
+            if (wparam.0 as u32) == SIZE_MINIMIZED {
+                stop_and_settle_anim(hwnd);
+            }
+            if unsafe {
+                with_app(hwnd, |app| {
+                    app.surface = None;
+                })
+            }
+            .is_some()
+            {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if unsafe {
+                with_app(hwnd, |app| {
+                    if new_dpi >= 96 {
+                        app.dpi = new_dpi;
+                        app.surface = None;
+                    }
+                })
+            }
+            .is_none()
+            {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            let suggested = lparam.0 as *const RECT;
+            if let Some(r) = unsafe { suggested.as_ref() } {
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right.saturating_sub(r.left),
+                        r.bottom.saturating_sub(r.top),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let Some((needs_track, needs_inv)) =
+                (unsafe { with_app(hwnd, |app| app.on_mouse_move(x, y)) })
+            else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            if needs_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    let _ = unsafe {
+                        with_app(hwnd, |app| {
+                            app.tracking_mouse = true;
+                        })
+                    };
+                }
+            }
+            if needs_inv {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let Some(needs_inv) = (unsafe { with_app(hwnd, AppWindow::on_mouse_leave) }) else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            if needs_inv {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hit_client = (lparam.0 & 0xFFFF) as u32 == HTCLIENT;
+            if hit_client
+                && let Some(is_hovered) =
+                    (unsafe { with_app(hwnd, |app| app.state.hovered.is_some()) })
+            {
+                let cursor_id = if is_hovered { IDC_HAND } else { IDC_ARROW };
+                if let Ok(cur) = unsafe { LoadCursorW(None, cursor_id) } {
+                    unsafe { SetCursor(Some(cur)) };
+                    return LRESULT(1);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let Some((needs_inv, op)) = (unsafe { with_app(hwnd, |app| app.on_click(x, y)) })
+            else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            if needs_inv {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            unsafe { execute_post_op(hwnd, op) };
+            LRESULT(0)
+        }
+        WM_APP_GAME_EXITED => {
+            let Some(op) = (unsafe { with_app(hwnd, AppWindow::on_game_exited) }) else {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            };
+            unsafe { execute_post_op(hwnd, op) };
+            LRESULT(0)
+        }
+        WM_APP_DL_PROGRESS => {
+            let _ = unsafe { with_app(hwnd, AppWindow::on_download_progress) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_NV_HEAP_PROBED => {
+            let mb_opt = if wparam.0 == 0 {
+                None
+            } else {
+                Some(wparam.0 as u32)
+            };
+            let notify_toast = lparam.0 != 0;
+            let _ = unsafe {
+                with_app(hwnd, |app| {
+                    app.state.nv_heap_probe_done = true;
+                    app.state.nv_shader_heap_mb = mb_opt;
+                    if notify_toast
+                        && let Some(mb) = mb_opt
+                        && mb >= 2048
+                    {
+                        app.set_toast(
+                            ToastKind::Success,
+                            format!("NVIDIA Shader Heap verified at {mb} MB."),
+                            format!("تم تأكيد ذاكرة الشيدر لـ NVIDIA على {mb} MB."),
+                        );
+                    }
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_TDR_PROBED => {
+            let requested_enable = wparam.0 != 0;
+            let _ = unsafe {
+                with_app(hwnd, |app| {
+                    app.state.tdr = probe_tdr_status();
+                    if requested_enable && app.state.tdr.is_protected() {
+                        app.set_toast(
+                            ToastKind::Success,
+                            "Windows TDR Guard set to 10s — reboot Windows to apply.",
+                            "تم ضبط حماية Windows TDR على 10 ثوانٍ — أعد تشغيل ويندوز للتفعيل.",
+                        );
+                    } else if !requested_enable
+                        && app.state.tdr.probe_ok
+                        && !app.state.tdr.is_protected()
+                    {
+                        app.set_toast(
+                            ToastKind::Success,
+                            "Windows TDR restored to default (2s) — reboot Windows to apply.",
+                            "تمت استعادة Windows TDR للافتراضي (2 ث) — أعد تشغيل ويندوز للتفعيل.",
+                        );
+                    } else {
+                        app.set_toast(
+                            ToastKind::Error,
+                            "Windows TDR registry update did not take effect — check permissions.",
+                            "لم يتم تطبيق تحديث سجل Windows TDR — تحقق من صلاحيات المسؤول.",
+                        );
+                    }
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_CACHE_STATS => {
+            let msg_gen = wparam.0;
+            let _ = unsafe {
+                with_app(hwnd, |app| {
+                    if msg_gen == app.cache_scan_gen.load(Ordering::SeqCst) {
+                        app.state.cache_stats = *app
+                            .cache_stats_shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_CACHE_PRUNED => {
+            let _ = unsafe {
+                with_app(hwnd, |app| {
+                    app.state.cache_pruning = false;
+                    let res = app
+                        .cache_prune_result
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(outcome) = res {
+                        match outcome {
+                            Ok(rep) => {
+                                // Invalidate any older in-flight pre-prune WM_APP_CACHE_STATS
+                                // before recording post-prune sizes and queuing a fresh rescan.
+                                app.cache_scan_gen.fetch_add(1, Ordering::SeqCst);
+                                app.state.cache_stats.total_bytes = rep.after_bytes;
+                                app.state.cache_stats.protected_bytes = rep.protected_bytes;
+                                app.trigger_async_cache_scan();
+                                if rep.deleted_files == 0 {
+                                    app.set_toast(
+                                        ToastKind::Success,
+                                        format!(
+                                            "Shader cache ({}) is already within cap.",
+                                            format_gb_short(rep.after_bytes)
+                                        ),
+                                        format!(
+                                            "كاش الشيدرز ({}) ضمن الحد المسموح بالفعل.",
+                                            format_gb_short(rep.after_bytes)
+                                        ),
+                                    );
+                                } else {
+                                    app.set_toast(
+                                        ToastKind::Success,
+                                        format!(
+                                            "Pruned {} old cache file(s), freed {} (now {}).",
+                                            rep.deleted_files,
+                                            format_gb_short(rep.freed_bytes),
+                                            format_gb_short(rep.after_bytes)
+                                        ),
+                                        format!(
+                                            "تم حذف {} ملف كاش قديم وتوفير {} (الحجم الآن {}).",
+                                            rep.deleted_files,
+                                            format_gb_short(rep.freed_bytes),
+                                            format_gb_short(rep.after_bytes)
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                app.set_toast(
+                                    ToastKind::Error,
+                                    e.clone(),
+                                    format!("تعذّر تنظيف كاش الشيدرز: {e}"),
+                                );
+                            }
+                        }
+                    }
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let had_timer = unsafe {
+                with_app(hwnd, |app| {
+                    app.dl_cancel.store(true, Ordering::Release);
+                    *app.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let t = app.anim.timer_active;
+                    app.anim.timer_active = false;
+                    t
+                })
+            }
+            .unwrap_or(false);
+            if had_timer {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_ANIM_ID) };
+            }
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_USERDATA_IDX, 0);
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWL_USERDATA_IDX, 0) };
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_p1_1_cache_pruning_gates_play_uninstall_and_cache_controls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_prune_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let mut st = UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Play, false);
+        st.health.has_engine = true;
+        st.health.game_dir_valid = true;
+        st.game_running = false;
+        st.cache_pruning = false;
+
+        let play_enabled = |s: &UiState| {
+            s.hit_boxes()
+                .into_iter()
+                .find(|b| b.id == ControlId::BtnPlay)
+                .map(|b| b.enabled)
+                .unwrap_or(false)
+        };
+        assert!(play_enabled(&st), "BtnPlay must be enabled when idle and ready");
+        st.cache_pruning = true;
+        assert!(!play_enabled(&st), "BtnPlay must be disabled while cache_pruning is active");
+
+        st.active_tab = ActiveTab::Runtime;
+        st.specs.gpu.vendor = GpuVendor::Amd;
+        let find_enabled = |s: &UiState, id: ControlId| {
+            s.hit_boxes()
+                .into_iter()
+                .find(|b| b.id == id)
+                .map(|b| b.enabled)
+                .unwrap_or(false)
+        };
+        assert!(!find_enabled(&st, ControlId::BtnUninstall), "BtnUninstall must be disabled while cache_pruning");
+        assert!(!find_enabled(&st, ControlId::BtnImportAmdnr), "BtnImportAmdnr must be disabled while cache_pruning");
+        assert!(!find_enabled(&st, ControlId::BtnCacheCapOff));
+        assert!(!find_enabled(&st, ControlId::BtnCacheCap10));
+        assert!(!find_enabled(&st, ControlId::BtnPruneCacheNow));
+
+        st.cache_pruning = false;
+        assert!(find_enabled(&st, ControlId::BtnUninstall), "BtnUninstall must re-enable once pruning finishes");
+        assert!(find_enabled(&st, ControlId::BtnImportAmdnr), "BtnImportAmdnr must re-enable once pruning finishes");
+        assert!(find_enabled(&st, ControlId::BtnCacheCap10));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

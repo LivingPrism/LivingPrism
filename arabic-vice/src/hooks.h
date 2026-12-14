@@ -1,0 +1,68 @@
+#pragma once
+// ArabicVice - Pre-Boot PE Locator, Fail-Closed PIC Trampolines & GTA VI 1.0.2.1 Detours
+#include <windows.h>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "config.h"
+#include "scaleform_font.h"
+#include "text_pack.h"
+
+namespace av::hooks {
+
+// Logger callback signature wired by dllmain.cpp.
+using LogFn = void(*)(const char* fmt, ...);
+
+// Readability check advancing by VirtualQuery region size (never page-by-page).
+bool readablePtr(const void* ptr, size_t len) noexcept;
+
+// Checks PE DOS/NT headers (SEH-guarded, 64-bit magic, SizeOfImage=0x0B06D000, TS=0x6AF783D4)
+// and verifies .text at CTextDatabase::FindEntry is committed and readable.
+bool matchGamePe1021(const uint8_t* base) noexcept;
+
+// Locates GTA VI 1.0.2.1 image via K32EnumProcessModules (zero psapi.dll import) + optional VirtualQuery fallback.
+uint8_t* locateGameBase1021(std::wstring* outModuleName = nullptr,
+                            bool allowVirtualQueryFallback = true) noexcept;
+
+// Lock-free subtitle ring buffer capacity (raised to 2048 in v0.5.0 so long shaped Arabic lines never truncate).
+inline constexpr size_t kSubRingCap = 2048;
+
+// Binary-verified GTA VI 1.0.2.1 TextDB_ResolveSubstitution @ game+0x037582F0:
+//   void __fastcall TextDB_ResolveSubstitution(uint32_t* outResolvedHash,
+//                                              uint32_t  labelHash,
+//                                              const uint32_t* condMaskPtr);
+using ResolveSubstitutionFn = void (__fastcall*)(uint32_t* outResolvedHash,
+                                                 uint32_t  labelHash,
+                                                 const uint32_t* condMaskPtr);
+
+// Verified 1.0.2.1 expected PIC prologues (exposed for offline/unit verification).
+extern const uint8_t kPrologueFindEntry[16];
+extern const uint8_t kPrologueResolveSubstitution[16];
+extern const uint8_t kPrologueSubtitleCtor[15];
+extern const uint8_t kPrologueScaleformLoadFont[18];
+extern const uint8_t kPrologueFontLibFindFont[16];
+
+// Resolves labelHash via platform:/data/substitutions.zmt when exactHash == 0, checks pack for
+// the substituted resolvedHash FIRST, and falls back to direct labelHash only on miss.
+// Hot-path safe: O(1), zero heap allocations, SEH-guarded against invalid pointers.
+const SyntheticTextEntry* lookupLabelWithSubstitution(
+    const TextPack& pack,
+    uint32_t labelHash,
+    uint8_t exactHash,
+    ResolveSubstitutionFn resolveFn,
+    const uint32_t* condMaskPtr,
+    uint32_t* outResolvedHash = nullptr) noexcept;
+
+// Installs active hooks according to Config against verified gameBase.
+// Returns count of successfully installed hooks.
+int installAll(uint8_t* gameBase, const Config& cfg, const TextPack* pack,
+               AsyncHarvester* harvester, LogFn logFn,
+               sf::ArabicFontBankCache* fontBankCache = nullptr,
+               const wchar_t* dumpAllOutPath = nullptr,
+               const wchar_t* dumpCompleteOutPath = nullptr);
+
+// Loader-lock-safe shutdown: disables detours wait-free and drains brief in-flight count.
+void shutdownAll(bool fromDllDetach);
+
+}  // namespace av::hooks

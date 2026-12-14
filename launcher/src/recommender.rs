@@ -1,0 +1,1136 @@
+//! Deterministic, benchmark-backed Smart Recommended Settings engine.
+//!
+//! Zero quality-degrading auto-FPS overrides, zero DXGI spoofing on AMD,
+//! and clear Arabic + English explanations for every hardware choice.
+
+use std::path::{Path, PathBuf};
+
+use crate::amdnr::{AmdnrMode, AmdnrStatus, patch_plan_for_mode};
+use crate::config::{
+    ConfigError, WorkspacePaths, atomic_write_bytes, backup_configs, is_valid_upscaler_sharpening,
+    patch_ini_text, patch_user_ps1, read_config_text, read_config_text_or_empty_if_missing,
+    read_ini_value, resolve_settings_ini_path, sanitize_upscaler_sharpening,
+};
+use crate::hardware::{GpuArch, GpuVendor, SystemSpecs};
+
+/// Exact 8 display resolutions supported by `settings.ini` (`larp`).
+const SUPPORTED_RESOLUTIONS: [(u32, u32, &str); 8] = [
+    (3840, 2160, "3840x2160"),
+    (5120, 1440, "5120x1440"),
+    (3440, 1440, "3440x1440"),
+    (3840, 1200, "3840x1200"),
+    (2560, 1440, "2560x1440"),
+    (1920, 1080, "1920x1080"),
+    (1664, 936, "1664x936"),
+    (1280, 720, "1280x720"),
+];
+
+/// Snap any monitor `(width, height)` to a valid `settings.ini` resolution enum value.
+/// Returns an exact match when present, otherwise the largest supported mode fitting within
+/// `(w, h)` (e.g. `2560x1600 -> 2560x1440`, `1920x1200 -> 1920x1080`, `1280x800 -> 1280x720`),
+/// or `"default"` if smaller than `1280x720`.
+pub fn snap_supported_resolution(w: u32, h: u32) -> &'static str {
+    if let Some(&(_, _, label)) = SUPPORTED_RESOLUTIONS
+        .iter()
+        .find(|&&(sw, sh, _)| sw == w && sh == h)
+    {
+        return label;
+    }
+    SUPPORTED_RESOLUTIONS
+        .iter()
+        .filter(|&&(sw, sh, _)| sw <= w && sh <= h)
+        .max_by_key(|&&(sw, sh, _)| u64::from(sw) * u64::from(sh))
+        .map(|&(_, _, label)| label)
+        .unwrap_or("default")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    MaxFps,
+    Balanced,
+    UltraRr,
+}
+
+impl Preset {
+    pub fn title_en(self) -> &'static str {
+        match self {
+            Self::MaxFps => "Max FPS",
+            Self::Balanced => "Balanced ★",
+            Self::UltraRr => "Ultra + RR",
+        }
+    }
+
+    pub fn sub_en(self) -> &'static str {
+        match self {
+            Self::MaxFps => "Peak Base FPS",
+            Self::Balanced => "Recommended",
+            Self::UltraRr => "Ray Recon",
+        }
+    }
+
+    pub fn title_ar(self) -> &'static str {
+        match self {
+            Self::MaxFps => "أقصى إطارات",
+            Self::Balanced => "متوازن ★",
+            Self::UltraRr => "ألترا + RR",
+        }
+    }
+
+    pub fn sub_ar(self) -> &'static str {
+        match self {
+            Self::MaxFps => "أعلى FPS أساسي",
+            Self::Balanced => "موصى به",
+            Self::UltraRr => "تتبع + تنقية",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleProfile {
+    SeriesX,
+    SeriesS,
+}
+
+impl ConsoleProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SeriesX => "Series X",
+            Self::SeriesS => "Series S",
+        }
+    }
+
+    pub fn script_name(self) -> &'static str {
+        match self {
+            Self::SeriesX => "series-x.cmd",
+            Self::SeriesS => "series-s.cmd",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recommendation {
+    pub preset: Preset,
+    pub console_profile: ConsoleProfile,
+    pub verified_profile_en: Option<String>,
+    pub verified_profile_ar: Option<String>,
+    pub settings_ini: Vec<(String, String, String)>,
+    pub user_ps1_vars: Vec<(String, String)>,
+    pub optiscaler_ini: Vec<(String, String, String)>,
+    pub amdnr_mode: Option<AmdnrMode>,
+    pub reasons_en: Vec<String>,
+    pub reasons_ar: Vec<String>,
+    pub warnings_en: Vec<String>,
+    pub warnings_ar: Vec<String>,
+}
+
+/// Detect exact hardware-verified signature badges (e.g. `RX 9070 XT · 9800X3D`,
+/// `RDNA 4 16GB · X3D`, `RTX 5070 Ti / 5080 / 5090`, `RTX 4070 Ti / 4080 / 4090`, `Handheld`).
+pub fn detect_verified_profile(specs: &SystemSpecs) -> (Option<String>, Option<String>, bool) {
+    let gpu_up = specs.gpu.name.to_ascii_uppercase();
+    let cpu_up = specs.cpu.brand.to_ascii_uppercase();
+
+    // Exact flagship AMD signature: RX 9070 XT + Ryzen 7 9800X3D (or RDNA 4 >= 14 GB + X3D).
+    if specs.gpu.vendor == GpuVendor::Amd
+        && specs.gpu.arch == GpuArch::Rdna4
+        && specs.gpu.vram_mb >= 14_000
+        && specs.cpu.is_x3d
+    {
+        if gpu_up.contains("9070") && cpu_up.contains("9800X3D") {
+            return (
+                Some("Verified Profile: RX 9070 XT · 9800X3D".to_string()),
+                Some("ملف موثّق: RX 9070 XT · 9800X3D".to_string()),
+                true,
+            );
+        }
+        return (
+            Some("Verified Profile: RDNA 4 16GB · X3D".to_string()),
+            Some("ملف موثّق: RDNA 4 16GB · X3D".to_string()),
+            true,
+        );
+    }
+
+    if specs.gpu.vendor == GpuVendor::Nvidia && specs.gpu.arch == GpuArch::Blackwell {
+        let model = if gpu_up.contains("5090") {
+            "RTX 5090"
+        } else if gpu_up.contains("5080") {
+            "RTX 5080"
+        } else if gpu_up.contains("5070 TI") {
+            "RTX 5070 Ti"
+        } else if gpu_up.contains("5070") {
+            "RTX 5070"
+        } else if gpu_up.contains("5060 TI") {
+            "RTX 5060 Ti"
+        } else if gpu_up.contains("5060") {
+            "RTX 5060"
+        } else {
+            "RTX 50 Series"
+        };
+        return (
+            Some(format!("Verified Profile: {model}")),
+            Some(format!("ملف موثّق: {model}")),
+            false,
+        );
+    }
+
+    if specs.gpu.vendor == GpuVendor::Nvidia && specs.gpu.arch == GpuArch::Ada {
+        let model = if gpu_up.contains("4090") {
+            "RTX 4090"
+        } else if gpu_up.contains("4080 SUPER") {
+            "RTX 4080 SUPER"
+        } else if gpu_up.contains("4080") {
+            "RTX 4080"
+        } else if gpu_up.contains("4070 TI SUPER") {
+            "RTX 4070 Ti SUPER"
+        } else if gpu_up.contains("4070 TI") {
+            "RTX 4070 Ti"
+        } else if gpu_up.contains("4070 SUPER") {
+            "RTX 4070 SUPER"
+        } else if gpu_up.contains("4070") {
+            "RTX 4070"
+        } else if gpu_up.contains("4060 TI") {
+            "RTX 4060 Ti"
+        } else if gpu_up.contains("4060") {
+            "RTX 4060"
+        } else {
+            "RTX 40 Series"
+        };
+        return (
+            Some(format!("Verified Profile: {model}")),
+            Some(format!("ملف موثّق: {model}")),
+            false,
+        );
+    }
+
+    if specs.gpu.vendor == GpuVendor::Nvidia && specs.gpu.arch == GpuArch::Ampere {
+        let model = if gpu_up.contains("3090 TI") {
+            "RTX 3090 Ti"
+        } else if gpu_up.contains("3090") {
+            "RTX 3090"
+        } else if gpu_up.contains("3080 TI") {
+            "RTX 3080 Ti"
+        } else if gpu_up.contains("3080") {
+            "RTX 3080"
+        } else if gpu_up.contains("3070 TI") {
+            "RTX 3070 Ti"
+        } else if gpu_up.contains("3070") {
+            "RTX 3070"
+        } else if gpu_up.contains("3060 TI") {
+            "RTX 3060 Ti"
+        } else if gpu_up.contains("3060") {
+            "RTX 3060"
+        } else if gpu_up.contains("3050") {
+            "RTX 3050"
+        } else {
+            "RTX 30 Series"
+        };
+        return (
+            Some(format!("Verified Profile: {model}")),
+            Some(format!("ملف موثّق: {model}")),
+            false,
+        );
+    }
+
+    if specs.gpu.vendor == GpuVendor::Nvidia && specs.gpu.arch == GpuArch::Turing {
+        let model = if gpu_up.contains("2080 TI") {
+            "RTX 2080 Ti"
+        } else if gpu_up.contains("2080 SUPER") {
+            "RTX 2080 SUPER"
+        } else if gpu_up.contains("2080") {
+            "RTX 2080"
+        } else if gpu_up.contains("2070 SUPER") {
+            "RTX 2070 SUPER"
+        } else if gpu_up.contains("2070") {
+            "RTX 2070"
+        } else if gpu_up.contains("2060 SUPER") {
+            "RTX 2060 SUPER"
+        } else if gpu_up.contains("2060") {
+            "RTX 2060"
+        } else {
+            "RTX 20 Series"
+        };
+        return (
+            Some(format!("Verified Profile: {model}")),
+            Some(format!("ملف موثّق: {model}")),
+            false,
+        );
+    }
+
+    if specs.gpu.arch == GpuArch::Rdna3 && specs.gpu.vram_mb >= 12_000 {
+        return (
+            Some("Verified Profile: RDNA 3 Desktop".to_string()),
+            Some("ملف موثّق: RDNA 3".to_string()),
+            false,
+        );
+    }
+
+    if specs.gpu.arch.is_handheld_apu() {
+        return (
+            Some("Verified Profile: RDNA 3.5 Handheld".to_string()),
+            Some("ملف موثّق: جهاز محمول RDNA 3.5".to_string()),
+            false,
+        );
+    }
+
+    (None, None, false)
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyReport {
+    pub backup_dir: PathBuf,
+    pub updated_files: Vec<PathBuf>,
+}
+
+/// Compute-midrange NVIDIA GPUs that benefit from the leaner `Series S` internal RT/UMA budget
+/// (`7,776 MiB`) and 1080p resolution cap for locked 60 FPS without Frame Generation —
+/// including `RTX 3060 12 GB` (which otherwise has > 10 GB VRAM but midrange compute throughput).
+fn is_midrange_series_s_nvidia(gpu_up: &str) -> bool {
+    gpu_up.contains("3050")
+        || gpu_up.contains("3060")
+        || gpu_up.contains("2060")
+        || gpu_up.contains("2070")
+        || gpu_up.contains("4050")
+        || gpu_up.contains("5050")
+}
+
+/// Entry/60-class Ada/Blackwell GPUs (`4050`/`4060`/`5050`/`5060`) where forced Frame Gen or
+/// flagship RT High defaults should not be auto-enabled.
+fn is_entry_60_ada_blackwell(gpu_up: &str) -> bool {
+    gpu_up.contains("4050")
+        || gpu_up.contains("4060")
+        || gpu_up.contains("5050")
+        || gpu_up.contains("5060")
+}
+
+/// Optimal `LARP_DLSS_PRESET` by NVIDIA generation, SKU, and preset:
+/// - Turing (`RTX 20`): `"E"` on `MaxFps` or `2060`/`2070`; `"K"` on `2080`/`2080 Ti` (`Balanced`/`UltraRr`).
+/// - Ampere (`RTX 30`): `"E"` on `MaxFps` for `3050`/`3060`; `"K"` everywhere else (avoids FP8-emulated `M` penalty).
+/// - Ada (`RTX 40`): `"K"` on `4050`/`4060`/`4060 Ti` or `MaxFps`; `"M"` on `4070+` (`Balanced`/`UltraRr`).
+/// - Blackwell (`RTX 50`): `"K"` on `MaxFps`; `"M"` on `Balanced`/`UltraRr`.
+fn nvidia_dlss_preset(arch: GpuArch, gpu_up: &str, preset: Preset) -> Option<&'static str> {
+    match arch {
+        GpuArch::Turing => {
+            if preset == Preset::MaxFps || gpu_up.contains("2060") || gpu_up.contains("2070") {
+                Some("E")
+            } else {
+                Some("K")
+            }
+        }
+        GpuArch::Ampere => {
+            if preset == Preset::MaxFps && (gpu_up.contains("3050") || gpu_up.contains("3060")) {
+                Some("E")
+            } else {
+                Some("K")
+            }
+        }
+        GpuArch::Ada => {
+            if preset == Preset::MaxFps || is_entry_60_ada_blackwell(gpu_up) {
+                Some("K")
+            } else {
+                Some("M")
+            }
+        }
+        GpuArch::Blackwell => {
+            if preset == Preset::MaxFps {
+                Some("K")
+            } else {
+                Some("M")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compute tailored settings and bilingual explanations for the detected hardware & preset.
+pub fn recommend(
+    specs: &SystemSpecs,
+    preset: Preset,
+    amdnr: &AmdnrStatus,
+) -> Recommendation {
+    let vram_mb = specs.gpu.vram_mb;
+    let ram_mb = specs.ram_total_mb;
+    let hz = specs.display.refresh_hz;
+    let gpu_up = specs.gpu.name.to_ascii_uppercase();
+    let (verified_profile_en, verified_profile_ar, is_verified_rdna4_x3d) =
+        detect_verified_profile(specs);
+
+    let is_nvidia_midrange =
+        specs.gpu.vendor == GpuVendor::Nvidia && is_midrange_series_s_nvidia(&gpu_up);
+
+    // 10 GiB or less (e.g. 8 GB / 10 GB cards), handheld APUs, and compute-midrange NVIDIA
+    // GPUs (including RTX 3060 12 GB / 3050 / 2060 / 2070 / 4050 / 5050) use Series S.
+    let console_profile = if (vram_mb > 0 && vram_mb <= 10_240)
+        || specs.gpu.arch.is_handheld_apu()
+        || is_nvidia_midrange
+    {
+        ConsoleProfile::SeriesS
+    } else {
+        ConsoleProfile::SeriesX
+    };
+
+    // Cap auto-recommended resolution to prevent 4K TV VRAM starvation on <=8 GB, midrange NVIDIA,
+    // and 10-12 GB cards (gating 10-12 GB by total pixel count > 5.5 MP so native ultrawides
+    // 3440x1440 & 3840x1200 stay intact while 4K 3840x2160 & 5120x1440 cap cleanly to 2560x1440).
+    let disp_px = u64::from(specs.display.width) * u64::from(specs.display.height);
+    let (eff_w, eff_h) = if (vram_mb > 0 && vram_mb <= 8_192) || is_nvidia_midrange {
+        (specs.display.width.min(1920), specs.display.height.min(1080))
+    } else if vram_mb > 8_192 && vram_mb <= 12_800 && disp_px > 5_500_000 {
+        (specs.display.width.min(2560), specs.display.height.min(1440))
+    } else {
+        (specs.display.width, specs.display.height)
+    };
+    let resolution = snap_supported_resolution(eff_w, eff_h);
+    let target_fps = match (preset, hz) {
+        (Preset::MaxFps, h) if h >= 240 => "240",
+        (_, h) if h >= 120 => "120",
+        _ => "60",
+    };
+
+    let staging_mb = if ram_mb >= 31_000 { "64" } else { "32" };
+    // Valid larp `texture_detail` enum values: "full", "1 level down", "2 levels down".
+    let texture_detail = if vram_mb > 0 && vram_mb <= 6_500 {
+        "2 levels down"
+    } else if vram_mb > 0 && vram_mb <= 8_192 {
+        "1 level down"
+    } else {
+        "full"
+    };
+
+    let mut settings: Vec<(String, String, String)> = vec![
+        s("picture", "resolution", resolution),
+        s("picture", "frame_rate", target_fps),
+        s("picture", "texture_detail", texture_detail),
+        s("picture", "frame_generation", "off"),
+        s("picture", "motion_blur", "off"),
+        s("picture", "film_grain", "off"),
+        s("picture", "lens_flares", "off"),
+    ];
+
+    let mut ps1: Vec<(String, String)> = Vec::new();
+    let mut opti: Vec<(String, String, String)> = Vec::new();
+    let mut amdnr_mode: Option<AmdnrMode> = None;
+    let mut reasons_en: Vec<String> = Vec::new();
+    let mut reasons_ar: Vec<String> = Vec::new();
+    let mut warnings_en: Vec<String> = Vec::new();
+    let mut warnings_ar: Vec<String> = Vec::new();
+
+    // Unsupported GPU warnings first.
+    if !specs.gpu.arch.is_supported() {
+        match specs.gpu.arch {
+            GpuArch::Rdna1Unsupported => {
+                warnings_en.push(
+                    "RDNA 1 (RX 5000) lacks hardware DXR 1.1 ray tracing required by this engine."
+                        .into(),
+                );
+                warnings_ar.push(
+                    "بطاقة RDNA 1 (RX 5000) تفتقر لتتبع الأشعة العتادي DXR 1.1 المطلوب للمحرك."
+                        .into(),
+                );
+            }
+            GpuArch::NvidiaOlderUnsupported => {
+                warnings_en.push(
+                    "Pre-RTX NVIDIA GPU (GTX 10 / GTX 16) lacks hardware DXR 1.1 + Mesh Shaders required by this engine (exit 78); RTX 20 series or newer is required."
+                        .into(),
+                );
+                warnings_ar.push(
+                    "بطاقة NVIDIA الأقدم من RTX (GTX 10 / GTX 16) تفتقر لتتبع الأشعة DXR 1.1 و Mesh Shaders المطلوبة للمحرك (exit 78)؛ يلزم RTX 20 أو أحدث."
+                        .into(),
+                );
+            }
+            _ => {
+                warnings_en.push(
+                    "This GPU architecture is below minimum DXR 1.1 hardware requirements.".into(),
+                );
+                warnings_ar.push(
+                    "معمارية هذه البطاقة أقل من متطلبات تتبع الأشعة العتادي DXR 1.1.".into(),
+                );
+            }
+        }
+    }
+
+    if specs.disk.low_space_warning {
+        warnings_en.push(format!(
+            "Low disk space ({:.1} GB free): keep >= 10 GB free for DirectStorage & shader cache.",
+            specs.disk.free_mb as f64 / 1024.0
+        ));
+        warnings_ar.push(format!(
+            "مساحة القرص منخفضة ({:.1} GB متاحة): يُنصح بإبقاء 10 GB على الأقل لـ DirectStorage والكاش.",
+            specs.disk.free_mb as f64 / 1024.0
+        ));
+    }
+
+    match specs.gpu.vendor {
+        GpuVendor::Amd => {
+            let vram_gb = (vram_mb + 512) / 1024;
+            // Match engine `cardmem::SHARE_UNDER` (12 GiB DXGI budget) + handheld UMA rule:
+            // handheld UMA APUs and `<= 12 GB` (`< 14_000 MiB`) discrete AMD GPUs keep
+            // `LARP_PACK_COPIES=1` for VRAM copy-packing, while `>= 16 GB` discrete AMD GPUs
+            // (RX 9070 / 9070 XT / 7900 XT/XTX / 6800+) and unknown `vram_mb == 0` probes use
+            // `0` to avoid 256 KiB slab overhead and live FSR/FG switch faults.
+            let pack_copies =
+                if specs.gpu.arch.is_handheld_apu() || (vram_mb > 0 && vram_mb < 14_000) {
+                    "1"
+                } else {
+                    "0"
+                };
+
+            // Mandatory AMD stability & VRAM locks (zero quality/FPS loss, prevents 45-min collapse).
+            ps1.push(kv("LARP_PACK_COPIES", pack_copies));
+            ps1.push(kv("LARP_ALIAS_SHARE", "1"));
+            ps1.push(kv("LARP_AUTO_FPS", "0"));
+            ps1.push(kv("LARP_MFG_UNLOCKER", "0"));
+            ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
+            ps1.push(kv("LARP_KEPT_MIPS_MB", "256"));
+            ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
+            ps1.push(kv("LARP_PROMPTS", "auto"));
+            ps1.push(kv("LARP_DS_TRIGGERS", "1"));
+
+            // HARD SAFETY INVARIANT: NEVER spoof DXGI on AMD.
+            opti.push(s("Spoofing", "Dxgi", "false"));
+
+            settings.push(s("picture", "reflex", "off"));
+            settings.push(s("picture", "antilag2", "on"));
+
+            let is_high_tier =
+                matches!(specs.gpu.arch, GpuArch::Rdna4 | GpuArch::Rdna3) && vram_mb >= 14_000;
+            let is_small_vram = console_profile == ConsoleProfile::SeriesS;
+
+            if amdnr.has_mochi_dll_only {
+                warnings_en.push(
+                    "Mochi files incomplete — re-import full AMDNR folder (missing dlssnr-amd\\)."
+                        .into(),
+                );
+                warnings_ar.push(
+                    "ملفات Mochi ناقصة — أعد استيراد مجلد AMDNR الكامل (مجلد dlssnr-amd\\ مفقود)."
+                        .into(),
+                );
+            }
+            if amdnr.has_dani_partial {
+                warnings_en.push(
+                    "Dani-RR 0.9 files incomplete — re-import full AMDNR folder (missing neuralhub_host.dll or nvngx_dlssd.dll)."
+                        .into(),
+                );
+                warnings_ar.push(
+                    "ملفات Dani-RR 0.9 ناقصة — أعد استيراد مجلد AMDNR الكامل (ينقص neuralhub_host.dll أو nvngx_dlssd.dll)."
+                        .into(),
+                );
+            }
+
+            match preset {
+                Preset::MaxFps => {
+                    let mode = if is_small_vram { "performance" } else { "balanced" };
+                    settings.push(s("picture", "upscaler", "fsr"));
+                    settings.push(s("picture", "upscaler_mode", mode));
+                    settings.push(s("picture", "ray_reconstruction", "off"));
+                    push_quality_tier(&mut settings, Preset::MaxFps);
+                    amdnr_mode = Some(AmdnrMode::StandardFsrMochi);
+
+                    reasons_en.push(format!(
+                        "{} ({vram_gb} GB): FSR {mode} + VRS ON maximizes native FPS with clean edges.",
+                        specs.gpu.arch.badge_label()
+                    ));
+                    reasons_ar.push(format!(
+                        "بطاقة {} ({vram_gb} GB): وضع FSR {mode} مع VRS يعطي أعلى إطارات أساسية بدون تشويش.",
+                        specs.gpu.arch.badge_label()
+                    ));
+                }
+                Preset::Balanced => {
+                    let mode = if specs.gpu.arch == GpuArch::Rdna4 && vram_mb >= 14_000 {
+                        "ultra quality"
+                    } else if is_small_vram {
+                        "balanced"
+                    } else {
+                        "quality"
+                    };
+                    settings.push(s("picture", "upscaler", "fsr"));
+                    settings.push(s("picture", "upscaler_mode", mode));
+                    settings.push(s("picture", "ray_reconstruction", "off"));
+                    if is_verified_rdna4_x3d {
+                        push_verified_rdna4_x3d_quality(&mut settings);
+                    } else {
+                        push_quality_tier(&mut settings, Preset::Balanced);
+                    }
+                    amdnr_mode = Some(AmdnrMode::StandardFsrMochi);
+
+                    reasons_en.push(format!(
+                        "{} ({vram_gb} GB): Native FSR {mode} + Anti-Lag 2 for crisp image & flat frametimes.",
+                        specs.gpu.arch.badge_label()
+                    ));
+                    reasons_ar.push(format!(
+                        "بطاقة {} ({vram_gb} GB): وضع FSR {mode} الأصلي مع Anti-Lag 2 لحدة ممتازة وثبات الفريم تايم.",
+                        specs.gpu.arch.badge_label()
+                    ));
+                }
+                Preset::UltraRr => {
+                    let mode = if is_small_vram { "balanced" } else { "quality" };
+                    if amdnr.is_installed() && amdnr.has_any_rr_backend() {
+                        let chosen_rr = if amdnr.has_fsr_rr {
+                            AmdnrMode::FsrRayRegen
+                        } else {
+                            AmdnrMode::DaniRr
+                        };
+                        let plan = patch_plan_for_mode(chosen_rr);
+                        for (sec, k, v) in plan.settings_ini {
+                            settings.push(s(sec, k, v));
+                        }
+                        opti.clear();
+                        for (sec, k, v) in plan.optiscaler_ini {
+                            opti.push(s(sec, k, v));
+                        }
+                        settings.push(s("picture", "upscaler_mode", mode));
+                        push_quality_tier(&mut settings, Preset::UltraRr);
+                        amdnr_mode = Some(chosen_rr);
+
+                        reasons_en.push(format!(
+                            "{}: {} via official AMDNR with [Spoofing] Dxgi = false locked.",
+                            specs.gpu.arch.badge_label(),
+                            chosen_rr.label_en()
+                        ));
+                        reasons_ar.push(format!(
+                            "بطاقة {}: تفعيل {} عبر AMDNR الرسمي مع قفل Dxgi=false للحماية.",
+                            specs.gpu.arch.badge_label(),
+                            chosen_rr.label_ar()
+                        ));
+                    } else {
+                        // Stock AMD without AMDNR RR backend: NEVER emit `upscaler = dlss`!
+                        settings.push(s("picture", "upscaler", "fsr"));
+                        settings.push(s("picture", "upscaler_mode", mode));
+                        settings.push(s("picture", "ray_reconstruction", "off"));
+                        push_quality_tier(&mut settings, Preset::UltraRr);
+                        amdnr_mode = Some(AmdnrMode::StandardFsrMochi);
+                        warnings_en.push(
+                            "Install official AMDNR (FSR-RR 1.2.1 / Dani-RR) to enable Ray Reconstruction on AMD."
+                                .into(),
+                        );
+                        warnings_ar.push(
+                            "ثبّت AMDNR الرسمي (FSR-RR 1.2.1 أو Dani-RR) لتفعيل Ray Reconstruction على بطاقات AMD."
+                                .into(),
+                        );
+                        reasons_en.push(format!(
+                            "{} ({vram_gb} GB): Native FSR {mode} + Ultra lighting (install AMDNR for RR).",
+                            specs.gpu.arch.badge_label()
+                        ));
+                        reasons_ar.push(format!(
+                            "بطاقة {} ({vram_gb} GB): وضع FSR {mode} مع إضاءة عالية (ثبّت AMDNR لتفعيل RR).",
+                            specs.gpu.arch.badge_label()
+                        ));
+                    }
+                }
+            }
+
+            if pack_copies == "1" {
+                reasons_en.push(
+                    "AMD VRAM locks ON: PACK_COPIES=1 + ALIAS_SHARE=1 (<=12 GB / handheld UMA) save ~2.3 GB & prevent late-session drops."
+                        .into(),
+                );
+                reasons_ar.push(
+                    "حماية ذاكرة AMD: تفعيل PACK_COPIES=1 و ALIAS_SHARE=1 (12 GB فأقل / محمول UMA) يوفّر ~2.3 GB ويمنع هبوط الأداء."
+                        .into(),
+                );
+            } else {
+                reasons_en.push(
+                    "AMD VRAM locks ON: ALIAS_SHARE=1 + PACK_COPIES=0 (>=16 GB discrete) prevent 256 KiB slab faults on live FSR/FG switches."
+                        .into(),
+                );
+                reasons_ar.push(
+                    "حماية ذاكرة AMD: تفعيل ALIAS_SHARE=1 مع PACK_COPIES=0 (16 GB+ منفصلة) يمنع أخطاء تبديل FSR/FG المباشر."
+                        .into(),
+                );
+            }
+            if is_high_tier {
+                reasons_en.push(
+                    "AUTO_FPS=0 + MFG_UNLOCKER=0: zero forced LOD/grass downgrade, pure native fidelity."
+                        .into(),
+                );
+                reasons_ar.push(
+                    "ثبات الجودة: إيقاف AUTO_FPS=0 و MFG_UNLOCKER=0 يمنع أي تخفيض تلقائي للتفاصيل."
+                        .into(),
+                );
+            }
+        }
+
+        GpuVendor::Nvidia => {
+            let is_small_vram = console_profile == ConsoleProfile::SeriesS;
+            let nvidia_supported = specs.gpu.arch.is_supported();
+            let kept_mips_mb = if vram_mb > 0 && vram_mb <= 10_240 {
+                "128"
+            } else {
+                "256"
+            };
+            ps1.push(kv("LARP_AUTO_FPS", "0"));
+            ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
+            ps1.push(kv("LARP_KEPT_MIPS_MB", kept_mips_mb));
+            ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
+            ps1.push(kv("LARP_PROMPTS", "auto"));
+            ps1.push(kv("LARP_DS_TRIGGERS", "1"));
+            if nvidia_supported {
+                if let Some(dlss_preset) = nvidia_dlss_preset(specs.gpu.arch, &gpu_up, preset) {
+                    ps1.push(kv("LARP_DLSS_PRESET", dlss_preset));
+                }
+                ps1.push(kv("LARP_HOST_FLOAT", "1"));
+                ps1.push(kv("LARP_CVV", "1"));
+            }
+
+            // DLSS FG is RTX 40/50 (Ada/Blackwell) only; RTX 30/20 use FSR FG cleanly when opted in.
+            let frame_generator = match specs.gpu.arch {
+                GpuArch::Blackwell | GpuArch::Ada => "dlss",
+                _ => "fsr",
+            };
+            // Auto-enable hardware DLSS Frame Gen in Balanced ONLY on RTX 4070+ (>=12 GB Ada)
+            // and RTX 5070+ (>=12 GB Blackwell); NEVER force FG on <=8 GB, 60-class, Turing, or Ampere!
+            let has_12gb_plus = vram_mb == 0 || vram_mb >= 11_800;
+            let balanced_fg = if has_12gb_plus && !is_entry_60_ada_blackwell(&gpu_up) {
+                match specs.gpu.arch {
+                    GpuArch::Blackwell => {
+                        if hz >= 120 {
+                            "3x"
+                        } else {
+                            "2x"
+                        }
+                    }
+                    GpuArch::Ada => "2x",
+                    _ => "off",
+                }
+            } else {
+                "off"
+            };
+            let fg_value = match preset {
+                Preset::Balanced => balanced_fg,
+                Preset::MaxFps | Preset::UltraRr => "off",
+            };
+            let is_flagship_nvidia = matches!(specs.gpu.arch, GpuArch::Blackwell | GpuArch::Ada)
+                && vram_mb >= 15_000
+                && !is_entry_60_ada_blackwell(&gpu_up);
+
+            // HARD TUNING INVARIANT: ALWAYS `reflex = on` (NEVER `boost` — real RTX 5070 Ti log
+            // proved `boost` triggers 12-17 ms sleeps and lowers FPS!).
+            // Unsupported pre-RTX GTX cards use `fsr` instead of `dlss`.
+            let upscaler_val = if nvidia_supported { "dlss" } else { "fsr" };
+            let upscaler_tag = if nvidia_supported { "DLSS" } else { "FSR" };
+            upsert_setting(&mut settings, "picture", "upscaler", upscaler_val);
+            upsert_setting(&mut settings, "picture", "reflex", "on");
+            upsert_setting(&mut settings, "picture", "antilag2", "off");
+            upsert_setting(&mut settings, "picture", "frame_generator", frame_generator);
+            upsert_setting(&mut settings, "picture", "frame_generation", fg_value);
+
+            match preset {
+                Preset::MaxFps => {
+                    let mode = if specs.gpu.arch == GpuArch::Turing || is_small_vram {
+                        "performance"
+                    } else {
+                        "balanced"
+                    };
+                    upsert_setting(&mut settings, "picture", "upscaler_mode", mode);
+                    upsert_setting(&mut settings, "picture", "ray_reconstruction", "off");
+                    push_quality_tier(&mut settings, Preset::MaxFps);
+                    reasons_en.push(format!(
+                        "{}: Native {upscaler_tag} {mode} + Reflex ON (FG OFF for pure base FPS).",
+                        specs.gpu.arch.badge_label()
+                    ));
+                    reasons_ar.push(format!(
+                        "بطاقة {}: وضع {upscaler_tag} {mode} الأصلي مع Reflex ON (بدون توليد إطارات لأعلى FPS أساسي).",
+                        specs.gpu.arch.badge_label()
+                    ));
+                }
+                Preset::Balanced => {
+                    let mode = if specs.gpu.arch == GpuArch::Turing || is_small_vram {
+                        "balanced"
+                    } else {
+                        "quality"
+                    };
+                    upsert_setting(&mut settings, "picture", "upscaler_mode", mode);
+                    upsert_setting(&mut settings, "picture", "ray_reconstruction", "off");
+                    push_quality_tier(&mut settings, Preset::Balanced);
+                    if is_flagship_nvidia {
+                        upsert_setting(&mut settings, "untested", "lighting_quality", "high");
+                        upsert_setting(
+                            &mut settings,
+                            "untested",
+                            "global_illumination_quality",
+                            "high",
+                        );
+                        upsert_setting(&mut settings, "untested", "reflection_quality", "high");
+                    }
+                    let fg_label = if fg_value == "off" {
+                        "FG OFF".to_string()
+                    } else {
+                        format!("{} FG {fg_value}", frame_generator.to_ascii_uppercase())
+                    };
+                    reasons_en.push(format!(
+                        "{}: Native {upscaler_tag} {mode} + {fg_label} + Reflex ON ({} tier).",
+                        specs.gpu.arch.badge_label(),
+                        console_profile.label()
+                    ));
+                    reasons_ar.push(format!(
+                        "بطاقة {}: وضع {upscaler_tag} {mode} مع {fg_label} و Reflex ON (ملف ذاكرة {}).",
+                        specs.gpu.arch.badge_label(),
+                        console_profile.label()
+                    ));
+                }
+                Preset::UltraRr => {
+                    let mode = if specs.gpu.arch == GpuArch::Turing || is_small_vram {
+                        "balanced"
+                    } else {
+                        "quality"
+                    };
+                    upsert_setting(&mut settings, "picture", "upscaler_mode", mode);
+                    // Turing (RTX 20) Tensor Gen 1 is too heavy for DLSS-RR — keep RR off on RTX 20.
+                    let rr_val = if matches!(
+                        specs.gpu.arch,
+                        GpuArch::Blackwell | GpuArch::Ada | GpuArch::Ampere
+                    ) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    upsert_setting(&mut settings, "picture", "ray_reconstruction", rr_val);
+                    push_quality_tier(&mut settings, Preset::UltraRr);
+                    if rr_val == "on" {
+                        reasons_en.push(format!(
+                            "{}: Native DLSS-RR ({mode}) + Reflex ON for maximum RT clarity.",
+                            specs.gpu.arch.badge_label()
+                        ));
+                        reasons_ar.push(format!(
+                            "بطاقة {}: تفعيل DLSS Ray Reconstruction ({mode}) مع Reflex لأعلى نقاء لتتبع الأشعة.",
+                            specs.gpu.arch.badge_label()
+                        ));
+                    } else {
+                        reasons_en.push(format!(
+                            "{}: Native {upscaler_tag} ({mode}) + Reflex ON (DLSS-RR off for stable FPS).",
+                            specs.gpu.arch.badge_label()
+                        ));
+                        reasons_ar.push(format!(
+                            "بطاقة {}: وضع {upscaler_tag} ({mode}) مع Reflex ON (إيقاف DLSS-RR للحفاظ على الإطارات).",
+                            specs.gpu.arch.badge_label()
+                        ));
+                    }
+                }
+            }
+
+            // 2048 MiB shader-heap advisory for NVIDIA cards.
+            reasons_en.push(
+                "NVIDIA tip: raise driver shader heap to 2048 MiB (Fix NVIDIA Heap button) + AUTO_FPS=0."
+                    .into(),
+            );
+            reasons_ar.push(
+                "نصيحة NVIDIA: ارفع ذاكرة الشيدر إلى 2048 MiB (زر رفع ذاكرة الشيدر) مع AUTO_FPS=0."
+                    .into(),
+            );
+        }
+
+        GpuVendor::Intel | GpuVendor::Other(_) => {
+            ps1.push(kv("LARP_AUTO_FPS", "0"));
+            ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
+            ps1.push(kv("LARP_KEPT_MIPS_MB", "256"));
+            ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
+            ps1.push(kv("LARP_PROMPTS", "auto"));
+            ps1.push(kv("LARP_DS_TRIGGERS", "1"));
+
+            let is_small_vram = console_profile == ConsoleProfile::SeriesS;
+            let mode = match preset {
+                Preset::MaxFps => if is_small_vram { "performance" } else { "balanced" },
+                Preset::Balanced | Preset::UltraRr => {
+                    if is_small_vram { "balanced" } else { "quality" }
+                }
+            };
+            settings.push(s("picture", "upscaler", "fsr"));
+            settings.push(s("picture", "upscaler_mode", mode));
+            settings.push(s("picture", "ray_reconstruction", "off"));
+            settings.push(s("picture", "reflex", "off"));
+            settings.push(s("picture", "antilag2", "off"));
+            push_quality_tier(&mut settings, preset);
+
+            reasons_en.push(format!(
+                "{}: FSR {mode} + Borderless + AUTO_FPS=0 for stable Arc frame pacing.",
+                specs.gpu.arch.badge_label()
+            ));
+            reasons_ar.push(format!(
+                "بطاقة {}: وضع FSR {mode} مع Borderless و AUTO_FPS=0 لاستقرار الفريم تايم على Arc.",
+                specs.gpu.arch.badge_label()
+            ));
+        }
+    }
+
+    // Shared hardware-specific reason explaining RAM, CPU (X3D), display Hz, and Console tier.
+    let ram_gb = (ram_mb + 512) / 1024;
+    let x3d_en = if specs.cpu.is_x3d { " • X3D 3D V-Cache detected" } else { "" };
+    let x3d_ar = if specs.cpu.is_x3d { " • معالج X3D" } else { "" };
+    reasons_en.push(format!(
+        "{} GB RAM -> DirectStorage {staging_mb} MB • {} tier • {resolution} @ {hz}Hz{x3d_en}.",
+        ram_gb.max(1),
+        console_profile.label()
+    ));
+    reasons_ar.push(format!(
+        "ذاكرة {} GB: كاش DirectStorage {staging_mb} MB • ملف {} • دقة {resolution} @ {hz}Hz{x3d_ar}.",
+        ram_gb.max(1),
+        console_profile.label()
+    ));
+
+    Recommendation {
+        preset,
+        console_profile,
+        verified_profile_en,
+        verified_profile_ar,
+        settings_ini: settings,
+        user_ps1_vars: ps1,
+        optiscaler_ini: opti,
+        amdnr_mode,
+        reasons_en,
+        reasons_ar,
+        warnings_en,
+        warnings_ar,
+    }
+}
+
+/// Verified flagship profile for `RX 9070 XT · 9800X3D` (and `RDNA 4 16GB · X3D`):
+/// High GI/Lighting/Reflections/Shadows/BVH/Water/Decals + Medium Volumetrics/Particles/Fur + VRS ON.
+fn push_verified_rdna4_x3d_quality(settings: &mut Vec<(String, String, String)>) {
+    settings.push(s("untested", "vrs_enabled", "on"));
+    settings.push(s("untested", "global_illumination_quality", "high"));
+    settings.push(s("untested", "lighting_quality", "high"));
+    settings.push(s("untested", "reflection_quality", "high"));
+    settings.push(s("untested", "directional_shadow_quality", "high"));
+    settings.push(s("untested", "bvh_quality", "high"));
+    settings.push(s("untested", "water_quality", "high"));
+    settings.push(s("untested", "decal_quality", "high"));
+    settings.push(s("untested", "volumetrics_quality", "medium"));
+    settings.push(s("untested", "particle_quality", "medium"));
+    settings.push(s("untested", "fur_display_quality", "medium"));
+    settings.push(s("untested", "rt_directional_shadows", "low"));
+    settings.push(s("untested", "rt_local_shadows", "low"));
+}
+
+fn push_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Preset) {
+    match preset {
+        Preset::MaxFps => {
+            settings.push(s("untested", "vrs_enabled", "on"));
+            settings.push(s("untested", "lighting_quality", "medium"));
+            settings.push(s("untested", "global_illumination_quality", "medium"));
+            settings.push(s("untested", "volumetrics_quality", "low"));
+            settings.push(s("untested", "reflection_quality", "low"));
+            settings.push(s("untested", "rt_directional_shadows", "low"));
+            settings.push(s("untested", "rt_local_shadows", "low"));
+        }
+        Preset::Balanced => {
+            settings.push(s("untested", "vrs_enabled", "on"));
+            settings.push(s("untested", "lighting_quality", "medium"));
+            settings.push(s("untested", "global_illumination_quality", "medium"));
+            settings.push(s("untested", "volumetrics_quality", "medium"));
+            settings.push(s("untested", "reflection_quality", "low"));
+            settings.push(s("untested", "rt_directional_shadows", "low"));
+            settings.push(s("untested", "rt_local_shadows", "low"));
+            settings.push(s("untested", "bvh_quality", "high"));
+            settings.push(s("untested", "water_quality", "high"));
+        }
+        Preset::UltraRr => {
+            settings.push(s("untested", "vrs_enabled", "on"));
+            settings.push(s("untested", "lighting_quality", "high"));
+            settings.push(s("untested", "global_illumination_quality", "high"));
+            settings.push(s("untested", "volumetrics_quality", "medium"));
+            settings.push(s("untested", "reflection_quality", "medium"));
+            settings.push(s("untested", "rt_directional_shadows", "medium"));
+            settings.push(s("untested", "rt_local_shadows", "medium"));
+            settings.push(s("untested", "bvh_quality", "high"));
+            settings.push(s("untested", "water_quality", "high"));
+        }
+    }
+}
+
+fn s(sec: &str, k: &str, v: &str) -> (String, String, String) {
+    (sec.to_string(), k.to_string(), v.to_string())
+}
+
+fn upsert_setting(settings: &mut Vec<(String, String, String)>, sec: &str, k: &str, v: &str) {
+    if let Some((_, _, existing)) = settings
+        .iter_mut()
+        .find(|(es, ek, _)| es.eq_ignore_ascii_case(sec) && ek.eq_ignore_ascii_case(k))
+    {
+        *existing = v.to_string();
+    } else {
+        settings.push(s(sec, k, v));
+    }
+}
+
+fn kv(k: &str, v: &str) -> (String, String) {
+    (k.to_string(), v.to_string())
+}
+
+/// Apply a `Recommendation` atomically with fail-closed decoding and automatic backup first.
+pub fn apply_recommendation(
+    root: &Path,
+    rec: &Recommendation,
+    amdnr: &AmdnrStatus,
+) -> Result<ApplyReport, ConfigError> {
+    let ws = WorkspacePaths::from_root(root);
+    let settings_path = resolve_settings_ini_path(root);
+    let ps1_path = root.join("user.ps1");
+    let opti_path = ws.optiscaler_ini();
+    let patch_opti = amdnr.has_optiscaler_ini && !rec.optiscaler_ini.is_empty();
+
+    // Fail closed BEFORE backing up or writing if any existing config has unreadable/non-UTF-8 bytes.
+    let settings_orig = read_config_text_or_empty_if_missing(&settings_path)?;
+    let ps1_orig = read_config_text_or_empty_if_missing(&ps1_path)?;
+    let opti_orig = if patch_opti {
+        Some(read_config_text(&opti_path)?)
+    } else {
+        None
+    };
+
+    let backup_dir = backup_configs(root)?;
+    let mut updated_files = Vec::new();
+
+    // 1. Patch settings.ini losslessly (and snap any invalid `upscaler_sharpening` cleanly).
+    let mut settings_refs: Vec<(&str, &str, &str)> = rec
+        .settings_ini
+        .iter()
+        .map(|(sec, k, v)| (sec.as_str(), k.as_str(), v.as_str()))
+        .collect();
+    if let Some(raw_sharp) = read_ini_value(&settings_orig, "picture", "upscaler_sharpening")
+        && !is_valid_upscaler_sharpening(&raw_sharp)
+    {
+        settings_refs.push((
+            "picture",
+            "upscaler_sharpening",
+            sanitize_upscaler_sharpening(&raw_sharp),
+        ));
+    }
+    let settings_new = patch_ini_text(&settings_orig, &settings_refs);
+    atomic_write_bytes(&settings_path, settings_new.as_bytes())?;
+    updated_files.push(settings_path);
+
+    // 2. Patch user.ps1 losslessly (idempotent managed block + in-place updates).
+    let ps1_refs: Vec<(&str, &str)> = rec
+        .user_ps1_vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let ps1_new = patch_user_ps1(&ps1_orig, &ps1_refs);
+    atomic_write_bytes(&ps1_path, ps1_new.as_bytes())?;
+    updated_files.push(ps1_path);
+
+    // 3. Patch bin\OptiScaler.ini if AMDNR is present and patches are specified.
+    if let Some(opti_text) = opti_orig {
+        let opti_refs: Vec<(&str, &str, &str)> = rec
+            .optiscaler_ini
+            .iter()
+            .map(|(sec, k, v)| (sec.as_str(), k.as_str(), v.as_str()))
+            .collect();
+        let opti_new = patch_ini_text(&opti_text, &opti_refs);
+        atomic_write_bytes(&opti_path, opti_new.as_bytes())?;
+        updated_files.push(opti_path);
+    }
+
+    Ok(ApplyReport {
+        backup_dir,
+        updated_files,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::{CpuInfo, DiskInfo, DisplayInfo, GpuInfo, VENDOR_AMD};
+
+    fn amd_specs(name: &str, device_id: u32, arch: GpuArch, vram_mb: u64) -> SystemSpecs {
+        SystemSpecs {
+            gpu: GpuInfo {
+                name: name.to_string(),
+                vendor_id: VENDOR_AMD,
+                device_id,
+                vendor: GpuVendor::Amd,
+                arch,
+                vram_mb,
+                shared_mb: 16_384,
+                driver_version: "32.0.32029.2010".to_string(),
+            },
+            cpu: CpuInfo {
+                brand: "AMD Ryzen 7 9800X3D".to_string(),
+                logical_cores: 16,
+                is_x3d: true,
+            },
+            ram_total_mb: 32_768,
+            display: DisplayInfo {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 240,
+            },
+            disk: DiskInfo {
+                free_mb: 200_000,
+                total_mb: 1_000_000,
+                low_space_warning: false,
+            },
+        }
+    }
+
+    fn absent_amdnr() -> AmdnrStatus {
+        AmdnrStatus {
+            has_d3d12_proxy: false,
+            has_optiscaler_ini: false,
+            has_fsr_rr: false,
+            has_mochi_nr: false,
+            has_mochi_dll_only: false,
+            has_dani_rr: false,
+            has_dani_partial: false,
+            dxgi_spoofing_safe: true,
+            current_mode: AmdnrMode::StandardFsrMochi,
+        }
+    }
+
+    fn ps1_val<'a>(rec: &'a Recommendation, key: &str) -> Option<&'a str> {
+        rec.user_ps1_vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn amd_pack_copies_follows_12gb_share_under_threshold() {
+        let amdnr = absent_amdnr();
+
+        // Failed DXGI probe (vram_mb = 0) on discrete AMD must NEVER falsely force PACK_COPIES=1
+        let unknown_vram = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 0);
+        let rec_unknown = recommend(&unknown_vram, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_unknown, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(ps1_val(&rec_unknown, "LARP_ALIAS_SHARE"), Some("1"));
+
+        // <= 12 GB discrete AMD GPUs (< 14_000 MiB, matching engine 12 GiB DXGI budget) keep 1
+        let rx7600_8gb = amd_specs("AMD Radeon RX 7600", 0x7480, GpuArch::Rdna3, 8_192);
+        let rec_8gb = recommend(&rx7600_8gb, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_8gb, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_8gb, "LARP_ALIAS_SHARE"), Some("1"));
+
+        let vram_11_5gb = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 11_776);
+        let rec_11_5gb = recommend(&vram_11_5gb, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_11_5gb, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_11_5gb, "LARP_ALIAS_SHARE"), Some("1"));
+
+        let rx6700xt_12240 = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 12_240);
+        let rec_12240 = recommend(&rx6700xt_12240, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_12240, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_12240, "LARP_ALIAS_SHARE"), Some("1"));
+
+        let rx6700xt_12288 = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 12_288);
+        let rec_12288 = recommend(&rx6700xt_12288, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_12288, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_12288, "LARP_ALIAS_SHARE"), Some("1"));
+
+        // Handheld UMA APUs (RDNA 3.5) ALWAYS keep PACK_COPIES=1, even with 16 GB shared allocation
+        let handheld_8gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 8_192);
+        let rec_hh8 = recommend(&handheld_8gb, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_hh8, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_hh8, "LARP_ALIAS_SHARE"), Some("1"));
+
+        let handheld_16gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 16_384);
+        let rec_hh16 = recommend(&handheld_16gb, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_hh16, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_hh16, "LARP_ALIAS_SHARE"), Some("1"));
+
+        // >= 16 GB discrete AMD GPUs (e.g. 16_191 MiB RX 9070 XT) disable copy-packing (0)
+        let rx9070xt_16gb = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 16_191);
+        for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+            let rec_16gb = recommend(&rx9070xt_16gb, preset, &amdnr);
+            assert_eq!(ps1_val(&rec_16gb, "LARP_PACK_COPIES"), Some("0"));
+            assert_eq!(ps1_val(&rec_16gb, "LARP_ALIAS_SHARE"), Some("1"));
+        }
+    }
+}

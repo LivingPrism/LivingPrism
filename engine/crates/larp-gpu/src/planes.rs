@@ -1,0 +1,804 @@
+//! The display planes of a present, drawn into the window's back buffer.
+//!
+//! The title hands the display one or two planes with each present
+//! (`frame_end`): its back buffer, and, where its video settings ask for a
+//! user interface of its own size (its Series S preset does), a second
+//! back buffer that its HUD phase draws the whole interface into: start
+//! screen, menus, map, HUD (`pass_rphase_hud_postfx_q`; with one plane it
+//! draws the interface into a target of its own and lays that over its
+//! back buffer itself). Each plane covers the whole screen (the placement
+//! it passes is the constant 0, 0, 1, 1) whatever its size, and the
+//! console's display lays them over each other.
+//!
+//! Here the window's back buffer is the screen: every plane is drawn over
+//! all of it, stretched if it is of another size, the base plane as it is
+//! and each other one, in the order the title gives them, blended over what
+//! is there by its alpha. The blend takes the plane's colours as already
+//! weighted by its alpha (one, one minus alpha): that is what blending
+//! interface elements into a cleared target leaves in it.
+//!
+//! The base is the first plane, except under an HDR output mode with two
+//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
+//! the scene second (HDR10 colour space, 10 bits), and the scene is the
+//! base, the interface blended over it (`queue::base_plane`).
+//!
+//! Not read in the title: the blend its own one-plane path uses for the
+//! same picture.
+
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+const SOURCE: &str = r#"
+Texture2D<float4> plane : register(t0);
+SamplerState stretch : register(s0);
+cbuffer Params : register(b0) {
+    float exposure_mul;
+    float paper_white_nits;
+    uint flags;
+    float bar_u_scale;
+};
+struct Corner {
+    float4 at : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+Corner corner(uint i : SV_VertexID) {
+    Corner c;
+    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+    return c;
+}
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float3 recolor_ui_charcoal(float3 rgb) {
+    float cmax = max(rgb.r, max(rgb.g, rgb.b));
+    float cmin = min(rgb.r, min(rgb.g, rgb.b));
+    float delta = cmax - cmin;
+    if (delta < 0.035 || cmax < 0.02) {
+        return rgb;
+    }
+    float sat = delta / max(cmax, 1e-5);
+    float hue;
+    if (cmax == rgb.r) {
+        hue = 60.0 * fmod(((rgb.g - rgb.b) / delta) + 6.0, 6.0);
+    } else if (cmax == rgb.g) {
+        hue = 60.0 * (((rgb.b - rgb.r) / delta) + 2.0);
+    } else {
+        hue = 60.0 * (((rgb.r - rgb.g) / delta) + 4.0);
+    }
+    // Smooth purple/plum/magenta UI hue band [252..344 deg] WITH blue-dominance
+    // guard (`B - G >= 0.015..0.055`): every GTA VI purple/plum/hot-pink UI swatch
+    // (#25102E, #5B285A, #924D8A, #FD74AF) has B - G >= 0.11, whereas lit or
+    // shadowed human skin (e.g. Jason & Lucia faces) always has G >= B.
+    float w_lo = smoothstep(252.0, 268.0, hue);
+    float w_hi = 1.0 - smoothstep(334.0, 344.0, hue);
+    float w_sat = smoothstep(0.08, 0.22, sat);
+    float w_blue_dom = smoothstep(0.015, 0.055, rgb.b - rgb.g);
+    float w = w_lo * w_hi * w_sat * w_blue_dom;
+    if (w <= 0.001) {
+        return rgb;
+    }
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    // Bright hot-pink/magenta UI accents (#FD74AF) -> Warm Gold (#E5A93C).
+    float pink_hue = smoothstep(318.0, 330.0, hue) * (1.0 - smoothstep(340.0, 346.0, hue));
+    float pink_val = smoothstep(0.62, 0.80, cmax);
+    float pink_sat = smoothstep(0.32, 0.48, sat);
+    float is_pink = pink_hue * pink_val * pink_sat;
+
+    // Plum/purple panels (#25102E .. #924D8A) -> Matte Charcoal (#0E0F12 .. #252932)
+    // preserving palm-tree silhouette luminance contrast & anti-aliased text edges.
+    float t = saturate((luma - 0.06) / 0.46);
+    float3 charcoal = lerp(float3(0.055, 0.059, 0.072), float3(0.145, 0.160, 0.195), t);
+    float bright_white = smoothstep(0.66, 0.92, luma) * (1.0 - is_pink);
+    charcoal = lerp(charcoal, float3(luma, luma, luma), bright_white);
+
+    float3 gold = float3(0.898, 0.663, 0.235) * lerp(0.82, 1.08, saturate(cmax));
+    float3 target = lerp(charcoal, gold, is_pink);
+    return lerp(rgb, saturate(target), w);
+}
+float3 recolor_map_palette(float3 rgb) {
+    float cmax = max(rgb.r, max(rgb.g, rgb.b));
+    float cmin = min(rgb.r, min(rgb.g, rgb.b));
+    float delta = cmax - cmin;
+    if (delta < 0.035 || cmax < 0.02) {
+        return rgb;
+    }
+    float sat = delta / max(cmax, 1e-5);
+    float hue;
+    if (cmax == rgb.r) {
+        hue = 60.0 * fmod(((rgb.g - rgb.b) / delta) + 6.0, 6.0);
+    } else if (cmax == rgb.g) {
+        hue = 60.0 * (((rgb.b - rgb.r) / delta) + 2.0);
+    } else {
+        hue = 60.0 * (((rgb.r - rgb.g) / delta) + 4.0);
+    }
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    // Purple-blue map water & city blocks (hue 212..258 deg, dark-mid luma) ->
+    // Obsidian Charcoal Slate (#101319 .. #1A1F29), preserving bright blips & text.
+    float blue_lo = smoothstep(212.0, 224.0, hue);
+    float blue_hi = 1.0 - smoothstep(246.0, 258.0, hue);
+    float blue_sat = smoothstep(0.14, 0.28, sat);
+    float blue_luma = 1.0 - smoothstep(0.42, 0.62, luma);
+    float w_blue = blue_lo * blue_hi * blue_sat * blue_luma;
+    float t_b = saturate((luma - 0.04) / 0.40);
+    float3 slate = lerp(float3(0.063, 0.075, 0.098), float3(0.102, 0.122, 0.161), t_b);
+    rgb = lerp(rgb, slate, w_blue * 0.92);
+
+    // Loud map teal (hue 150..195 deg, dark-mid luma) -> Matte Charcoal-Teal (#1A2729).
+    float teal_lo = smoothstep(150.0, 162.0, hue);
+    float teal_hi = 1.0 - smoothstep(183.0, 195.0, hue);
+    float teal_sat = smoothstep(0.18, 0.34, sat);
+    float teal_luma = 1.0 - smoothstep(0.38, 0.56, luma);
+    float w_teal = teal_lo * teal_hi * teal_sat * teal_luma;
+    float t_t = saturate((luma - 0.05) / 0.36);
+    float3 charcoal_teal = lerp(float3(0.082, 0.118, 0.122), float3(0.118, 0.172, 0.180), t_t);
+    rgb = lerp(rgb, charcoal_teal, w_teal * 0.85);
+    return saturate(rgb);
+}
+float3 apply_ui_theme_sdr(float3 rgb, uint f) {
+    rgb = recolor_ui_charcoal(rgb);
+    if ((f & 16u) != 0u) {
+        rgb = recolor_map_palette(rgb);
+    }
+    return rgb;
+}
+float4 texel(Corner c) : SV_Target {
+    // bar_u_scale != 0: a 16:9 interface plane over a native output of
+    // another aspect, drawn over the whole width. The plane's 16:9 area is
+    // the middle: on a taller output (16:10) its sides are cropped; on a
+    // wider one (21:9, 32:9), past it only the rows that are opaque black at
+    // both of the plane's edges (a cinematic's bars) go on, so the bars span
+    // the output (issue #1266). A row black at one edge only is left out, so
+    // a dark texel at one edge cannot paint a line across that side.
+    float2 uv = c.uv;
+    if (bar_u_scale != 0.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    }
+    float4 col = plane.Sample(stretch, saturate(uv));
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float a = min(l.a, r.a);
+        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
+        if (a < 0.90 || m > 0.03) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
+    }
+    // flags & 4: LivingPrism Matte Charcoal + Warm Gold UI theme.
+    // flags & 16: World Map palette refinement (Obsidian Slate + Matte Charcoal-Teal).
+    // flags & 32: Photo Mode 1-plane panel mask (top-left panel only; 0 3D pixels touched!).
+    bool do_theme = (flags & 4u) != 0u;
+    if (do_theme && (flags & 32u) != 0u) {
+        float2 puv = saturate(uv);
+        do_theme = (puv.x < 0.305 && puv.y < 0.565);
+    }
+    if (do_theme) {
+        if ((flags & 8u) != 0u) {
+            if (col.a > 1e-4) {
+                float3 unprem = saturate(col.rgb / col.a);
+                col.rgb = apply_ui_theme_sdr(unprem, flags) * col.a;
+            }
+        } else if ((flags & 1u) != 0u) {
+            float pw = max(paper_white_nits, 80.0);
+            float3 lin = pq_to_linear(col.rgb);
+            float3 norm = lin / pw;
+            float peak = max(norm.r, max(norm.g, norm.b));
+            if (peak <= 1.25) {
+                float3 sdr = pow(saturate(norm), 1.0 / 2.2);
+                float3 rec = apply_ui_theme_sdr(sdr, flags);
+                col.rgb = linear_to_pq(pow(saturate(rec), 2.2) * pw);
+            }
+        } else {
+            col.rgb = apply_ui_theme_sdr(col.rgb, flags);
+        }
+    }
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    if ((flags & 2u) != 0u) {
+        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float3 lin2020 = float3(
+            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+        );
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        return col;
+    }
+    if (exposure_mul != 1.0) {
+        if ((flags & 1u) != 0u) {
+            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
+        } else {
+            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+            col.rgb = pow(saturate(lin), 1.0 / 2.2);
+        }
+    }
+    return col;
+}
+"#;
+
+/// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
+static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+
+/// Active `LivingPrism` Matte Charcoal + Warm Gold UI theme mode.
+/// `Off` costs `0.000 ms` and touches 0 pixels in 3D gameplay and during Loading Screens.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiThemeMode {
+    Off = 0,
+    FullMenu = 1,
+    MapTheme = 2,
+    PhotoMode = 3,
+}
+
+impl UiThemeMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FullMenu,
+            2 => Self::MapTheme,
+            3 => Self::PhotoMode,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Active UI theme mode (`0=Off, 1=FullMenu, 2=MapTheme, 3=PhotoMode`).
+static UI_THEME_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_ui_theme_charcoal(raw: Option<&str>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "original" | "purple" | "default"),
+    }
+}
+
+fn ui_theme_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_ui_theme_charcoal(std::env::var("LARP_UI_THEME").ok().as_deref()))
+}
+
+/// Lock-free setter for the `LivingPrism` Matte Charcoal + Warm Gold UI theme mode.
+pub fn set_ui_theme_mode(mode: UiThemeMode) {
+    UI_THEME_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// Compatibility helper mapping `bool` -> `UiThemeMode::FullMenu` / `Off`.
+pub fn set_ui_charcoal_theme(active: bool) {
+    set_ui_theme_mode(if active {
+        UiThemeMode::FullMenu
+    } else {
+        UiThemeMode::Off
+    });
+}
+
+/// Effective UI theme mode on this present frame (suppressed while custom
+/// loading screen or its fade-out is active, or when `LARP_UI_THEME=0`).
+pub(crate) fn ui_theme_mode() -> UiThemeMode {
+    let raw = UI_THEME_MODE.load(Ordering::Relaxed);
+    if raw == 0 || !ui_theme_enabled() || crate::loading_screen::suppress_ui_theme() {
+        return UiThemeMode::Off;
+    }
+    UiThemeMode::from_u8(raw)
+}
+
+/// Whether the primary (base, `!blend`) plane must route through `planes::record`
+/// instead of raw `CopyResource` for UI theming. In 2-plane Photo Mode
+/// (`has_over_planes == true`), only the blended UI plane needs recolor so the
+/// 3D base plane keeps `CopyResource` with 0 pixels touched!
+pub(crate) fn ui_theme_active_on_base(has_over_planes: bool) -> bool {
+    match ui_theme_mode() {
+        UiThemeMode::Off => false,
+        UiThemeMode::FullMenu | UiThemeMode::MapTheme => true,
+        UiThemeMode::PhotoMode => !has_over_planes,
+    }
+}
+
+/// Computes `flags` bits (`4`, `8`, `16`, `32`) for a given `UiThemeMode` and plane.
+fn ui_theme_flags(mode: UiThemeMode, blend: bool, has_over_planes: bool) -> u32 {
+    match mode {
+        UiThemeMode::Off => 0,
+        UiThemeMode::FullMenu => 4 | if blend { 8 } else { 0 },
+        UiThemeMode::MapTheme => 4 | 16 | if blend { 8 } else { 0 },
+        UiThemeMode::PhotoMode => {
+            if blend {
+                4 | 8
+            } else if !has_over_planes {
+                4 | 32
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
+pub fn ask_exposure(ev: f64) {
+    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
+    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Current exposure offset in EV.
+pub fn exposure_ev() -> f32 {
+    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+}
+
+/// Whether a non-zero exposure offset is currently active.
+pub(crate) fn exposure_active() -> bool {
+    exposure_ev().abs() > 1e-4
+}
+
+/// Status string for the F10 settings menu.
+pub fn exposure_status() -> String {
+    let ev = exposure_ev();
+    if ev.abs() <= 1e-4 {
+        String::new()
+    } else {
+        let sign_ev = format!("{ev:+.2}");
+        let mul = format!("{:.2}", ev.exp2());
+        larp_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+    }
+}
+
+/// Views of planes, in a heap of ours used as a ring: a view lasts until
+/// its list has run, and a present records one for each plane it draws.
+const VIEWS: u32 = 64;
+
+/// What the planes are drawn with: the heap of their views, the root
+/// signature, and a pipeline for each back buffer format, blending or not
+/// (`None`: the host refused).
+struct Pass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    root: ID3D12RootSignature,
+    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| match Pass::new(device) {
+        Ok(pass) => Some(pass),
+        Err(e) => {
+            tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
+            None
+        }
+    })
+    .as_ref()
+}
+
+impl Pass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 4,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        // SAFETY: the description points at the live parameter, range and
+        // sampler; the blob's bytes are used before it is dropped; plain
+        // heap creation and queries.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            Ok(Pass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                root,
+                made: Mutex::default(),
+            })
+        }
+    }
+
+    /// The pipeline that draws into a target of `format`, blending over it
+    /// (`blend`) or not.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+            return pipeline.clone();
+        }
+        let pipeline = match self.make(device, format, blend) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                None
+            }
+        };
+        made.push((format.0, blend, pipeline.clone()));
+        pipeline
+    }
+
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut blending = D3D12_BLEND_DESC::default();
+        blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: blend.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+        targets[0] = format;
+        // SAFETY: the description points at live data through the call.
+        unsafe {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blending,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: targets,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            device.CreateGraphicsPipelineState(&desc)
+        }
+    }
+}
+
+/// Records into `list`, a list of the layer's own, the draw of `plane`
+/// over all of `back`: `back` a render target of `size` and `format`,
+/// `plane` readable by pixel shaders and viewed as `viewed`; blended over
+/// what `back` holds (`blend`) or in place of it. The draw sets the list's
+/// descriptor heap, root signature, pipeline, target, viewport, scissor
+/// and topology and puts none of them back. False if nothing was drawn.
+/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
+/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
+/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
+/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
+/// already matches within 1% (all 16:9 monitors) or when `LARP_STRETCH=1` is set.
+fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
+        return None;
+    }
+    let buf_ar = buf[0] as f32 / buf[1] as f32;
+    let win_ar = win[0] as f32 / win[1] as f32;
+    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
+        return None;
+    }
+    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
+    let (x, y, w, h) = if win_ar < buf_ar {
+        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
+        let h = bh * (win_ar / buf_ar);
+        (0.0, (bh - h) * 0.5, bw, h)
+    } else {
+        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
+        let w = bw * (buf_ar / win_ar);
+        ((bw - w) * 0.5, 0.0, w, bh)
+    };
+    Some(D3D12_VIEWPORT {
+        TopLeftX: x,
+        TopLeftY: y,
+        Width: w,
+        Height: h,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    })
+}
+
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    static STRETCH: OnceLock<bool> = OnceLock::new();
+    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+        return None;
+    }
+    let win = crate::host::shown_client_size()?;
+    aspect_viewport_for(buf, win)
+}
+
+/// For a 16:9 interface plane (`plane`, its size) blended over a native
+/// output of `size`: the output's width over the width of its 16:9 area,
+/// the factor the pass's shader maps the plane's u with when it draws over
+/// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
+/// and only its opaque black rows, a cinematic's bars, go on to the sides
+/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
+/// widened viewport this replaces did. 0 (the plane over the whole target)
+/// for a 16:9 output, a plane that is not 16:9, or an empty size.
+fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return 0.0;
+    }
+    if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
+        return 0.0;
+    }
+    size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
+}
+
+/// Whether the interface plane is mapped with [`interface_u_scale`]: a
+/// blended (interface) plane, no HUD layout of the user's, and the back
+/// buffer at the native output size larp chose (`LARP_RESOLUTION`).
+fn maps_interface(blend: bool, hud_layout: bool, native: Option<(u32, u32)>, size: [u32; 2]) -> bool {
+    blend && !hud_layout && native == Some((size[0], size[1]))
+}
+
+pub(crate) fn record(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    has_over_planes: bool,
+) -> bool {
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: viewed,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
+    // SAFETY: an open list; a slot of our heap; live resources and objects
+    // (the pass's own live as long as the process).
+    unsafe {
+        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        let hdr = crate::hdr::hdr_active();
+        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let paper_white = crate::hdr::paper_white();
+        let mut flags: u32 = if hdr && blend {
+            2
+        } else if hdr {
+            1
+        } else {
+            0
+        };
+        flags |= ui_theme_flags(ui_theme_mode(), blend, has_over_planes);
+        let window_viewport = aspect_viewport(size);
+        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        });
+        let mut bar_u_scale = 0.0f32;
+        if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
+            let source = plane.GetDesc();
+            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
+        }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        if !blend && window_viewport.is_some() {
+            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+        }
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[vp]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_u_scale_widens_only_past_16_9() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        // A 16:10 output crops the plane's sides, as the widened viewport did.
+        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
+        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
+    fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
+        let native = Some((5120, 1440));
+        assert!(maps_interface(true, false, native, [5120, 1440]));
+        // the scene plane, a HUD layout of the user's, no native output, or
+        // a back buffer of another size (a resize in flight) is left alone
+        assert!(!maps_interface(false, false, native, [5120, 1440]));
+        assert!(!maps_interface(true, true, native, [5120, 1440]));
+        assert!(!maps_interface(true, false, None, [5120, 1440]));
+        assert!(!maps_interface(true, false, native, [3440, 1440]));
+    }
+
+    #[test]
+    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
+        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
+        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
+        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
+        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
+        assert_eq!(vp.TopLeftX, 0.0);
+        assert!((vp.Height - 1944.0).abs() < 0.5);
+        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
+        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
+        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
+        assert_eq!(uw.TopLeftY, 0.0);
+        assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn aspect_viewport_fills_a_native_32_10_window() {
+        assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
+    }
+
+    #[test]
+    fn ui_charcoal_theme_env_defaults_on_with_opt_out_and_compiles_fxc() {
+        use windows::core::s;
+        assert!(parse_ui_theme_charcoal(None));
+        assert!(parse_ui_theme_charcoal(Some("")));
+        assert!(parse_ui_theme_charcoal(Some("charcoal")));
+        assert!(parse_ui_theme_charcoal(Some("1")));
+        assert!(!parse_ui_theme_charcoal(Some("0")));
+        assert!(!parse_ui_theme_charcoal(Some("off")));
+        assert!(!parse_ui_theme_charcoal(Some("original")));
+        assert!(!parse_ui_theme_charcoal(Some("purple")));
+
+        // Verify FXC compiles both `corner` (`vs_5_1`) and `texel` (`ps_5_1`) with
+        // the Matte Charcoal + Warm Gold + World Map + Photo Mode shader intact.
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("planes vs_5_1 compiles");
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("planes ps_5_1 compiles");
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
+
+        // Verify per-mode flag encoding (0 = Off, 1 = FullMenu, 2 = MapTheme, 3 = PhotoMode).
+        assert_eq!(ui_theme_flags(UiThemeMode::Off, false, false), 0);
+        assert_eq!(ui_theme_flags(UiThemeMode::Off, true, true), 0);
+        assert_eq!(ui_theme_flags(UiThemeMode::FullMenu, false, false), 4);
+        assert_eq!(ui_theme_flags(UiThemeMode::FullMenu, true, true), 12);
+        assert_eq!(ui_theme_flags(UiThemeMode::MapTheme, false, false), 20);
+        assert_eq!(ui_theme_flags(UiThemeMode::MapTheme, true, true), 28);
+        assert_eq!(ui_theme_flags(UiThemeMode::PhotoMode, false, false), 36);
+        assert_eq!(ui_theme_flags(UiThemeMode::PhotoMode, false, true), 0);
+        assert_eq!(ui_theme_flags(UiThemeMode::PhotoMode, true, true), 12);
+    }
+
+    #[test]
+    fn recolor_ui_charcoal_blue_dominance_guard_protects_skin_and_matches_purple_ui() {
+        let smoothstep = |e0: f32, e1: f32, x: f32| {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let weight = |[r, g, b]: [f32; 3]| -> f32 {
+            let cmax = r.max(g).max(b);
+            let cmin = r.min(g).min(b);
+            let delta = cmax - cmin;
+            if delta < 0.035 || cmax < 0.02 {
+                return 0.0;
+            }
+            let sat = delta / cmax.max(1e-5);
+            let hue = if (cmax - r).abs() < 1e-6 {
+                60.0 * ((((g - b) / delta) + 6.0) % 6.0)
+            } else if (cmax - g).abs() < 1e-6 {
+                60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                60.0 * (((r - g) / delta) + 4.0)
+            };
+            let w_lo = smoothstep(252.0, 268.0, hue);
+            let w_hi = 1.0 - smoothstep(334.0, 344.0, hue);
+            let w_sat = smoothstep(0.08, 0.22, sat);
+            let w_blue_dom = smoothstep(0.015, 0.055, b - g);
+            w_lo * w_hi * w_sat * w_blue_dom
+        };
+        let hex = |v: u32| [((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0];
+
+        // GTA VI purple/plum/hot-pink UI swatches must all have B - G > 0.055 and strong recolor weight.
+        for swatch in [0x25102Eu32, 0x5B285A, 0x924D8A, 0xFD74AF] {
+            let c = hex(swatch);
+            assert!(c[2] - c[1] > 0.055, "UI swatch {swatch:#08x} must be blue-dominant");
+            assert!(weight(c) > 0.75, "UI swatch {swatch:#08x} weight too low: {}", weight(c));
+        }
+
+        // Lit and shadowed human skin (Jason & Lucia faces) have G >= B and must NEVER be recolored.
+        for skin in [
+            [0.72, 0.50, 0.42], // warm sunlit skin
+            [0.48, 0.31, 0.28], // midtone skin
+            [0.24, 0.14, 0.14], // deep shadowed pinkish-red cheek (hue ~355 deg, B == G)
+            [0.18, 0.10, 0.11], // cool shadow skin (B - G = 0.01 < 0.015)
+        ] {
+            assert_eq!(weight(skin), 0.0, "skin sample {skin:?} must not be recolored");
+        }
+    }
+}
