@@ -1298,6 +1298,52 @@ pub const GRAPHICS_TAB_TEXT_HASH: u32 = 0xD3A0_C438;
 /// (skipped by Rockstar's own `PopulateTabs @ 0x023A56D3` when disabled).
 pub const ACCOUNT_TAB_CATEGORY_HASH: u32 = 0x5926_D505;
 
+/// Landing-screen bottom bar `[Y]` text hash (`"Account Picker"` -> remapped to
+/// `SETTINGS_TEXT_HASH` `"Settings"` / `"الإعدادات"`).
+pub const LANDING_ACCOUNT_PICKER_TEXT_HASH: u32 = 0x52F6_0F96;
+/// `joaat_lower("landing_settings")` (native GTA VI `1.0.2.1` table `0xDB982272`:
+/// `"Settings"` in EN and `"الإعدادات"` in `ArabicVice` `arabic_pack.bin`).
+pub const SETTINGS_TEXT_HASH: u32 = 0xFBA3_FBFE;
+/// Landing-screen bottom bar `[Y]` action hash verified in `0x027ED654`.
+pub const LANDING_ACCOUNT_PICKER_ACTION_HASH: u32 = 0x069B_5B5B;
+/// `joaat_lower("settings_menu")` UIApp hash passed to `LaunchUiAppByHash`.
+pub const SETTINGS_MENU_APP_HASH: u32 = 0x7241_7E17;
+/// `joaat_lower("settings_main")` primary `CSettingsMenuApp` entry hash (`0x02351164`).
+pub const SETTINGS_MENU_ENTRY_HASH: u32 = 0x9AFD_2B97;
+
+/// Fail-closed GTA VI `1.0.2.1` hook spec for redirecting the landing-screen
+/// bottom bar `[Y]` `Account Picker` button to open the native `Settings` menu
+/// (`settings_menu`, `settings_main` entry = our injected `Display` tab).
+#[derive(Debug, Clone, Copy)]
+pub struct LandingAccountPicker {
+    /// `LandingAccountPicker::OnEvent(this, event)` (`0x027E_D5F0`, 12 B, 0 RIP-rel).
+    pub account_picker_on_event: Function,
+    /// `LaunchUiAppByHash(app_hash: u32, entry_hash: u32) -> u32` (`0x01DB_5050`, 9 B, 0 RIP-rel).
+    pub launch_uiapp_by_hash: Function,
+    /// `UIFlow::Start(m_flow, entry_hash) -> u8` (`0x0402_F120`, 12 B, 0 RIP-rel).
+    /// Fail-closed safety net when launching `settings_menu` from Landing: tries
+    /// `settings_entry_hash` first and, if `UIFlow::Start` returns 0, scans
+    /// `m_entries` (`+0x3C`/`+0x40`, stride `0xB8`, hash `+0xB0`) for the primary
+    /// non-dev/non-calibration entry so `settings_menu` can never open blank/stuck.
+    pub uiflow_start: Function,
+    /// Step-1 RTTI tag writer (`0x0239_0CA0`, full 7 B: `mov dword [rcx], 0xff6990d1; ret`).
+    pub event_type_tag: Function,
+    /// Step-2 payload non-null helper (`0x0029_9090`, full 7 B: `test rcx, rcx; setne al; ret`).
+    pub payload_non_null: Function,
+    /// Step-2 payload RTTI tag writer (`0x0237_A0B0`, full 9 B: `mov eax, [rip+0x450b6b2]; mov [rcx], eax; ret`).
+    pub payload_type_tag: Function,
+    /// Byte offset inside `event` of the payload pointer (`+0x18`, `0x027ED61D`).
+    pub event_payload_at: usize,
+    /// Byte offset inside `payload` of the `action_hash: u32` (`+0x08`, `0x027ED651`).
+    pub payload_action_at: usize,
+    /// Action hash for `[Y]` Account Picker (`0x069B_5B5B`, `0x027ED654`).
+    pub action_hash: u32,
+    /// Target UIApp hash (`0x7241_7E17` = `joaat_lower("settings_menu")`).
+    pub settings_app_hash: u32,
+    /// Target UIFlow entry hash (`0x9AFD_2B97` = `joaat_lower("settings_main")`).
+    pub settings_entry_hash: u32,
+}
+
 /// Env-driven `CPauseMenu` ViewModel bool & `StoreCondition` probe hooks
 /// (`LARP_PAUSE_HIDE_PROBE=bool0|bool1|bool5|bool9|bool10|cond_no`, default `none`)
 /// for identifying & hiding the dead `Store` (`المتجر`) pause entry cleanly.
@@ -1410,6 +1456,8 @@ pub struct SettingsGraphicsTab {
     pub default_header_hash: u32,
     /// Verified `CPauseMenu` ViewModel bool & `StoreCondition` probe hooks.
     pub pause_menu_probe: PauseMenuProbe,
+    /// Verified landing-screen `[Y]` `Account Picker` -> `Settings` redirect hooks.
+    pub landing_account_picker: LandingAccountPicker,
 }
 
 /// The hooks of one build.
@@ -2394,6 +2442,49 @@ const HOOKS: &[Hooks] = &[Hooks {
             store_cond_result_at: 0x18,
             store_cond_no_hash: 0xFF42_0245,
         },
+        landing_account_picker: LandingAccountPicker {
+            // push rsi; push rdi; push rbx; sub rsp, 70h; lea rbx, [rsp+30h] (12 bytes).
+            account_picker_on_event: Function {
+                rva: 0x27E_D5F0,
+                entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8D, 0x5C, 0x24, 0x30],
+                rip_relative: &[],
+            },
+            // push r14; push rsi; push rdi; push rbx; sub rsp, 48h (9 bytes).
+            launch_uiapp_by_hash: Function {
+                rva: 0x1DB_5050,
+                entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48],
+                rip_relative: &[],
+            },
+            // push rsi; push rdi; push rbx; sub rsp, 20h; mov esi, edx; mov rdi, rcx (12 bytes).
+            uiflow_start: Function {
+                rva: 0x402_F120,
+                entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x48, 0x89, 0xCF],
+                rip_relative: &[],
+            },
+            // mov dword ptr [rcx], 0xff6990d1; ret (7 bytes).
+            event_type_tag: Function {
+                rva: 0x239_0CA0,
+                entry: &[0xC7, 0x01, 0xD1, 0x90, 0x69, 0xFF, 0xC3],
+                rip_relative: &[],
+            },
+            // test rcx, rcx; setne al; ret (7 bytes).
+            payload_non_null: Function {
+                rva: 0x029_9090,
+                entry: &[0x48, 0x85, 0xC9, 0x0F, 0x95, 0xC0, 0xC3],
+                rip_relative: &[],
+            },
+            // mov eax, dword ptr [rip+0x450b6b2]; mov dword ptr [rcx], eax; ret (9 bytes; direct-called, not detoured).
+            payload_type_tag: Function {
+                rva: 0x237_A0B0,
+                entry: &[0x8B, 0x05, 0xB2, 0xB6, 0x50, 0x04, 0x89, 0x01, 0xC3],
+                rip_relative: &[2],
+            },
+            event_payload_at: 0x18,
+            payload_action_at: 0x08,
+            action_hash: LANDING_ACCOUNT_PICKER_ACTION_HASH,
+            settings_app_hash: SETTINGS_MENU_APP_HASH,
+            settings_entry_hash: SETTINGS_MENU_ENTRY_HASH,
+        },
     }),
 }];
 
@@ -2514,10 +2605,48 @@ mod tests {
             g.pause_menu_probe.on_update_bools,
             g.pause_menu_probe.update_bool0,
             g.pause_menu_probe.store_condition,
+            g.landing_account_picker.account_picker_on_event,
+            g.landing_account_picker.launch_uiapp_by_hash,
+            g.landing_account_picker.uiflow_start,
+            g.landing_account_picker.event_type_tag,
+            g.landing_account_picker.payload_non_null,
         ] {
             assert!((5..=19).contains(&f.entry.len()), "bad detour prologue len {}", f.entry.len());
             assert!(f.rip_relative.is_empty(), "detour prologue must not have RIP-relative ops");
         }
+        let lp = g.landing_account_picker;
+        assert_eq!(lp.account_picker_on_event.rva, 0x27E_D5F0);
+        assert_eq!(
+            lp.account_picker_on_event.entry,
+            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8D, 0x5C, 0x24, 0x30]
+        );
+        assert_eq!(lp.launch_uiapp_by_hash.rva, 0x1DB_5050);
+        assert_eq!(
+            lp.launch_uiapp_by_hash.entry,
+            &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48]
+        );
+        assert_eq!(lp.uiflow_start.rva, 0x402_F120);
+        assert_eq!(
+            lp.uiflow_start.entry,
+            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x48, 0x89, 0xCF]
+        );
+        assert_eq!(lp.event_type_tag.rva, 0x239_0CA0);
+        assert_eq!(lp.event_type_tag.entry, &[0xC7, 0x01, 0xD1, 0x90, 0x69, 0xFF, 0xC3]);
+        assert_eq!(lp.payload_non_null.rva, 0x029_9090);
+        assert_eq!(lp.payload_non_null.entry, &[0x48, 0x85, 0xC9, 0x0F, 0x95, 0xC0, 0xC3]);
+        assert_eq!(lp.payload_type_tag.rva, 0x237_A0B0);
+        assert_eq!(
+            lp.payload_type_tag.entry,
+            &[0x8B, 0x05, 0xB2, 0xB6, 0x50, 0x04, 0x89, 0x01, 0xC3]
+        );
+        assert_eq!(lp.payload_type_tag.rip_relative, &[2]);
+        assert_eq!(lp.event_payload_at, 0x18);
+        assert_eq!(lp.payload_action_at, 0x08);
+        assert_eq!(lp.action_hash, 0x069B_5B5B);
+        assert_eq!(lp.settings_app_hash, 0x7241_7E17);
+        assert_eq!(lp.settings_entry_hash, 0x9AFD_2B97);
+        assert_eq!(LANDING_ACCOUNT_PICKER_TEXT_HASH, 0x52F6_0F96);
+        assert_eq!(SETTINGS_TEXT_HASH, 0xFBA3_FBFE);
         assert_eq!(g.pause_menu_probe.on_init_bools.rva, 0x235_6B70);
         assert_eq!(g.pause_menu_probe.on_update_bools.rva, 0x235_6800);
         assert_eq!(g.pause_menu_probe.update_bool0.rva, 0x235_6DA0);

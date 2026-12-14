@@ -424,9 +424,15 @@ impl Context {
                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
             })
         };
+        let mut retired_history = None;
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            let new_depth = make_resource(&like(f.depth), HISTORY_REST, "the depth before")?;
+            let new_vectors = make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?;
+            let old_depth = history.depth.replace(new_depth);
+            let old_vectors = history.vectors.replace(new_vectors);
+            if old_depth.is_some() || old_vectors.is_some() {
+                retired_history = Some((old_depth, old_vectors));
+            }
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
@@ -580,6 +586,10 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
+        drop(history);
+        if let Some(old) = retired_history {
+            crate::host::retire(old);
+        }
         Ok(())
     }
 }

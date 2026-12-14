@@ -41,12 +41,13 @@
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use larp_game::hooks::{
     ACCOUNT_TAB_CATEGORY_HASH, DISPLAY_TAB_CATEGORY_HASH, DISPLAY_TAB_ID_HASH, Function,
     GRAPHICS_TAB_CATEGORY_HASH, GRAPHICS_TAB_ID_HASH, GRAPHICS_TAB_TEXT_HASH,
-    PERF_TAB_CATEGORY_HASH, PERF_TAB_ID_HASH, PauseMenuProbe, SettingsGraphicsTab,
+    LANDING_ACCOUNT_PICKER_TEXT_HASH, LandingAccountPicker, PERF_TAB_CATEGORY_HASH,
+    PERF_TAB_ID_HASH, PauseMenuProbe, SETTINGS_TEXT_HASH, SettingsGraphicsTab,
 };
 
 /// Scaleform widget template hash for Rockstar's native `Stepper60A0`
@@ -383,7 +384,7 @@ const fn row_spec(
 }
 
 /// Complete native 3-tab AAA PC settings layout injected at Tab indices `0, 1, 2`
-/// (`Display` 11 rows, `Performance` 7 vendor-filtered rows, `Graphics` 29 rows).
+/// (`Display` 12 rows, `Performance` 7 vendor-filtered rows, `Graphics` 29 rows).
 const TABS: &[NativeTabSpec] = &[
     NativeTabSpec {
         category_hash: DISPLAY_TAB_CATEGORY_HASH,
@@ -499,10 +500,11 @@ fn is_our_graphics_category(cat: u32) -> bool {
     tab_by_category(cat).is_some()
 }
 
-/// Complete 235-entry deterministic English fallback catalog matching
-/// `arabic-vice/tools/lp_gfx_native_strings.tsv` bit-for-bit.
+/// Complete 242-entry deterministic English fallback catalog matching
+/// `arabic-vice/tools/lp_gfx_native_strings.tsv` plus `PM_PANE_SET` (`Settings`).
 const RAW_ENGLISH_TEXTS: &[(u32, &CStr)] = &[
     (GRAPHICS_TAB_TEXT_HASH, c"Graphics"),
+    (SETTINGS_TEXT_HASH, c"Settings"),
     (TAB_DISPLAY_TEXT, c"Display"),
     (TAB_PERF_TEXT, c"Performance"),
     (SEC_DISPLAY, c"Display"),
@@ -512,15 +514,15 @@ const RAW_ENGLISH_TEXTS: &[(u32, &CStr)] = &[
     (SEC_WORLD, c"Textures & World"),
     (SEC_LIGHT_RT, c"Lighting, Shadows & Ray Tracing"),
     (SEC_EFFECTS, c"Atmosphere, Water & Effects"),
-    // Titles & descriptions (48 options)
+    // Titles & descriptions (49 options)
     (joaat_lower("LP_GFX_OPT_DISPLAY_MODE"), c"Display Mode"),
     (joaat_lower("LP_GFX_DESC_DISPLAY_MODE"), c"Switch between Windowed and Borderless Fullscreen display modes. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_RESOLUTION"), c"Resolution"),
-    (joaat_lower("LP_GFX_DESC_RESOLUTION"), c"Output display resolution. Requires restarting the game."),
+    (joaat_lower("LP_GFX_DESC_RESOLUTION"), c"Output display resolution. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_FRAME_RATE"), c"Frame Rate Limit"),
     (joaat_lower("LP_GFX_DESC_FRAME_RATE"), c"Maximum frames per second targeted by the game. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_SYNC_INTERVAL"), c"V-Sync"),
-    (joaat_lower("LP_GFX_DESC_SYNC_INTERVAL"), c"Synchronize frame presentation with display refresh rate to reduce screen tearing."),
+    (joaat_lower("LP_GFX_DESC_SYNC_INTERVAL"), c"Synchronize frame presentation with display refresh rate to reduce screen tearing. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_PERF_HUD"), c"Performance Overlay"),
     (joaat_lower("LP_GFX_DESC_PERF_HUD"), c"Display the LivingPrism live FPS counter, telemetry bar, or frametime graph. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_GAMMA"), c"Gamma"),
@@ -528,27 +530,27 @@ const RAW_ENGLISH_TEXTS: &[(u32, &CStr)] = &[
     (joaat_lower("LP_GFX_OPT_EXPOSURE"), c"Exposure"),
     (joaat_lower("LP_GFX_DESC_EXPOSURE"), c"Adjust final image brightness immediately in EV stops."),
     (joaat_lower("LP_GFX_OPT_HDR"), c"HDR10"),
-    (joaat_lower("LP_GFX_DESC_HDR"), c"Enable HDR10 output on supported displays for wider contrast and color. Requires restart."),
+    (joaat_lower("LP_GFX_DESC_HDR"), c"Enable HDR10 output on supported displays for wider contrast and color. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_HDR_PAPER_WHITE"), c"HDR Paper White"),
     (joaat_lower("LP_GFX_DESC_HDR_PAPER_WHITE"), c"Brightness of menus and HUD elements in HDR10 mode (in nits). Applies immediately."),
     (joaat_lower("LP_GFX_OPT_HDR_PEAK_NITS"), c"HDR Peak Brightness"),
-    (joaat_lower("LP_GFX_DESC_HDR_PEAK_NITS"), c"Target peak display brightness in nits for HDR tone mapping. Requires restart."),
+    (joaat_lower("LP_GFX_DESC_HDR_PEAK_NITS"), c"Target peak display brightness in nits for HDR tone mapping. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_FOV_THIRD_ON_FOOT"), c"Field of View (On Foot)"),
     (joaat_lower("LP_GFX_DESC_FOV_THIRD_ON_FOOT"), c"Horizontal camera field of view while on foot. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_FOV_THIRD_VEHICLE"), c"Field of View (Vehicle)"),
     (joaat_lower("LP_GFX_DESC_FOV_THIRD_VEHICLE"), c"Horizontal camera field of view while driving. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_UPSCALER"), c"Upscaler"),
-    (joaat_lower("LP_GFX_DESC_UPSCALER"), c"Super-resolution upscaling technology used to improve frame rate and image clarity."),
+    (joaat_lower("LP_GFX_DESC_UPSCALER"), c"Super-resolution upscaling technology used to improve frame rate and image clarity. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_UPSCALER_MODE"), c"Upscaler Quality"),
-    (joaat_lower("LP_GFX_DESC_UPSCALER_MODE"), c"Internal render scale preset relative to output display resolution."),
+    (joaat_lower("LP_GFX_DESC_UPSCALER_MODE"), c"Internal render scale preset relative to output display resolution. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_UPSCALER_SHARPENING"), c"Sharpness"),
     (joaat_lower("LP_GFX_DESC_UPSCALER_SHARPENING"), c"Post-upscale sharpening strength for crisp fine detail. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_RAY_RECONSTRUCTION"), c"Ray Reconstruction"),
-    (joaat_lower("LP_GFX_DESC_RAY_RECONSTRUCTION"), c"AI-accelerated ray-traced reflection and shadow denoising for sharper lighting. Applies immediately."),
+    (joaat_lower("LP_GFX_DESC_RAY_RECONSTRUCTION"), c"AI-accelerated ray-traced reflection and shadow denoising for sharper lighting. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_FRAME_GENERATION"), c"Frame Generation"),
-    (joaat_lower("LP_GFX_DESC_FRAME_GENERATION"), c"Generate additional intermediate frames to increase perceived smoothness. Applies immediately."),
+    (joaat_lower("LP_GFX_DESC_FRAME_GENERATION"), c"Generate additional intermediate frames to increase perceived smoothness (3x-6x requires MVFG or DLSS MFG, experimental). Applies immediately."),
     (joaat_lower("LP_GFX_OPT_FRAME_GENERATOR"), c"Frame Generator"),
-    (joaat_lower("LP_GFX_DESC_FRAME_GENERATOR"), c"Select the frame generation technology (FSR or DLSS). Applies immediately."),
+    (joaat_lower("LP_GFX_DESC_FRAME_GENERATOR"), c"Select the frame generation technology: FSR, DLSS, MVFG, or Ditto. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_ANTILAG2"), c"AMD Anti-Lag 2"),
     (joaat_lower("LP_GFX_DESC_ANTILAG2"), c"Reduce input-to-display latency on AMD Radeon graphics cards. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_REFLEX"), c"NVIDIA Reflex"),
@@ -558,31 +560,31 @@ const RAW_ENGLISH_TEXTS: &[(u32, &CStr)] = &[
     (joaat_lower("LP_GFX_OPT_OBJECT_DETAIL_DISTANCE"), c"View Distance"),
     (joaat_lower("LP_GFX_DESC_OBJECT_DETAIL_DISTANCE"), c"Distance scale at which distant world objects retain high detail. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_GLOBAL_ILLUMINATION_QUALITY"), c"Global Illumination"),
-    (joaat_lower("LP_GFX_DESC_GLOBAL_ILLUMINATION_QUALITY"), c"Quality of indirect bounced lighting across the environment."),
+    (joaat_lower("LP_GFX_DESC_GLOBAL_ILLUMINATION_QUALITY"), c"Quality of indirect bounced lighting across the environment. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_LIGHTING_QUALITY"), c"Lighting Quality"),
     (joaat_lower("LP_GFX_DESC_LIGHTING_QUALITY"), c"Precision and detail of dynamic light sources. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_REFLECTION_QUALITY"), c"Reflection Quality"),
-    (joaat_lower("LP_GFX_DESC_REFLECTION_QUALITY"), c"Resolution and fidelity of reflections on vehicles, glass, and surfaces."),
+    (joaat_lower("LP_GFX_DESC_REFLECTION_QUALITY"), c"Resolution and fidelity of reflections on vehicles, glass, and surfaces. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_MIRROR_QUALITY"), c"Mirror Quality"),
-    (joaat_lower("LP_GFX_DESC_MIRROR_QUALITY"), c"Fidelity of reflections rendered inside mirrors."),
+    (joaat_lower("LP_GFX_DESC_MIRROR_QUALITY"), c"Fidelity of reflections rendered inside mirrors. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_DIRECTIONAL_SHADOW_QUALITY"), c"Sun Shadows"),
-    (joaat_lower("LP_GFX_DESC_DIRECTIONAL_SHADOW_QUALITY"), c"Resolution and distance of directional sunlight shadows."),
+    (joaat_lower("LP_GFX_DESC_DIRECTIONAL_SHADOW_QUALITY"), c"Resolution and distance of directional sunlight shadows. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_LOCAL_SHADOW_QUALITY"), c"Local Shadows"),
-    (joaat_lower("LP_GFX_DESC_LOCAL_SHADOW_QUALITY"), c"Resolution and quality of shadows cast by nearby lights."),
+    (joaat_lower("LP_GFX_DESC_LOCAL_SHADOW_QUALITY"), c"Resolution and quality of shadows cast by nearby lights. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_SHADOW_SOFT_SHADOWS"), c"Soft Shadows"),
-    (joaat_lower("LP_GFX_DESC_SHADOW_SOFT_SHADOWS"), c"Softness and penumbra quality of shadow edges."),
+    (joaat_lower("LP_GFX_DESC_SHADOW_SOFT_SHADOWS"), c"Softness and penumbra quality of shadow edges. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_RT_DIRECTIONAL_SHADOWS"), c"RT Sun Shadows"),
-    (joaat_lower("LP_GFX_DESC_RT_DIRECTIONAL_SHADOWS"), c"Quality of ray-traced directional sunlight shadows. Applies immediately."),
+    (joaat_lower("LP_GFX_DESC_RT_DIRECTIONAL_SHADOWS"), c"Quality of ray-traced directional sunlight shadows. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_RT_LOCAL_SHADOWS"), c"RT Local Shadows"),
-    (joaat_lower("LP_GFX_DESC_RT_LOCAL_SHADOWS"), c"Quality of ray-traced local light shadows. Requires restarting the game."),
+    (joaat_lower("LP_GFX_DESC_RT_LOCAL_SHADOWS"), c"Quality of ray-traced local light shadows. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_RT_DYNAMIC_SHADOWS"), c"RT Dynamic Shadows"),
-    (joaat_lower("LP_GFX_DESC_RT_DYNAMIC_SHADOWS"), c"Enable ray-traced shadows for moving characters and objects. Applies immediately."),
+    (joaat_lower("LP_GFX_DESC_RT_DYNAMIC_SHADOWS"), c"Enable ray-traced shadows for moving characters and objects. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_BVH_QUALITY"), c"Ray Tracing Detail"),
-    (joaat_lower("LP_GFX_DESC_BVH_QUALITY"), c"Geometric detail level included in ray-tracing structures. Applies immediately."),
+    (joaat_lower("LP_GFX_DESC_BVH_QUALITY"), c"Geometric detail level included in ray-tracing structures. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_VOLUMETRICS_QUALITY"), c"Volumetrics"),
     (joaat_lower("LP_GFX_DESC_VOLUMETRICS_QUALITY"), c"Quality of volumetric fog, atmosphere, and light shafts. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_VOLUMETRICS_LIGHTING_QUALITY"), c"Volumetric Lighting"),
-    (joaat_lower("LP_GFX_DESC_VOLUMETRICS_LIGHTING_QUALITY"), c"Quality of lighting interactions within volumetric fog."),
+    (joaat_lower("LP_GFX_DESC_VOLUMETRICS_LIGHTING_QUALITY"), c"Quality of lighting interactions within volumetric fog. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_WATER_QUALITY"), c"Water Quality"),
     (joaat_lower("LP_GFX_DESC_WATER_QUALITY"), c"Overall visual detail and simulation quality of water. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_WATER_REFLECTION_SSR"), c"Water Reflections"),
@@ -590,7 +592,7 @@ const RAW_ENGLISH_TEXTS: &[(u32, &CStr)] = &[
     (joaat_lower("LP_GFX_OPT_PARTICLE_QUALITY"), c"Particle Quality"),
     (joaat_lower("LP_GFX_DESC_PARTICLE_QUALITY"), c"Density and visual fidelity of smoke, sparks, and effects. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_SUBSURFACE_SCATTER_QUALITY"), c"Subsurface Scattering"),
-    (joaat_lower("LP_GFX_DESC_SUBSURFACE_SCATTER_QUALITY"), c"Quality of light scattering through skin and foliage."),
+    (joaat_lower("LP_GFX_DESC_SUBSURFACE_SCATTER_QUALITY"), c"Quality of light scattering through skin and foliage. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_TESSELLATION"), c"Tessellation"),
     (joaat_lower("LP_GFX_DESC_TESSELLATION"), c"Geometric surface detail on roads, terrain, and structures. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_FUR_DISPLAY_QUALITY"), c"Fur Quality"),
@@ -604,7 +606,7 @@ const RAW_ENGLISH_TEXTS: &[(u32, &CStr)] = &[
     (joaat_lower("LP_GFX_OPT_GRASS_LOD"), c"Grass Detail"),
     (joaat_lower("LP_GFX_DESC_GRASS_LOD"), c"Draw distance and density scale for grass. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_MOTION_BLUR"), c"Motion Blur"),
-    (joaat_lower("LP_GFX_DESC_MOTION_BLUR"), c"Toggle camera and movement motion blur."),
+    (joaat_lower("LP_GFX_DESC_MOTION_BLUR"), c"Toggle camera and movement motion blur. (Restart required)"),
     (joaat_lower("LP_GFX_OPT_FILM_GRAIN"), c"Film Grain"),
     (joaat_lower("LP_GFX_DESC_FILM_GRAIN"), c"Toggle subtle cinematic film grain effect. Applies immediately."),
     (joaat_lower("LP_GFX_OPT_VIGNETTE"), c"Vignette"),
@@ -1046,6 +1048,144 @@ static PAUSE_ON_INIT_BOOLS_ORIG: AtomicUsize = AtomicUsize::new(0);
 static PAUSE_ON_UPDATE_BOOLS_ORIG: AtomicUsize = AtomicUsize::new(0);
 static PAUSE_UPDATE_BOOL0_ORIG: AtomicUsize = AtomicUsize::new(0);
 static STORE_CONDITION_ORIG: AtomicUsize = AtomicUsize::new(0);
+static ACCOUNT_PICKER_ON_EVENT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static LANDING_PICKER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Remaps the landing-screen bottom bar `"Account Picker"` text hash
+/// (`0x52F6_0F96`) to `landing_settings` (`0xFBA3_FBFE` = `"Settings"` / `"الإعدادات"`)
+/// whenever the `[Y]` redirect hook is active.
+#[inline]
+const fn remap_text_hash(hash: u32, landing_active: bool) -> u32 {
+    if landing_active && hash == LANDING_ACCOUNT_PICKER_TEXT_HASH {
+        SETTINGS_TEXT_HASH
+    } else {
+        hash
+    }
+}
+
+type WriteTagFn = extern "system" fn(*mut u32);
+type CheckPtrFn = extern "system" fn(*const c_void) -> u8;
+type RttiIsTypeFn = extern "system" fn(*mut c_void, *const u32) -> u8;
+
+/// Replicates Rockstar's exact 2-step RTTI check from `0x027ED5F0` (`0x02390CA0`
+/// + `event->vtable[0]`, null-check `payload = *(event + 0x18)` + `0x00299090`,
+/// `0x0237A0B0` + `payload->vtable[0]`) and returns `Some(*(u32*)(payload + 8))`
+/// when matched, or `None` on any non-matching event or null pointer.
+unsafe fn extract_landing_action_hash(
+    event: *mut c_void,
+    event_type_tag: WriteTagFn,
+    payload_non_null: CheckPtrFn,
+    payload_type_tag: WriteTagFn,
+    event_payload_at: usize,
+    payload_action_at: usize,
+) -> Option<u32> {
+    if event.is_null() {
+        return None;
+    }
+    let mut tag1: u32 = 0;
+    event_type_tag(&raw mut tag1);
+    // SAFETY: `event` is a non-null polymorphic `fwui` event object.
+    let ev_vt = unsafe { *event.cast::<*const usize>() };
+    if ev_vt.is_null() {
+        return None;
+    }
+    let ev_is_type_addr = unsafe { *ev_vt };
+    if ev_is_type_addr == 0 {
+        return None;
+    }
+    let ev_is_type: RttiIsTypeFn = unsafe { std::mem::transmute(ev_is_type_addr) };
+    if ev_is_type(event, &raw const tag1) == 0 {
+        return None;
+    }
+
+    // SAFETY: verified event type carries payload pointer at `+0x18`.
+    let payload = unsafe {
+        event
+            .cast::<u8>()
+            .add(event_payload_at)
+            .cast::<*mut c_void>()
+            .read_unaligned()
+    };
+    if payload.is_null() || payload_non_null(payload) == 0 {
+        return None;
+    }
+
+    let mut tag2: u32 = 0;
+    payload_type_tag(&raw mut tag2);
+    // SAFETY: `payload` is a non-null polymorphic payload object.
+    let pl_vt = unsafe { *payload.cast::<*const usize>() };
+    if pl_vt.is_null() {
+        return None;
+    }
+    let pl_is_type_addr = unsafe { *pl_vt };
+    if pl_is_type_addr == 0 {
+        return None;
+    }
+    let pl_is_type: RttiIsTypeFn = unsafe { std::mem::transmute(pl_is_type_addr) };
+    if pl_is_type(payload, &raw const tag2) == 0 {
+        return None;
+    }
+
+    // SAFETY: verified payload type carries `action_hash: u32` at `+0x08`.
+    let action_hash = unsafe {
+        payload
+            .cast::<u8>()
+            .add(payload_action_at)
+            .cast::<u32>()
+            .read_unaligned()
+    };
+    Some(action_hash)
+}
+
+extern "system" fn account_picker_on_event_detour(this: *mut c_void, event: *mut c_void) {
+    type Orig = extern "system" fn(*mut c_void, *mut c_void);
+    // SAFETY: saved by `larp_loader::detour` with matching Win64 ABI.
+    let orig: Orig =
+        unsafe { std::mem::transmute(ACCOUNT_PICKER_ON_EVENT_ORIG.load(Ordering::Acquire)) };
+    if this.is_null() || event.is_null() {
+        return;
+    }
+    let base = IMAGE_BASE.load(Ordering::Acquire);
+    if base != 0
+        && let Some(spec) = SPEC.get()
+    {
+        let picker = spec.landing_account_picker;
+        // SAFETY: all 4 helper RVAs verified fail-closed against 1.0.2.1 bytes before install.
+        let event_type_tag: WriteTagFn =
+            unsafe { std::mem::transmute(base + picker.event_type_tag.rva) };
+        let payload_non_null: CheckPtrFn =
+            unsafe { std::mem::transmute(base + picker.payload_non_null.rva) };
+        let payload_type_tag: WriteTagFn =
+            unsafe { std::mem::transmute(base + picker.payload_type_tag.rva) };
+
+        if let Some(action_hash) = unsafe {
+            extract_landing_action_hash(
+                event,
+                event_type_tag,
+                payload_non_null,
+                payload_type_tag,
+                picker.event_payload_at,
+                picker.payload_action_at,
+            )
+        } && action_hash == picker.action_hash
+        {
+            if ACTIVE_SETTINGS_SCREEN.load(Ordering::Acquire) == 0 {
+                // On GTA VI 1.0.2.1's pre-game Landing Screen (`boot_flow`), the
+                // in-game pause/settings Scaleform `.gfx` assets are not yet
+                // mounted, so launching `settings_menu` renders blank grey.
+                // Opening LivingPrism's standalone GPU-rendered Settings overlay
+                // gives instant 120 FPS access to all settings with clean `[B]` return.
+                larp_hle::settings::open_landing_settings_menu();
+                tracing::info!(
+                    "hook: landing [Y] Account Picker opened standalone LivingPrism Settings overlay"
+                );
+            }
+            // Return without calling `orig` so `0x0220F510` is skipped and `[this+0x80]` stays 0.
+            return;
+        }
+    }
+    orig(this, event);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PauseHideProbe {
@@ -1863,6 +2003,7 @@ extern "system" fn find_text_entry_detour(
     type Orig = extern "system" fn(*mut c_void, u32, *mut c_void) -> *const c_void;
     // SAFETY: saved by `larp_loader::detour` with matching Win64 ABI.
     let orig: Orig = unsafe { std::mem::transmute(FIND_TEXT_ENTRY_ORIG.load(Ordering::Acquire)) };
+    let hash = remap_text_hash(hash, LANDING_PICKER_INSTALLED.load(Ordering::Acquire));
     // Always query the title (and `ArabicVice` via `0x037580D0`) FIRST.
     let res = orig(db, hash, out_ref);
     if !res.is_null() {
@@ -1876,6 +2017,7 @@ extern "system" fn get_text_detour(db: *mut c_void, hash: u32, raw_flag: u8) -> 
     type Orig = extern "system" fn(*mut c_void, u32, u8) -> *const c_char;
     // SAFETY: saved by `larp_loader::detour` with matching Win64 ABI.
     let orig: Orig = unsafe { std::mem::transmute(GET_TEXT_ORIG.load(Ordering::Acquire)) };
+    let hash = remap_text_hash(hash, LANDING_PICKER_INSTALLED.load(Ordering::Acquire));
     // Always query the title (and `ArabicVice` via `0x037580D0`) FIRST.
     let res = orig(db, hash, raw_flag);
     if !res.is_null() {
@@ -2084,6 +2226,45 @@ pub fn install(blake3_hex: &str, base: usize) {
     );
 
     install_pause_hide_probe(base, spec.pause_menu_probe);
+    install_landing_account_picker(base, spec.landing_account_picker);
+}
+
+/// Installs the fail-closed landing-screen `[Y]` `Account Picker` -> `Settings`
+/// redirect after verifying all 5 GTA VI `1.0.2.1` RVAs/prologues.
+fn install_landing_account_picker(base: usize, picker: LandingAccountPicker) {
+    for (name, f) in [
+        ("LandingAccountPicker::OnEvent", picker.account_picker_on_event),
+        ("LandingAccountPicker::EventTypeTag", picker.event_type_tag),
+        ("LandingAccountPicker::PayloadNonNull", picker.payload_non_null),
+        ("LandingAccountPicker::PayloadTypeTag", picker.payload_type_tag),
+    ] {
+        if !verify_signature(base, name, f) {
+            tracing::warn!("hook: aborting LandingAccountPicker -> Settings install (fail-closed)");
+            return;
+        }
+    }
+    // SAFETY: all 4 prologues verified above and no title thread runs yet.
+    if let Err(error) = unsafe {
+        larp_loader::detour(
+            base + picker.account_picker_on_event.rva,
+            picker.account_picker_on_event.entry,
+            picker.account_picker_on_event.rip_relative,
+            account_picker_on_event_detour as *const () as usize,
+            &ACCOUNT_PICKER_ON_EVENT_ORIG,
+        )
+    } {
+        tracing::warn!(
+            %error,
+            "hook: failed installing LandingAccountPicker::OnEvent at title+{:#x}",
+            picker.account_picker_on_event.rva
+        );
+        return;
+    }
+    LANDING_PICKER_INSTALLED.store(true, Ordering::Release);
+    tracing::info!(
+        on_event = format_args!("+{:#x}", picker.account_picker_on_event.rva),
+        "hook: installed LandingAccountPicker [Y] -> Settings overlay redirect"
+    );
 }
 
 fn install_pause_hide_probe(base: usize, probe: PauseMenuProbe) {
@@ -2217,7 +2398,7 @@ mod tests {
             assert!(!cstr.to_bytes().is_empty(), "text string must not be empty");
             assert!(seen.insert(h), "duplicate LP_GFX hash {h:#010x}");
         }
-        assert_eq!(RAW_ENGLISH_TEXTS.len(), 241);
+        assert_eq!(RAW_ENGLISH_TEXTS.len(), 242);
         assert_eq!(text_table().len(), RAW_ENGLISH_TEXTS.len());
 
         // Verify binary search and CTextEntry vtable layout.
@@ -2638,5 +2819,278 @@ mod tests {
         assert_eq!(probe_setter_rva(PauseHideProbe::Bool5, g.pause_menu_probe), Some(0x23A_D310));
         assert_eq!(probe_setter_rva(PauseHideProbe::Bool9, g.pause_menu_probe), Some(0x23A_D350));
         assert_eq!(probe_setter_rva(PauseHideProbe::Bool10, g.pause_menu_probe), Some(0x23A_D360));
+    }
+
+    #[test]
+    fn landing_text_remap_and_settings_fallback_are_exact() {
+        assert_eq!(joaat_lower("landing_settings"), SETTINGS_TEXT_HASH);
+        assert_eq!(SETTINGS_TEXT_HASH, 0xFBA3_FBFE);
+        assert_eq!(joaat_lower("settings_menu"), 0x7241_7E17);
+        assert_eq!(joaat_lower("settings_main"), 0x9AFD_2B97);
+        assert_eq!(LANDING_ACCOUNT_PICKER_TEXT_HASH, 0x52F6_0F96);
+
+        assert_eq!(remap_text_hash(0x52F6_0F96, true), 0xFBA3_FBFE);
+        assert_eq!(remap_text_hash(0x52F6_0F96, false), 0x52F6_0F96);
+        assert_eq!(remap_text_hash(0x1234_5678, true), 0x1234_5678);
+
+        let rec = lookup_text_record(SETTINGS_TEXT_HASH).expect("Settings fallback entry");
+        let text = unsafe { CStr::from_ptr(rec.entry.text) }.to_str().unwrap();
+        assert_eq!(text, "Settings");
+    }
+
+    #[test]
+    fn all_restart_required_native_descriptions_match_settings_when_classification() {
+        let expected_restart: HashSet<&str> = [
+            "resolution",
+            "sync_interval",
+            "hdr",
+            "hdr_peak_nits",
+            "upscaler",
+            "upscaler_mode",
+            "ray_reconstruction",
+            "frame_generator",
+            "global_illumination_quality",
+            "reflection_quality",
+            "mirror_quality",
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "shadow_soft_shadows",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+            "rt_dynamic_shadows",
+            "bvh_quality",
+            "volumetrics_lighting_quality",
+            "subsurface_scatter_quality",
+            "motion_blur",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut seen_restart = HashSet::new();
+        for tab in TABS {
+            for sec in tab.sections {
+                for row in sec.rows {
+                    let rec = lookup_text_record(row.desc_hash).expect("desc exists");
+                    let desc = unsafe { CStr::from_ptr(rec.entry.text) }.to_str().unwrap();
+                    let is_restart_row = if matches!(row.key, "display_mode" | "perf_overlay") {
+                        false
+                    } else {
+                        let s = larp_game::settings::SETTINGS
+                            .iter()
+                            .find(|s| s.key == row.key)
+                            .expect("setting exists");
+                        !matches!(s.when, larp_game::settings::When::Now)
+                    };
+                    if is_restart_row {
+                        seen_restart.insert(row.key);
+                        assert!(
+                            desc.ends_with("(Restart required)"),
+                            "{} must end with '(Restart required)': {desc}",
+                            row.key
+                        );
+                        assert!(
+                            !desc.contains("Applies immediately"),
+                            "{} must not claim 'Applies immediately': {desc}",
+                            row.key
+                        );
+                    } else {
+                        assert!(
+                            !desc.contains("Restart required"),
+                            "live row {} must not say 'Restart required': {desc}",
+                            row.key
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(seen_restart, expected_restart);
+
+        let fg_tech = unsafe {
+            CStr::from_ptr(
+                lookup_text_record(joaat_lower("LP_GFX_DESC_FRAME_GENERATOR"))
+                    .unwrap()
+                    .entry
+                    .text,
+            )
+        }
+        .to_str()
+        .unwrap();
+        assert!(fg_tech.contains("FSR, DLSS, MVFG, or Ditto"), "{fg_tech}");
+        assert!(fg_tech.ends_with("(Restart required)"), "{fg_tech}");
+
+        let fg_mult = unsafe {
+            CStr::from_ptr(
+                lookup_text_record(joaat_lower("LP_GFX_DESC_FRAME_GENERATION"))
+                    .unwrap()
+                    .entry
+                    .text,
+            )
+        }
+        .to_str()
+        .unwrap();
+        assert!(fg_mult.contains("3x-6x"), "{fg_mult}");
+        assert!(fg_mult.contains("MVFG"), "{fg_mult}");
+    }
+
+    #[test]
+    fn landing_account_picker_rtti_extract_and_hook_prologues_are_valid() {
+        let g = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.settings_graphics_tab)
+            .expect("1.0.2.1 spec");
+        let lp = g.landing_account_picker;
+        assert_eq!(lp.account_picker_on_event.rva, 0x027E_D5F0);
+        assert_eq!(
+            lp.account_picker_on_event.entry,
+            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8D, 0x5C, 0x24, 0x30]
+        );
+        assert_eq!(lp.launch_uiapp_by_hash.rva, 0x01DB_5050);
+        assert_eq!(
+            lp.launch_uiapp_by_hash.entry,
+            &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48]
+        );
+        assert_eq!(lp.event_type_tag.rva, 0x0239_0CA0);
+        assert_eq!(lp.payload_non_null.rva, 0x0029_9090);
+        assert_eq!(lp.payload_type_tag.rva, 0x0237_A0B0);
+
+        const EV_TAG: u32 = 0xFF69_90D1;
+        const PL_TAG: u32 = 0x1122_3344;
+
+        extern "system" fn write_ev_tag(out: *mut u32) {
+            unsafe { *out = EV_TAG };
+        }
+        extern "system" fn write_pl_tag(out: *mut u32) {
+            unsafe { *out = PL_TAG };
+        }
+        extern "system" fn check_non_null(p: *const c_void) -> u8 {
+            u8::from(!p.is_null())
+        }
+        extern "system" fn mock_ev_is_type(_this: *mut c_void, tag: *const u32) -> u8 {
+            u8::from(unsafe { *tag } == EV_TAG)
+        }
+        extern "system" fn mock_pl_is_type(_this: *mut c_void, tag: *const u32) -> u8 {
+            u8::from(unsafe { *tag } == PL_TAG)
+        }
+        extern "system" fn mock_is_type_false(_this: *mut c_void, _tag: *const u32) -> u8 {
+            0
+        }
+
+        #[repr(C)]
+        struct FakePayload {
+            vt: *const usize,
+            action_hash: u32,
+        }
+        #[repr(C)]
+        struct FakeEvent {
+            vt: *const usize,
+            _pad: [usize; 2],
+            payload: *mut c_void,
+        }
+
+        let ev_vt_ok: [usize; 1] = [mock_ev_is_type as *const () as usize];
+        let ev_vt_no: [usize; 1] = [mock_is_type_false as *const () as usize];
+        let pl_vt_ok: [usize; 1] = [mock_pl_is_type as *const () as usize];
+        let pl_vt_no: [usize; 1] = [mock_is_type_false as *const () as usize];
+
+        let mut payload = FakePayload {
+            vt: pl_vt_ok.as_ptr(),
+            action_hash: lp.action_hash,
+        };
+        let mut event = FakeEvent {
+            vt: ev_vt_ok.as_ptr(),
+            _pad: [0; 2],
+            payload: (&raw mut payload).cast(),
+        };
+
+        // Valid 2-step RTTI event extracts exact action hash (`0x069B_5B5B`).
+        assert_eq!(
+            unsafe {
+                extract_landing_action_hash(
+                    (&raw mut event).cast(),
+                    write_ev_tag,
+                    check_non_null,
+                    write_pl_tag,
+                    lp.event_payload_at,
+                    lp.payload_action_at,
+                )
+            },
+            Some(0x069B_5B5B)
+        );
+
+        // Unrelated action (e.g. `[X]` Narration) extracts cleanly without matching `[Y]`.
+        unsafe { (*event.payload.cast::<FakePayload>()).action_hash = 0x4B5E_6BCA };
+        assert_eq!(
+            unsafe {
+                extract_landing_action_hash(
+                    (&raw mut event).cast(),
+                    write_ev_tag,
+                    check_non_null,
+                    write_pl_tag,
+                    lp.event_payload_at,
+                    lp.payload_action_at,
+                )
+            },
+            Some(0x4B5E_6BCA)
+        );
+
+        // Failed step-2 RTTI returns None.
+        unsafe { (*event.payload.cast::<FakePayload>()).vt = pl_vt_no.as_ptr() };
+        assert_eq!(
+            unsafe {
+                extract_landing_action_hash(
+                    (&raw mut event).cast(),
+                    write_ev_tag,
+                    check_non_null,
+                    write_pl_tag,
+                    lp.event_payload_at,
+                    lp.payload_action_at,
+                )
+            },
+            None
+        );
+
+        // Null payload returns None.
+        event.payload = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                extract_landing_action_hash(
+                    (&raw mut event).cast(),
+                    write_ev_tag,
+                    check_non_null,
+                    write_pl_tag,
+                    lp.event_payload_at,
+                    lp.payload_action_at,
+                )
+            },
+            None
+        );
+
+        // Failed step-1 RTTI and null event return None.
+        event.vt = ev_vt_no.as_ptr();
+        assert_eq!(
+            unsafe {
+                extract_landing_action_hash(
+                    (&raw mut event).cast(),
+                    write_ev_tag,
+                    check_non_null,
+                    write_pl_tag,
+                    lp.event_payload_at,
+                    lp.payload_action_at,
+                )
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                extract_landing_action_hash(
+                    std::ptr::null_mut(),
+                    write_ev_tag,
+                    check_non_null,
+                    write_pl_tag,
+                    lp.event_payload_at,
+                    lp.payload_action_at,
+                )
+            },
+            None
+        );
     }
 }

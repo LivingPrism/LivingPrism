@@ -1218,7 +1218,9 @@ void testTextMetaDataStoreDumper() {
         CHECK(nLive >= 3500);
         CHECK(livePack.labelCount() == nLive);  // 0 duplicate hashes in generated TSV!
         CHECK(livePack.findLabelText(0x52F60F96u) != nullptr);
-        CHECK(std::string(livePack.findLabelText(0x52F60F96u)) == av::shaper::shapeVisualRtlUtf8("اختيار الحساب"));
+        const std::string lbl52f6(livePack.findLabelText(0x52F60F96u));
+        CHECK(lbl52f6 == av::shaper::shapeVisualRtlUtf8("الإعدادات") ||
+              lbl52f6 == av::shaper::shapeVisualRtlUtf8("اختيار الحساب"));
         CHECK(livePack.findLabelText(0x85D37A2Bu) != nullptr);
         CHECK(std::string(livePack.findLabelText(0x85D37A2Bu)) == av::shaper::shapeVisualRtlUtf8("السرد الصوتي (إيقاف)"));
         CHECK(livePack.findLabelText(0x1BED45EDu) != nullptr);

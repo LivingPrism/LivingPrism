@@ -114,6 +114,31 @@ pub fn open_graphics_menu() {
     }
 }
 
+/// Opens the standalone GPU-rendered LivingPrism Settings overlay directly from
+/// the pre-game Landing Screen `[Y]` (`Settings` / `الإعدادات`) prompt, where
+/// GTA VI's pause/settings Scaleform `.gfx` assets are not yet mounted.
+/// Closes cleanly on `[B]` / `Esc` back to the Landing Screen with zero soft-lock.
+pub fn open_landing_settings_menu() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    let was_open = s.menu.open;
+    s.menu.open = true;
+    s.menu.in_tab = false;
+    s.menu.opened_from_hook = true;
+    s.menu.swallow = None;
+    s.menu.note = None;
+    s.menu.review = None;
+    s.menu.look.choosing = None;
+    s.menu.look.ask_reset = false;
+    super::set_menu_open(true);
+    if !was_open {
+        show(s);
+        tracing::info!("settings: opened standalone Landing Settings overlay");
+    }
+}
+
 /// Closes the in-tab Graphics overlay cleanly when the game switches to
 /// another Settings tab or exits `CSettingsScreen::Shutdown`. Never arms
 /// post-close input swallow so the game's tab switch / exit completes cleanly.
@@ -620,7 +645,7 @@ pub fn input_with_outcome(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> PollOu
 
     if s.menu.open && s.menu.opened_from_hook {
         s.menu.opened_from_hook = false;
-        const ENTRY_MASK: u32 = PREV_PAGE | NEXT_PAGE | CONFIRM | BACK | TOGGLE;
+        const ENTRY_MASK: u32 = PREV_PAGE | NEXT_PAGE | CONFIRM | BACK | TOGGLE | RESET;
         let activating = held & ENTRY_MASK;
         if activating != 0 {
             s.menu.held = activating;

@@ -35,7 +35,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, InTabHandoff, LEFT, NEXT_PAGE, PREV_PAGE, PollOutcome,
     RESET, RESET_ALL, RIGHT, TOGGLE, UP, close_graphics_menu, f10_debug_enabled, from_pad,
-    input_with_outcome, input_with_state, is_open, open_graphics_menu,
+    input_with_outcome, input_with_state, is_open, open_graphics_menu, open_landing_settings_menu,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow, set_f10_debug_override_for_test};
@@ -101,8 +101,8 @@ impl Opt {
             }
             w => w,
         };
-        if matches!(resolved, When::Reset) && d3d12_proxy_present() {
-            return When::Start("restart required while a D3D12 hook is active");
+        if matches!(resolved, When::Reset) && !live_reset_enabled() {
+            return When::Start("restart required to avoid live frame-reset GPU instability");
         }
         resolved
     }
@@ -1575,102 +1575,41 @@ fn opt_native_state(o: &Opt) -> NativeAaaOptionState {
 }
 
 #[cfg(test)]
-static D3D12_PROXY_TEST_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static LIVE_RESET_TEST_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
-/// Returns `true` when `module_path` resolves to the Windows inbox `d3d12.dll`
-/// under `%SystemRoot%\System32` or `%SystemRoot%\SysWOW64` (tolerating `\\?\`
-/// extended-path prefixes, forward slashes, and ASCII case differences).
-fn is_system_d3d12_path(module_path: &str, system_root: &str) -> bool {
-    let norm = |s: &str| {
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
-        stripped
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    };
-    let root = norm(system_root);
-    if root.is_empty() {
-        return false;
-    }
-    let path = norm(module_path);
-    path == format!(r"{root}\system32\d3d12.dll") || path == format!(r"{root}\syswow64\d3d12.dll")
+/// Parses the developer opt-in `LARP_LIVE_RESET` switch. Defaults to `false`
+/// (fail-closed) so all `When::Reset` settings defer to `When::Start` and
+/// write immediately to `settings.ini` for the next launch instead of
+/// triggering live mid-frame GPU frame resets (`0x887A0006` TDR).
+fn parse_live_reset(raw: Option<&str>) -> bool {
+    let Some(v) = raw else { return false };
+    let t = v.trim();
+    t == "1"
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
 }
 
-/// Detects whether a non-system `d3d12.dll` proxy (e.g. OptiScaler / AMDNR) is
-/// loaded in this process. Cached once `d3d12.dll` is actually loaded so an
-/// early pre-device query can never permanently latch `false`.
-fn d3d12_proxy_present() -> bool {
+/// Returns `true` ONLY when `LARP_LIVE_RESET=1` is explicitly opted in for
+/// live frame-reset testing; defaults to `false` (safe `When::Start`).
+fn live_reset_enabled() -> bool {
     #[cfg(test)]
-    match D3D12_PROXY_TEST_OVERRIDE.load(Ordering::Relaxed) {
+    match LIVE_RESET_TEST_OVERRIDE.load(Ordering::Relaxed) {
         1 => return false,
         2 => return true,
         _ => {}
     }
 
-    #[cfg(windows)]
-    {
-        // 0 = d3d12.dll not yet observed loaded; 1 = inbox system32/syswow64; 2 = proxy hook.
-        static STATE: AtomicU8 = AtomicU8::new(0);
-        match STATE.load(Ordering::Acquire) {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-        use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-        use windows_sys::w;
-
-        // SAFETY: static NUL-terminated UTF-16 module name; handle is not owned/freed.
-        let module = unsafe { GetModuleHandleW(w!("d3d12.dll")) };
-        if module.is_null() {
-            return false;
-        }
-        let mut buf = vec![0u16; 512];
-        let mut len = 0usize;
-        while buf.len() <= 32768 {
-            // SAFETY: `module` is a live loaded HMODULE and `buf` holds `buf.len()` u16s.
-            let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-            if n == 0 {
-                return false;
-            }
-            if n < buf.len() {
-                len = n;
-                break;
-            }
-            buf.resize(buf.len() * 2, 0);
-        }
-        if len == 0 {
-            return false;
-        }
-        let module_path = String::from_utf16_lossy(&buf[..len]);
-
-        let mut sys_buf = [0u16; 260];
-        // SAFETY: `sys_buf` holds 260 UTF-16 code units.
-        let sys_len =
-            unsafe { GetSystemWindowsDirectoryW(sys_buf.as_mut_ptr(), sys_buf.len() as u32) } as usize;
-        let system_root = if sys_len > 0 && sys_len < sys_buf.len() {
-            String::from_utf16_lossy(&sys_buf[..sys_len])
-        } else {
-            std::env::var("SystemRoot")
-                .or_else(|_| std::env::var("WINDIR"))
-                .unwrap_or_else(|_| r"C:\Windows".to_owned())
-        };
-
-        let is_proxy = !is_system_d3d12_path(&module_path, &system_root);
-        STATE.store(if is_proxy { 2 } else { 1 }, Ordering::Release);
-        if is_proxy {
-            tracing::info!(
-                d3d12 = %module_path,
-                "settings: D3D12 proxy detected — deferring mid-frame When::Reset changes to next start to prevent GPU TDR"
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_live_reset(std::env::var("LARP_LIVE_RESET").ok().as_deref());
+        if on {
+            tracing::warn!(
+                "settings: LARP_LIVE_RESET=1 active — allowing experimental live When::Reset frame resets"
             );
         }
-        is_proxy
-    }
-
-    #[cfg(not(windows))]
-    {
-        false
-    }
+        on
+    })
 }
 
 /// Reads the live state of an AAA PC Graphics option by key for native
@@ -2443,11 +2382,13 @@ mod tests {
         assert!(!s0.locked);
         assert!(!s0.modified);
 
-        // Selecting index 2 ("on") updates live RR, marks modified, and writes settings.ini.
+        // Selecting index 2 ("on") persists `ray_reconstruction = on` to settings.ini
+        // and marks modified, while deferring live GPU pipeline rebuild to next start (`When::Start`).
+        larp_gpu::rr::ask(None);
         let s1 = super::set_aaa_option_by_index("ray_reconstruction", 2).expect("set on");
         assert_eq!(s1.index, 2);
         assert!(s1.modified);
-        assert!(larp_gpu::rr::asked());
+        assert!(!larp_gpu::rr::asked());
         let saved = std::fs::read_to_string(&settings_path).expect("settings.ini saved");
         assert!(saved.contains("ray_reconstruction = on"), "saved: {saved}");
 
@@ -2494,40 +2435,27 @@ mod tests {
     }
 
     #[test]
-    fn is_system_d3d12_path_classifies_inbox_vs_proxy_dlls_cleanly() {
-        assert!(super::is_system_d3d12_path(
-            r"C:\Windows\System32\d3d12.dll",
-            r"C:\Windows"
-        ));
-        assert!(super::is_system_d3d12_path(
-            r"\\?\C:\WINDOWS\SysWOW64\D3D12.DLL",
-            r"C:\Windows\"
-        ));
-        assert!(super::is_system_d3d12_path(
-            "c:/windows/system32/d3d12.dll",
-            r"C:\Windows"
-        ));
-        assert!(!super::is_system_d3d12_path(
-            r"C:\Games\LivingPrism\bin\d3d12.dll",
-            r"C:\Windows"
-        ));
-        assert!(!super::is_system_d3d12_path(
-            r"C:\Windows\System32\sub\d3d12.dll",
-            r"C:\Windows"
-        ));
-        assert!(!super::is_system_d3d12_path(
-            r"C:\Windows\System32\d3d12.dll",
-            ""
-        ));
+    fn parse_live_reset_defaults_off_and_accepts_explicit_opt_in() {
+        assert!(!super::parse_live_reset(None));
+        assert!(!super::parse_live_reset(Some("")));
+        assert!(!super::parse_live_reset(Some("0")));
+        assert!(!super::parse_live_reset(Some("off")));
+        assert!(!super::parse_live_reset(Some("false")));
+        assert!(!super::parse_live_reset(Some("bogus")));
+        assert!(super::parse_live_reset(Some("1")));
+        assert!(super::parse_live_reset(Some(" 1 ")));
+        assert!(super::parse_live_reset(Some("true")));
+        assert!(super::parse_live_reset(Some("ON")));
+        assert!(super::parse_live_reset(Some("yes")));
     }
 
     #[test]
-    fn opt_when_downgrades_reset_only_when_d3d12_proxy_present() {
+    fn opt_when_defers_all_reset_settings_to_start_unless_live_reset_opted_in() {
         let _globals = test_globals();
         struct ResetOverride;
         impl Drop for ResetOverride {
             fn drop(&mut self) {
-                super::D3D12_PROXY_TEST_OVERRIDE.store(0, Ordering::Relaxed);
+                super::LIVE_RESET_TEST_OVERRIDE.store(0, Ordering::Relaxed);
             }
         }
         let _guard = ResetOverride;
@@ -2544,33 +2472,74 @@ mod tests {
             }
         };
 
-        let sync = make_opt("sync_interval");
-        let gi = make_opt("global_illumination_quality");
-        let gamma = make_opt("gamma");
-        let rr = make_opt("ray_reconstruction");
-        let res = make_opt("resolution");
+        let reset_keys = [
+            "sync_interval",
+            "global_illumination_quality",
+            "mirror_quality",
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "shadow_soft_shadows",
+            "volumetrics_lighting_quality",
+            "subsurface_scatter_quality",
+            "motion_blur",
+        ];
+        let start_keys = [
+            "resolution",
+            "hdr",
+            "hdr_peak_nits",
+            "reflection_quality",
+            "ray_reconstruction",
+            "frame_generator",
+            "bvh_quality",
+            "rt_local_shadows",
+            "rt_dynamic_shadows",
+            "rt_directional_shadows",
+        ];
+        let live_keys = [
+            "frame_rate",
+            "gamma",
+            "exposure",
+            "hdr_paper_white",
+            "upscaler_sharpening",
+            "frame_generation",
+            "antilag2",
+            "reflex",
+        ];
 
-        // Without a D3D12 proxy: When::Reset stays Reset, When::Now stays Now.
-        super::D3D12_PROXY_TEST_OVERRIDE.store(1, Ordering::Relaxed);
-        assert_eq!(sync.when(true), When::Reset);
-        assert_eq!(gi.when(true), When::Reset);
-        assert_eq!(gamma.when(true), When::Now);
-        assert_eq!(rr.when(true), When::Now);
-        assert!(matches!(res.when(true), When::Start(_)));
+        // Default (`LARP_LIVE_RESET` unset / false): EVERY `When::Reset` defers to `When::Start`.
+        super::LIVE_RESET_TEST_OVERRIDE.store(1, Ordering::Relaxed);
+        for key in reset_keys {
+            assert_eq!(
+                make_opt(key).when(true),
+                When::Start("restart required to avoid live frame-reset GPU instability"),
+                "{key} must defer to When::Start by default"
+            );
+        }
+        for key in ["upscaler", "upscaler_mode"] {
+            assert!(
+                matches!(make_opt(key).when(true), When::Start(_)),
+                "{key} must defer to When::Start by default"
+            );
+        }
+        for key in start_keys {
+            assert!(matches!(make_opt(key).when(true), When::Start(_)), "{key}");
+        }
+        // Safe `When::Now` options MUST still apply immediately live!
+        for key in live_keys {
+            assert_eq!(make_opt(key).when(true), When::Now, "{key} must stay live");
+        }
 
-        // With a D3D12 proxy (e.g. OptiScaler / AMDNR): ONLY When::Reset downgrades to When::Start.
-        super::D3D12_PROXY_TEST_OVERRIDE.store(2, Ordering::Relaxed);
-        assert_eq!(
-            sync.when(true),
-            When::Start("restart required while a D3D12 hook is active")
-        );
-        assert_eq!(
-            gi.when(true),
-            When::Start("restart required while a D3D12 hook is active")
-        );
-        // When::Now options MUST still apply immediately live!
-        assert_eq!(gamma.when(true), When::Now);
-        assert_eq!(rr.when(true), When::Now);
-        assert!(matches!(res.when(true), When::Start(_)));
+        // Developer opt-in (`LARP_LIVE_RESET=1`): `When::Reset` settings stay `When::Reset`,
+        // while hard `When::Start` settings STILL stay `When::Start`.
+        super::LIVE_RESET_TEST_OVERRIDE.store(2, Ordering::Relaxed);
+        for key in reset_keys {
+            assert_eq!(make_opt(key).when(true), When::Reset, "{key} with LARP_LIVE_RESET=1");
+        }
+        for key in start_keys {
+            assert!(matches!(make_opt(key).when(true), When::Start(_)), "{key} stays When::Start even with LARP_LIVE_RESET=1");
+        }
+        for key in live_keys {
+            assert_eq!(make_opt(key).when(true), When::Now, "{key}");
+        }
     }
 }

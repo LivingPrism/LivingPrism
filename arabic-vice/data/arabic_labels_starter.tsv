@@ -4,7 +4,8 @@
 # Add extra user overrides in mods\ArabicVice\arabic_labels.tsv (loaded after starter pack).
 
 # ---- Live-Harvested GTA VI 1.0.2.1 Exact Hashes (Account Picker, Narration, Units) -----------
-0x52F60F96	اختيار الحساب	GTA VI 1.0.2.1: Account Picker
+0x52F60F96	اختيار الحساب	GTA VI 1.0.2.1: Account Picker (remapped to landing_settings when landing hook is active)
+0xFBA3FBFE	الإعدادات	GTA VI 1.0.2.1: landing_settings (Settings)
 0x85D37A2B	السرد الصوتي (إيقاف)	GTA VI 1.0.2.1: Screen Narration (Off)
 0x6A1A3EEA	بوصة	GTA VI 1.0.2.1: inch
 0x845E12D7	بوصة	GTA VI 1.0.2.1: in

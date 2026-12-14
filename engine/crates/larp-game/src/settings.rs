@@ -434,7 +434,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "Use Ray Reconstruction (DLSS-RR, Dani-RR, or AMD FSR-RR via OptiScaler) to denoise ray-traced reflections and shadows. Falls back to Super Resolution on cutscenes or non-HDR frames.",
         target: Target::RayReconstruction,
         choices: SWITCH,
-        when: When::Now,
+        when: When::Start("rebuilding ray reconstruction pipelines mid-frame can race GPU work"),
         env: Some("LARP_DLSS_RR"),
     },
     Setting {
@@ -568,7 +568,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
-        when: When::Now,
+        when: When::Start("switching frame generation backends mid-frame can race GPU work"),
         env: Some("LARP_FRAME_GENERATOR"),
     },
     Setting {
@@ -770,7 +770,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("changing reflection quality mid-frame can trigger a GPU device reset")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -778,7 +778,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Start("rebuilding ray-tracing acceleration structures mid-frame can trigger a GPU device reset")),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -809,7 +809,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Start("changing ray-traced sun shadows mid-frame can trigger a GPU device reset")),
     // Not When::Now: the title's set takes the field (it is not on the
     // title's restart list, so no frame reset is asked for), but the
     // picture keeps the old level until the renderer's resources are
@@ -817,7 +817,7 @@ pub const SETTINGS: &[Setting] = &[
     // shadows as they were, ultra from the start drew them blocky.
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
+    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Start("changing ray-traced moving shadows mid-frame can trigger a GPU device reset")),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
@@ -936,13 +936,64 @@ mod when_tests {
     }
 
     #[test]
-    fn ray_reconstruction_is_a_live_layer_switch_defaulting_off() {
+    fn ray_reconstruction_is_a_start_layer_switch_defaulting_off() {
         let s = SETTINGS.iter().find(|s| s.key == "ray_reconstruction").expect("ray_reconstruction option");
         assert_eq!((s.target, s.env), (super::Target::RayReconstruction, Some("LARP_DLSS_RR")));
         assert_eq!(s.target.layer_default(), Some("off"));
         assert!(!s.target.in_block());
-        assert!(matches!(s.when, When::Now));
+        assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
         assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+    }
+
+    #[test]
+    fn high_risk_gpu_mutation_settings_require_restart() {
+        for key in [
+            "reflection_quality",
+            "ray_reconstruction",
+            "frame_generator",
+            "bvh_quality",
+            "rt_dynamic_shadows",
+            "rt_directional_shadows",
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing setting {key}"));
+            assert!(
+                matches!(s.when, When::Start(_)),
+                "{key} must be When::Start(_), got {:?}",
+                s.when
+            );
+        }
+        // Verified-safe settings remain When::Now.
+        for key in [
+            "frame_rate",
+            "gamma",
+            "exposure",
+            "hdr_paper_white",
+            "fov_third_on_foot",
+            "fov_third_vehicle",
+            "upscaler_sharpening",
+            "frame_generation",
+            "antilag2",
+            "reflex",
+            "texture_detail",
+            "object_detail_distance",
+            "tessellation",
+            "tree_quality",
+            "grass_lod",
+            "decal_quality",
+            "fur_display_quality",
+            "hair_simulation_quality",
+            "lighting_quality",
+            "volumetrics_quality",
+            "water_quality",
+            "water_reflection_ssr",
+            "particle_quality",
+            "film_grain",
+            "vignette",
+            "lens_flares",
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing setting {key}"));
+            assert_eq!(s.when, When::Now, "{key} must stay When::Now");
+        }
     }
 }
 
