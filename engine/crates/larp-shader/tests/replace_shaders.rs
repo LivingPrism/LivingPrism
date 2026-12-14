@@ -1,12 +1,27 @@
-//! Static hygiene checks on `shaders/replace/`:
+//! Static hygiene and DXIL validation checks on `shaders/replace/`:
 //! - No replacement shader or include may use `[noinline]` (Golden Rule).
-//! - Retired broken pixel replacements (`456f02b52910aabc.pixel.hlsl`,
-//!   `7c649c422f6208e4.pixel.hlsl`) must remain deleted.
+//! - Structured Wave 1 replacements (`191ecaed66eea3b1.compute.hlsl`,
+//!   `7c649c422f6208e4.pixel.hlsl`, `456f02b52910aabc.pixel.hlsl`) use
+//!   `view_heap_layout.hlsli` with no hardcoded 1M view-heap sentinels, and both
+//!   their 1M and 2M (`heap-2097152`) DXILs validate cleanly with `dxil.dll`.
+//! - Consolidated RayQuery shaders declare zero `static RayQuery<` globals and
+//!   validate cleanly across both heap layouts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn shader_replace_out_dir(repo: &Path) -> PathBuf {
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("shader-replace"))
+        .filter(|d| d.is_dir())
+    {
+        return dir;
+    }
+    repo.join("target").join("shader-replace")
+}
 
 #[test]
-fn replacement_shaders_never_use_noinline_and_retired_pixels_stay_deleted() {
+fn replacement_shaders_never_use_noinline_and_wave1_structured_use_view_heap_layout() {
     let replace_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -18,14 +33,24 @@ fn replacement_shaders_never_use_noinline_and_retired_pixels_stay_deleted() {
         replace_dir.display()
     );
 
-    for retired in [
+    for structured in [
+        "191ecaed66eea3b1.compute.hlsl",
         "456f02b52910aabc.pixel.hlsl",
         "7c649c422f6208e4.pixel.hlsl",
     ] {
+        let path = replace_dir.join(structured);
+        assert!(path.is_file(), "expected structured replacement {}", path.display());
+        let text = std::fs::read_to_string(&path).expect("read structured shader");
         assert!(
-            !replace_dir.join(retired).exists(),
-            "retired pixel replacement {retired} must stay deleted"
+            text.contains("#include \"view_heap_layout.hlsli\""),
+            "{structured} must include view_heap_layout.hlsli for 1M + 2M dual-heap support"
         );
+        for sentinel in ["999999u", "606783u"] {
+            assert!(
+                !text.contains(sentinel),
+                "{structured} must not hardcode 1M heap sentinel {sentinel}"
+            );
+        }
     }
 
     let mut checked = 0usize;
@@ -58,11 +83,8 @@ fn wave1_rebuilt_replacement_dxils_validate_with_dxil_dll() {
     use larp_shader::dxbc::{Container, FourCC};
     use larp_shader::emit::validator::Validator;
 
-    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("shader-replace");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let out_dir = shader_replace_out_dir(&repo);
     if !out_dir.is_dir() {
         return;
     }
@@ -70,6 +92,9 @@ fn wave1_rebuilt_replacement_dxils_validate_with_dxil_dll() {
         return;
     };
     let hashes = [
+        "191ecaed66eea3b1.compute.dxil",
+        "456f02b52910aabc.pixel.dxil",
+        "7c649c422f6208e4.pixel.dxil",
         "32ed072b9f845048.compute.dxil",
         "6871d6e4b3ac9a10.compute.dxil",
         "926c46bab3b86bd6.compute.dxil",
@@ -107,7 +132,7 @@ fn wave1_rebuilt_replacement_dxils_validate_with_dxil_dll() {
             validated += 1;
         }
     }
-    assert_eq!(validated, 14);
+    assert_eq!(validated, hashes.len() * 2);
 }
 
 #[test]
@@ -117,7 +142,7 @@ fn consolidated_rayquery_shaders_have_no_static_globals_and_validate_with_dxil_d
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let src_dir = repo.join("shaders").join("replace");
-    let out_dir = repo.join("target").join("shader-replace");
+    let out_dir = shader_replace_out_dir(&repo);
     let expected = [
         ("3592426e3e9142d8.compute", 1usize),
         ("b58eb3ca6ee46427.compute", 1usize),

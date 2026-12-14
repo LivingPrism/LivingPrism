@@ -522,7 +522,7 @@ pub(crate) fn label(text: String) {
 }
 
 /// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
+pub(super) fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
 }
 
@@ -827,15 +827,42 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Both a cached load and a fresh compilation can enter the driver compiler.
+/// Keep the guard inside the attempt so a refused load still takes the usual
+/// fresh path and only a successful creation can replace its blob
+/// (GPL-3.0-or-later, ported from Project-Kovak / vodka-rdna bbd26617).
+pub(super) struct Attempt<'a> {
+    name: &'a str,
+    pub(super) cached: Option<&'a [u8]>,
+}
+
+impl Attempt<'_> {
+    /// The descriptor and everything it references must outlive this call.
+    pub(super) unsafe fn create(
+        &self,
+        desc: larp_shader::emit::host::PipelineDesc<'_>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let mode = if self.cached.is_some() { "load" } else { "make" };
+        // SAFETY: the caller supplies a live descriptor for this attempt.
+        unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned at once in every case.
-pub(crate) fn pipeline(
+pub(super) fn pipeline(
     name: &str,
     kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(
+        store(),
+        name,
+        kind,
+        |cached| create(Attempt { name, cached }),
+        cached_blob,
+    )
 }
 
 fn pipeline_in<T>(

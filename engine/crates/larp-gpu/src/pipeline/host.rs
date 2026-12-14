@@ -18,6 +18,9 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[path = "compiler_guard.rs"]
+pub(crate) mod compiler_guard;
+
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
@@ -738,6 +741,10 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch
+    /// (GPL-3.0-or-later, ported from Project-Kovak / upstream #4234).
+    pub(crate) pso_unk: Option<windows::core::IUnknown>,
+    pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -875,22 +882,21 @@ impl HostPipeline {
                 s.translated()
             }
         }
+        let mut dxils: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(stages.len());
         for &(s, _, quad) in &stages {
             translation(s, quad, false)?;
+            dxils.push(Some(s.dxil_bytes(quad, false)?));
         }
         let rect_plan = if compute.is_none() && mesh.is_none() {
             match stages.first() {
                 Some(&(vs_shader, _, vs_quad)) => {
                     let vs_t = translation(vs_shader, vs_quad, false)?;
-                    let ps_dxil = stages
-                        .get(1)
-                        .and_then(|&(ps_shader, _, ps_quad)| translation(ps_shader, ps_quad, false))
-                        .map(|t| &t.host.dxil[..]);
+                    let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
                     resolve_zero_gs_rect_plan(
                         g.map(|g| g.topology.0),
                         &vs_shader.hash,
                         vs_t.replaced,
-                        &vs_t.host.dxil,
+                        dxils[0].as_deref().unwrap_or(&[]),
                         ps_dxil,
                     )
                 }
@@ -911,6 +917,7 @@ impl HostPipeline {
                     shaders,
                 );
             }
+            dxils[0] = Some(vs_shader.dxil_bytes(false, true)?);
             tracing::debug!(
                 ?shaders,
                 topology = g.map(|g| g.topology.0),
@@ -1086,17 +1093,17 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, i == 0 && vs_unreplaced)).map_or(
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |b| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
                 },
             )
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, i == 0 && vs_unreplaced)));
+        // The same code as bytes for the pipeline's name on disk, borrowed from
+        // the `Arc<[u8]>` kept alive across creation (`LARP_SHED_DXIL`).
+        let dxil = |i: usize| code_slice(dxils.get(i).and_then(|o| o.as_deref()));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1113,8 +1120,9 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |attempt| unsafe {
+                    let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(larp_shader::emit::host::PipelineDesc::Compute(&host.device, &desc))
                 },
             );
             let pso = match made {
@@ -1128,11 +1136,16 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            use windows::core::Interface;
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
+                pso_unk,
+                root_unk,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1185,11 +1198,16 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            use windows::core::Interface;
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
                 root,
+                pso_unk,
+                root_unk,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1210,9 +1228,9 @@ impl HostPipeline {
         // vertices), eliminating GS overhead.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, false));
-            let vs = &translation(stages[0].0, stages[0].2, vs_unreplaced)?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
+            let vs_dxil = dxils[0].as_deref()?;
+            match larp_shader::emit::rect_list_gs(vs_dxil, ps_dxil) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1273,8 +1291,9 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |attempt| unsafe {
+                    let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(larp_shader::emit::host::PipelineDesc::Graphics(&host.device, &desc))
                 },
             )
         };
@@ -1322,11 +1341,16 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        use windows::core::Interface;
+        let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+        let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             compute: false,
             mesh: false,
             pso,
             root,
+            pso_unk,
+            root_unk,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: if zero_gs_rect { 0 } else { g.slots() },
@@ -1430,22 +1454,26 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
+        |attempt| match attempt.cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe {
+                attempt.create(larp_shader::emit::host::PipelineDesc::Stream(device, &desc))
+            },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
                     // pointers, copied bit for bit and never dropped.
                     stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
+                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(attempt.cached)),
                 };
                 let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
                     SizeInBytes: size_of::<Cached<S>>(),
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe {
+                    attempt.create(larp_shader::emit::host::PipelineDesc::Stream(device, &desc))
+                }
             }
         },
     )
@@ -1606,11 +1634,10 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code (none for an absent stage): what
+/// [`HostPipeline::new`] passes to `blobs::name`.
+fn code_slice(bytes: Option<&[u8]>) -> &[u8] {
+    bytes.unwrap_or(&[])
 }
 
 /// Root-descriptor flags for a non-tabled root parameter:

@@ -298,21 +298,22 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
-/// Replacement shaders unconditionally retired across ALL GPU vendors (their
-/// `.hlsl` sources were removed in Wave 2; ignoring any stale `.dxil` on disk
-/// ensures clean fallback to the translator).
-const RETIRED: &[(&str, &str)] = &[
-    ("456f02b52910aabc", "pixel"),
-    ("7c649c422f6208e4", "pixel"),
-];
+/// Replacement shaders unconditionally retired across ALL GPU vendors.
+/// (`456f02b52910aabc.pixel` and `7c649c422f6208e4.pixel` returned as lossless
+/// dual-heap replacements from Project-Kovak and moved to `NVIDIA_RETIRED_GRAPHICS`
+/// so AMD RDNA 2/3/3.5/4 and Intel get the full speedup while NVIDIA stays on the
+/// `#2811` `USER_ZERO`-protected translator.)
+const RETIRED: &[(&str, &str)] = &[];
 
 /// Non-`USER_ZERO` hand-written graphics-stage replacement shaders retired ONLY
 /// on NVIDIA GPUs (their constant-row cbuffer reads bypass the `#2811` NVIDIA
 /// `USER_ZERO` fix, causing black objects, red foliage flicker, and tree model
 /// swapping on NVIDIA). Kept 100% active on AMD RDNA 2/3/3.5/4 (preserving fast
-/// `43e24028` and Zero-GS Tiled Lighting) and Intel; compute replacements stay
-/// active on all vendors.
+/// `43e24028`, `7c649c42`, `456f02b5`, and Zero-GS Tiled Lighting) and Intel;
+/// compute replacements stay active on all vendors.
 const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[
+    ("456f02b52910aabc", "pixel"),
+    ("7c649c422f6208e4", "pixel"),
     ("64ea0f3428db6a24", "pixel"),
     ("6539386abadf88c7", "pixel"),
     ("43e24028d4a1faef", "pixel"),
@@ -1062,19 +1063,30 @@ enum NvidiaShadowPolicy {
     SkipMissingOd,
 }
 
-// Known structured -O3 `191ecaed66eea3b1.compute.dxil` builds (40,636 bytes,
-// DXC 1.8.2502.11 and Windows SDK 10.0.26100.0, cs_6_6, -Qstrip_reflect).
-// These do not trigger the #249 NVIDIA 616-620 compiler OOM (#939).
+// Known structured -O3 `191ecaed66eea3b1.compute.dxil` builds:
+// - 40,636 bytes: DXC 1.8.2502.11 / Windows SDK 10.0.26100.0 (upstream #5603 / VODKA #939)
+// - 40,632 bytes (1M heap) / 40,488 bytes (2M heap): LivingPrism dual-heap `-O3 -HV 2021 -enable-16bit-types -Qstrip_reflect -Qstrip_debug`
+// These do not trigger the #249 NVIDIA Blackwell 616-620 compiler OOM (#939).
 const STRUCTURED_SHADOW_DXC18: [u8; 16] = [
     0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
 ];
 const STRUCTURED_SHADOW_WINSDK: [u8; 16] = [
     0x6f, 0xb8, 0xd1, 0x0f, 0x4b, 0xe5, 0xb7, 0x3e, 0xb4, 0xad, 0x39, 0xf9, 0x53, 0x4c, 0x2d, 0x9a,
 ];
+const STRUCTURED_SHADOW_LP_1M: [u8; 16] = [
+    0xed, 0xd1, 0x26, 0x2d, 0x48, 0x25, 0x28, 0xd6, 0xe8, 0xb8, 0xd2, 0x00, 0x34, 0x05, 0xa9, 0xf2,
+];
+const STRUCTURED_SHADOW_LP_2M: [u8; 16] = [
+    0xde, 0xff, 0x8a, 0xbd, 0x5c, 0x94, 0x9b, 0x82, 0xb2, 0xf3, 0x64, 0x8d, 0x91, 0x23, 0x90, 0x50,
+];
 
 fn structured_shadow(bytes: &[u8]) -> bool {
-    bytes.len() == 40_636
-        && (bytes[4..20] == STRUCTURED_SHADOW_DXC18 || bytes[4..20] == STRUCTURED_SHADOW_WINSDK)
+    match bytes.len() {
+        40_636 => bytes[4..20] == STRUCTURED_SHADOW_DXC18 || bytes[4..20] == STRUCTURED_SHADOW_WINSDK,
+        40_632 => bytes[4..20] == STRUCTURED_SHADOW_LP_1M,
+        40_488 => bytes[4..20] == STRUCTURED_SHADOW_LP_2M,
+        _ => false,
+    }
 }
 
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
@@ -1733,14 +1745,14 @@ mod env_tests {
     #[test]
     fn retired_shaders_skip_on_all_vendors_and_nvidia_only_stays_scoped() {
         use super::{NVIDIA_RETIRED_GRAPHICS, RETIRED, retired_for_vendor, retired_globally};
-        assert!(RETIRED.contains(&("456f02b52910aabc", "pixel")));
-        assert!(RETIRED.contains(&("7c649c422f6208e4", "pixel")));
         for &(hash, stage) in RETIRED {
             assert!(retired_globally(hash, stage), "{hash}.{stage} must be globally retired");
             assert!(retired_for_vendor(hash, stage, true), "{hash}.{stage} must retire on NVIDIA");
             assert!(retired_for_vendor(hash, stage, false), "{hash}.{stage} must retire on AMD/Intel");
         }
-        assert_eq!(NVIDIA_RETIRED_GRAPHICS.len(), 12);
+        assert!(NVIDIA_RETIRED_GRAPHICS.contains(&("456f02b52910aabc", "pixel")));
+        assert!(NVIDIA_RETIRED_GRAPHICS.contains(&("7c649c422f6208e4", "pixel")));
+        assert_eq!(NVIDIA_RETIRED_GRAPHICS.len(), 14);
         for &(hash, stage) in NVIDIA_RETIRED_GRAPHICS {
             assert!(
                 retired_for_vendor(hash, stage, true),
@@ -1759,7 +1771,8 @@ mod env_tests {
     #[test]
     fn structured_shadow_digests_allow_o3_on_blackwell_616_to_620() {
         use super::{
-            NvidiaShadowPolicy, STRUCTURED_SHADOW_DXC18, STRUCTURED_SHADOW_WINSDK,
+            NvidiaShadowPolicy, STRUCTURED_SHADOW_DXC18, STRUCTURED_SHADOW_LP_1M,
+            STRUCTURED_SHADOW_LP_2M, STRUCTURED_SHADOW_WINSDK,
             nvidia_shadow_policy_with_structured, structured_shadow,
         };
         let mut dxc18 = vec![0u8; 40_636];
@@ -1769,6 +1782,14 @@ mod env_tests {
         let mut winsdk = vec![0u8; 40_636];
         winsdk[4..20].copy_from_slice(&STRUCTURED_SHADOW_WINSDK);
         assert!(structured_shadow(&winsdk));
+
+        let mut lp1m = vec![0u8; 40_632];
+        lp1m[4..20].copy_from_slice(&STRUCTURED_SHADOW_LP_1M);
+        assert!(structured_shadow(&lp1m));
+
+        let mut lp2m = vec![0u8; 40_488];
+        lp2m[4..20].copy_from_slice(&STRUCTURED_SHADOW_LP_2M);
+        assert!(structured_shadow(&lp2m));
 
         let mut legacy = vec![0u8; 40_636];
         legacy[4] = 0xAA;

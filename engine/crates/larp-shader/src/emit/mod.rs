@@ -132,8 +132,8 @@ pub use lower::{
     coherent_views_cache_tag, coherent_views_enabled, coherent_views_mode,
     coherent_written_too_enabled, compute_wave32_enabled, heap_first_lane_enabled, host_float_bits,
     host_is_amd, host_is_amd_rdna4, host_is_rdna4, host_max_wave, host_nvidia, host_uses_wave32,
-    set_host_amd, set_host_amd_rdna4, set_host_max_wave, set_host_min_wave, set_host_nvidia,
-    set_host_rdna4,
+    plain_ints_enabled, set_host_amd, set_host_amd_rdna4, set_host_max_wave, set_host_min_wave,
+    set_host_nvidia, set_host_rdna4,
 };
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{

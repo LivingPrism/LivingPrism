@@ -278,6 +278,22 @@ pub fn run(
     }
     drop(original);
     larp_loader::report_crashes();
+    // Surgical VEH recovery for the Series X 1.0.2.1 parachute-stage null-receiver crash
+    // (GPL-3.0-or-later, ported from Project-Kovak; default ON, disable with LARP_PARACHUTE_GUARD=0).
+    let parachute_guard_env = std::env::var("LARP_PARACHUTE_GUARD").ok();
+    let parachute_guard_on = !parachute_guard_env.as_deref().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    if parachute_guard_on {
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled");
+        } else if parachute_guard_env
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();

@@ -36,6 +36,15 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// Whether an on-disk shader cache has been opened via [`use_shader_cache`].
+pub(crate) fn is_available() -> bool {
+    CACHE.get().is_some()
+}
+
+/// Serializes unit tests that observe global [`HITS`]/[`MISSES`] counts.
+#[cfg(test)]
+pub(crate) static COUNTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
@@ -51,6 +60,7 @@ struct HostEmitFlags {
     classifier_uint: bool,
     compute_wave32: bool,
     w32_barrier_opt: bool,
+    plain_ints: bool,
 }
 
 impl HostEmitFlags {
@@ -62,6 +72,7 @@ impl HostEmitFlags {
             classifier_uint: larp_shader::emit::classifier_uint_enabled(),
             compute_wave32: larp_shader::emit::compute_wave32_enabled(),
             w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
+            plain_ints: larp_shader::emit::plain_ints_enabled(),
         }
     }
 
@@ -73,6 +84,7 @@ impl HostEmitFlags {
             u8::from(self.classifier_uint),
             u8::from(self.compute_wave32),
             u8::from(self.w32_barrier_opt),
+            u8::from(self.plain_ints),
         ]);
     }
 }
@@ -162,8 +174,10 @@ fn build() -> &'static [u8; 32] {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+/// there is one. The boolean is `true` only when the entry was verified
+/// persisted in the on-disk cache (hit or freshly written and decoded back),
+/// never when `CACHE` is absent or fell back to in-memory translation.
+pub(crate) fn host_shader(container: &[u8]) -> Result<(HostShader, bool), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
@@ -171,7 +185,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<(HostShader, bool), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
 }
@@ -180,7 +194,7 @@ fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, bool), String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -192,7 +206,7 @@ fn translation(
             container,
             translate,
         ),
-        None => translate(container),
+        None => translate(container).map(|shader| (shader, false)),
     }
 }
 
@@ -241,7 +255,7 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, bool), String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
@@ -265,13 +279,13 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+            return Ok((shader, true));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, false))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -498,6 +512,7 @@ mod page_boundary;
 fn page_boundary_shader_cache_replays_dispatch() {
     use larp_shader::emit::{self, host::Host};
 
+    let _counts = COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new().expect("D3D12 host");
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -507,7 +522,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
     let cache = Cache::open(&dir).expect("create empty shader cache");
     let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
         let build = build();
-        cached(
+        let (shader, persisted) = cached(
             cache,
             "shader.dxil",
             build,
@@ -517,7 +532,9 @@ fn page_boundary_shader_cache_replays_dispatch() {
             container,
             translate,
         )
-        .expect("load shader translation")
+        .expect("load shader translation");
+        assert!(persisted);
+        shader
     };
 
     let before = counts();
@@ -539,6 +556,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
 fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     use std::sync::atomic::AtomicUsize;
 
+    let _counts = COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -578,11 +596,12 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         let misses = AtomicUsize::new(0);
         for (i, &c) in containers.iter().enumerate() {
             let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+            let (got, persisted) = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
                 misses.fetch_add(1, Ordering::Relaxed);
                 Ok(stub(tag))
             })
             .expect("cached lookup");
+            assert!(persisted);
             assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
         }
         misses.load(Ordering::Relaxed)
@@ -604,6 +623,17 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
+
+    // Without an open global cache, `translation()` reports `persisted = false`
+    // and never mutates `HITS`/`MISSES`.
+    let before = counts();
+    assert!(!is_available());
+    let (uncached, persisted) =
+        translation(b"uncached-entry", "shader.dxil", |_| Ok(stub(9))).expect("uncached translate");
+    assert!(!persisted);
+    assert_eq!(uncached.dxil, vec![0x44, 0x58, 0x42, 0x43, 9]);
+    assert_eq!(counts(), before);
+
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }
 
@@ -621,15 +651,17 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
         classifier_uint: false,
         compute_wave32: false,
         w32_barrier_opt: false,
+        plain_ints: false,
     };
     let base_d = digest(base);
-    let flips: [(&str, fn(&mut HostEmitFlags)); 6] = [
+    let flips: [(&str, fn(&mut HostEmitFlags)); 7] = [
         ("host_is_amd", |f| f.host_is_amd = true),
         ("host_is_amd_rdna4", |f| f.host_is_amd_rdna4 = true),
         ("amd_strict_fp", |f| f.amd_strict_fp = true),
         ("classifier_uint", |f| f.classifier_uint = true),
         ("compute_wave32", |f| f.compute_wave32 = true),
         ("w32_barrier_opt", |f| f.w32_barrier_opt = true),
+        ("plain_ints", |f| f.plain_ints = true),
     ];
     for (name, flip) in flips {
         let mut mutated = base;
@@ -642,6 +674,7 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
         "LARP_CLASSIFIER_UINT",
         "LARP_COMPUTE_WAVE32",
         "LARP_W32_BARRIER_OPT",
+        "LARP_PLAIN_INTS",
     ] {
         assert!(
             larp_shader::SWITCHES.contains(&required),

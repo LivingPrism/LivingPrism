@@ -5889,6 +5889,32 @@ pub(super) fn coherent_written_too_for(on_wine: bool, override_val: Option<&str>
     }
 }
 
+fn parse_plain_ints_env(override_val: Option<&str>) -> Option<bool> {
+    match override_val.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_PLAIN_INTS`: lower bit-field extracts, 24-bit multiply-adds, and
+/// 32x32->hi products as plain shifts, masks, and 64-bit multiplies instead of
+/// DXIL `Ubfe`/`Ibfe`/`UMad`/`IMad`/`UMul`/`IMul` (default ON on AMD, OFF on
+/// NVIDIA/Intel, overrideable via `LARP_PLAIN_INTS=0|1`; GPL-3.0-or-later,
+/// ported from Project-Kovak). With those DXIL ops, `amdxc64.dll` crashed
+/// compiling RT resolve programs (`+0xe8f875`).
+pub fn plain_ints_enabled() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env_override = *OVERRIDE
+        .get_or_init(|| parse_plain_ints_env(std::env::var("LARP_PLAIN_INTS").ok().as_deref()));
+    env_override.unwrap_or_else(host_is_amd)
+}
+
+#[cfg(test)]
+pub(super) fn plain_ints_for(is_amd: bool, override_val: Option<&str>) -> bool {
+    parse_plain_ints_env(override_val).unwrap_or(is_amd)
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -9493,6 +9519,47 @@ impl<'a> Lower<'a> {
     /// does: the shift is arithmetic then.
     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
         let c = self.cur;
+        // On non-AMD (or LARP_PLAIN_INTS=0), use native DXIL Ubfe/Ibfe where constant width allows
+        // (GPL-3.0-or-later, ported from Project-Kovak). On AMD, keep plain shifts/masks to avoid
+        // amdxc64.dll+0xe8f875 RT resolve compiler crashes.
+        if let Some(w) = self.s.m.int_value(width).filter(|_| !plain_ints_enabled()) {
+            let w = w as u32;
+            if w == 0 {
+                return self.s.m.i32(0);
+            }
+            if w < 32 {
+                let const_off = self.s.m.int_value(off).map(|o| (o as u32) & 31);
+                if !signed {
+                    if const_off == Some(0) {
+                        let mask = self.s.m.i32((1u32 << w) - 1);
+                        return self.s.m.bin(c, Bin::And, a, mask);
+                    }
+                    if let Some(o) = const_off
+                        && o + w >= 32
+                    {
+                        let sh = self.s.m.i32(o);
+                        return self.s.m.bin(c, Bin::LShr, a, sh);
+                    }
+                    return self.s.op(
+                        c,
+                        "tertiary.i32",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        52,
+                        &[width, off, a],
+                    );
+                } else if const_off.is_some_and(|o| o + w <= 32) {
+                    return self.s.op(
+                        c,
+                        "tertiary.i32",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        51,
+                        &[width, off, a],
+                    );
+                }
+            }
+        }
         let (k31, k32, zero, one, ones) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -9621,15 +9688,30 @@ impl<'a> Lower<'a> {
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let ext = if signed { Cast::SExt } else { Cast::ZExt };
-        let a = self.s.m.cast(c, ext, a, i64t);
-        let b = self.s.m.cast(c, ext, b, i64t);
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let k32 = self.s.m.int_const(i64t, 32);
-        let hi = self.s.m.bin(c, Bin::LShr, m, k32);
-        self.s.flags |= flags::INT64;
-        self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+        if plain_ints_enabled() {
+            let i64t = self.s.m.int(64);
+            let ext = if signed { Cast::SExt } else { Cast::ZExt };
+            let a = self.s.m.cast(c, ext, a, i64t);
+            let b = self.s.m.cast(c, ext, b, i64t);
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let k32 = self.s.m.int_const(i64t, 32);
+            let hi = self.s.m.bin(c, Bin::LShr, m, k32);
+            self.s.flags |= flags::INT64;
+            return self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32);
+        }
+        let i32t = self.s.t.i32;
+        let pair = self.s.m.named_struct("dx.types.twoi32", vec![i32t; 2]);
+        let opcode = if signed { 41 } else { 42 };
+        let product = self.s.op(
+            c,
+            "binaryWithTwoOuts.i32",
+            Attr::ReadNone,
+            pair,
+            opcode,
+            &[a, b],
+        );
+        // DXIL's multiply returns {high, low}.
+        self.s.m.extract(c, product, 0)
     }
 
     /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
@@ -17276,20 +17358,22 @@ impl<'a> Lower<'a> {
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mad_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                let m = self.s.m.bin(c, Bin::Mul, a, b);
-                self.s.m.bin(c, Bin::Add, m, d)
+                let signed = name == "v_mad_i32_i24";
+                if plain_ints_enabled() {
+                    let (sh, op) = (k(self, 8), if signed { Bin::AShr } else { Bin::LShr });
+                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
+                    let a = self.s.m.bin(c, op, a, sh);
+                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
+                    let b = self.s.m.bin(c, op, b, sh);
+                    let m = self.s.m.bin(c, Bin::Mul, a, b);
+                    self.s.m.bin(c, Bin::Add, m, d)
+                } else {
+                    let (off, width) = (k(self, 0), k(self, 24));
+                    let a = self.bfe(a, off, width, signed);
+                    let b = self.bfe(b, off, width, signed);
+                    let opcode = if signed { 48 } else { 49 };
+                    self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, opcode, &[a, b, d])
+                }
             }
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
@@ -23402,6 +23486,27 @@ mod v4_rdna4_compiler_tests {
             v.validate(&mut non_dxil32).expect("non-AMD v_fract_f32 DXIL validation");
             v.validate(&mut amd_dxil16).expect("AMD v_fract_f16 DXIL validation");
             v.validate(&mut non_dxil16).expect("non-AMD v_fract_f16 DXIL validation");
+        }
+    }
+
+    #[test]
+    fn plain_ints_defaults_on_for_amd_and_respects_env_overrides() {
+        for unset in [None, Some(""), Some("auto")] {
+            assert!(super::plain_ints_for(true, unset));
+            assert!(!super::plain_ints_for(false, unset));
+        }
+        for is_amd in [false, true] {
+            assert!(super::plain_ints_for(is_amd, Some(" 1 ")));
+            assert!(!super::plain_ints_for(is_amd, Some(" 0 ")));
+        }
+        // When `LARP_PLAIN_INTS` is unset, `plain_ints_enabled()` caches the env
+        // lookup but reads `host_is_amd()` live (respecting thread-local test overrides).
+        if super::parse_plain_ints_env(std::env::var("LARP_PLAIN_INTS").ok().as_deref()).is_none() {
+            let prev = super::TEST_HOST_AMD.replace(Some(true));
+            assert!(super::plain_ints_enabled());
+            super::TEST_HOST_AMD.set(Some(false));
+            assert!(!super::plain_ints_enabled());
+            super::TEST_HOST_AMD.set(prev);
         }
     }
 }

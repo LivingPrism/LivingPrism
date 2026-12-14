@@ -12,6 +12,28 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// Borrowed inputs to one D3D12 creation call. The GPU layer can protect
+/// this call during offline or runtime creation without wrapping Rust code in SEH
+/// (GPL-3.0-or-later, ported from Project-Kovak / vodka-rdna bbd26617).
+pub enum PipelineDesc<'a> {
+    Compute(&'a ID3D12Device, &'a D3D12_COMPUTE_PIPELINE_STATE_DESC),
+    Graphics(&'a ID3D12Device, &'a D3D12_GRAPHICS_PIPELINE_STATE_DESC),
+    Stream(&'a ID3D12Device2, &'a D3D12_PIPELINE_STATE_STREAM_DESC),
+}
+
+/// # Safety
+/// All pointers in the descriptor must be valid for the D3D12 call.
+pub unsafe fn create_pipeline(desc: PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the caller keeps the referenced data alive.
+    unsafe {
+        match desc {
+            PipelineDesc::Compute(device, d) => device.CreateComputePipelineState(d),
+            PipelineDesc::Graphics(device, d) => device.CreateGraphicsPipelineState(d),
+            PipelineDesc::Stream(device, d) => device.CreatePipelineState(d),
+        }
+    }
+}
+
 pub struct Host {
     pub device: ID3D12Device,
 }
@@ -279,7 +301,8 @@ impl Host {
         };
         let _zone = larp_tracy::zone!("pipeline: create (compute)");
         // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
+        unsafe { create_pipeline(PipelineDesc::Compute(&self.device, &desc)) }
+            .map_err(|e| self.explained(e))
     }
 
     /// The error with the debug layer's messages since the last call, if
@@ -398,7 +421,7 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
-        let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
+        let pso = unsafe { create_pipeline(PipelineDesc::Graphics(&self.device, &desc)) };
         pso.map_err(err)
     }
 
@@ -510,7 +533,7 @@ impl Host {
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         let _zone = larp_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        unsafe { create_pipeline(PipelineDesc::Stream(&device, &desc)) }.map_err(err)
     }
 }
 

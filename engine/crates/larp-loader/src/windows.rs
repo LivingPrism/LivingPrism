@@ -86,6 +86,18 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // Patch `clzero` zeroing loops into native thunks on non-CLZERO (Intel) CPUs
+    // (GPL-3.0-or-later, ported from Project-Kovak / upstream #4648).
+    // Non-fatal: if VA space is fragmented or a section cannot be patched, fall
+    // back cleanly to VEH emulation instead of aborting launch.
+    // SAFETY: just mapped, and no title code has run.
+    if let Err(e) = unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) } {
+        tracing::warn!(
+            error = %e,
+            path = %loaded.path.display(),
+            "clzero: loop patching skipped, falling back to VEH emulation"
+        );
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
