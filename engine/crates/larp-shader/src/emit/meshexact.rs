@@ -189,12 +189,12 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
     if or.name() != "s_or_b32" {
         return Err(SHAPE);
     }
-    let sides = [scalar_src(or, 0).ok_or(SHAPE)?, scalar_src(or, 1).ok_or(SHAPE)?].map(|w| moves(w));
+    let sides = [scalar_src(or, 0).ok_or(SHAPE)?, scalar_src(or, 1).ok_or(SHAPE)?].map(moves);
     let shifted = |v: Value| -> Option<Value> {
         let inst = def.get(&v).map(|&s| inst_at(s))?;
         let Fields::Sop { src, .. } = &inst.fields else { return None };
         let by_12 = matches!(src.get(1), Some(Operand::Const(140)) | Some(Operand::Literal(12)));
-        (inst.name() == "s_lshl_b32" && by_12).then(|| scalar_src(inst, 0)).flatten().map(|w| moves(w))
+        (inst.name() == "s_lshl_b32" && by_12).then(|| scalar_src(inst, 0)).flatten().map(moves)
     };
     let (vertices, primitives) = match (shifted(sides[0]), shifted(sides[1])) {
         (None, Some(pr)) => (sides[0], pr),

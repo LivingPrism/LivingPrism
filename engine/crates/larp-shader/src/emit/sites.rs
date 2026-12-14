@@ -612,7 +612,7 @@ impl Synthetic {
         Some(Synthetic { kind, site: w[3], spare: w[4] as u8, fields: w[5] as u8 })
     }
 
-    fn machine(self, offset: usize) -> Instruction {
+    pub(crate) fn machine(self, offset: usize) -> Instruction {
         let kind = KINDS.iter().position(|&k| k == self.kind).expect("listed") as u32;
         Instruction {
             offset,

@@ -5,6 +5,9 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+pub use nonuniform::cache_key as heap_nonuniform_cache_key;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -425,6 +428,10 @@ pub(crate) struct Shader {
     /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
     /// threads through memory across group barriers).
     pub coherent_views: bool,
+    /// `LARP_HEAP_NONUNIFORM` promoted at least one uniform dynamic heap handle index
+    /// (`false -> true`): keep `nonUniform=true` through `bitcode::opt` even when
+    /// `heap_first_lane_enabled()` is false or the host is RDNA 4 / non-AMD.
+    forced_nonuniform: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -526,6 +533,7 @@ impl Shader {
             flags: 0,
             ordered_views: false,
             coherent_views: false,
+            forced_nonuniform: false,
             threads: None,
             wave_size: None,
             need_flat_group: false,
@@ -614,6 +622,7 @@ impl Shader {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn op_inner(
         &mut self,
         block: usize,
@@ -908,6 +917,7 @@ impl Shader {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn heap_handle_with_first_lane(
         &mut self,
         block: usize,
@@ -918,6 +928,12 @@ impl Shader {
         first_lane: bool,
         bounded: bool,
     ) -> V {
+        // Decide before lane scalarization so the descriptor index survives on every lane.
+        let promoted = nonuniform::for_index(index, nonuniform);
+        if promoted && !nonuniform {
+            self.forced_nonuniform = true;
+        }
+        let nonuniform = promoted;
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the
@@ -941,8 +957,7 @@ impl Shader {
         let index = if !sampler && !bounded && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
+            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null])
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
@@ -951,8 +966,7 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+            self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
         } else {
             index
         };
@@ -1057,9 +1071,13 @@ impl Shader {
         // On Windows AMD RDNA 2/3 (`!host_is_amd_rdna4()`), keep non-uniform marks on
         // `createHandleFromHeap` intact so `fold_uniform_wave_reads` does not drop the
         // RX 6000/7000 driver workaround (`larp-amd` #1077..#1092). Left off on RDNA 4
-        // so RX 9000 keeps full uniform-handle scalarization performance.
+        // so RX 9000 keeps full uniform-handle scalarization performance — UNLESS
+        // `LARP_HEAP_NONUNIFORM` explicitly promoted a dynamic heap handle (`forced_nonuniform`),
+        // in which case `nonUniform=true` must survive `bitcode::opt` on every host/mode
+        // (including RDNA 2 under Wine/Proton, `LARP_HEAP_FIRST_LANE=0`, or RDNA 4/NVIDIA opt-in).
         self.m.set_keep_non_uniform(
-            super::lower::heap_first_lane_enabled() && !super::lower::host_is_amd_rdna4(),
+            (super::lower::heap_first_lane_enabled() && !super::lower::host_is_amd_rdna4())
+                || self.forced_nonuniform,
         );
         let fast_fp = super::selective_fast_fp_enabled();
         self.m.set_fast_fp(fast_fp);
@@ -1100,6 +1118,8 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        #[cfg(test)]
+        POST_OPT_HEAP_NONUNIFORM.with(|v| *v.borrow_mut() = self.m.heap_nonuniform_args());
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1860,6 +1880,120 @@ mod tests {
             "LARP_W32_BARRIER_OPT should run W34_BARRIERS on NVIDIA Wave32 hosts"
         );
     }
+
+    #[test]
+    fn forced_nonuniform_survives_bitcode_opt_when_heap_first_lane_off_or_rdna4() {
+        const RDNA2_PROGRAM: u64 = 0x3e28_ebd6_128b_d351;
+        struct Reset {
+            amd: Option<bool>,
+            rdna2: Option<bool>,
+            rdna4: Option<bool>,
+            policy: Option<String>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_AMD.set(self.amd);
+                super::super::lower::TEST_HOST_AMD_RDNA2.set(self.rdna2);
+                super::super::lower::TEST_HOST_AMD_RDNA4.set(self.rdna4);
+                super::nonuniform::TEST_POLICY.with(|p| *p.borrow_mut() = self.policy.take());
+            }
+        }
+        let _guard = Reset {
+            amd: super::super::lower::TEST_HOST_AMD.get(),
+            rdna2: super::super::lower::TEST_HOST_AMD_RDNA2.get(),
+            rdna4: super::super::lower::TEST_HOST_AMD_RDNA4.get(),
+            policy: super::nonuniform::TEST_POLICY.with(|p| p.borrow().clone()),
+        };
+        let _hash = super::super::by_hash::enter_hash(RDNA2_PROGRAM);
+
+        // Builds a minimal compute shader reading a provably wave-uniform dynamic index
+        // from user-data CBV row 0 (`cbufferLoadLegacy`), creating a resource heap handle,
+        // loading a dword from it, and storing to a root UAV so nothing is DCE'd.
+        // Returns the post-`bitcode::opt` `nonUniform` flags on `createHandleFromHeap` calls.
+        let build = |amd: bool,
+                     rdna2: bool,
+                     rdna4: bool,
+                     policy: &str,
+                     explicit_nu: bool,
+                     first_lane: bool|
+         -> Vec<bool> {
+            super::super::lower::TEST_HOST_AMD.set(Some(amd));
+            super::super::lower::TEST_HOST_AMD_RDNA2.set(Some(rdna2));
+            super::super::lower::TEST_HOST_AMD_RDNA4.set(Some(rdna4));
+            super::nonuniform::TEST_POLICY.with(|p| *p.borrow_mut() = Some(policy.to_owned()));
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let ud = s.user_data_handle();
+            s.user_data = 1;
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let four = s.m.i32(4);
+            let mask1 = s.m.i8(1);
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, zero]);
+            let idx = s.m.extract(b, row, 0);
+            let h = s.heap_handle_with_first_lane(b, idx, false, explicit_nu, (11, 0), first_lane, true);
+            let loaded = s.raw_buffer_load_i32(b, h, zero, 1, 4, true);
+            let val = s.m.extract(b, loaded, 0);
+            let uav = s.root_uav_handle(0);
+            let voidt = s.t.void;
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                voidt,
+                140,
+                &[uav, zero, undef, val, undef, undef, undef, mask1, four],
+            );
+            s.m.terminate(b, Term::Ret);
+            let dxil = s.finish();
+            #[cfg(windows)]
+            if let Ok(mut v) = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut copy = dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            super::POST_OPT_HEAP_NONUNIFORM.with(|v| v.borrow().clone())
+        };
+
+        // Baseline: uniform handle stays `nonUniform = false`; RDNA 2 default promotes
+        // `0x3e28ebd6128bd351` and keeps `nonUniform = true` past `bitcode::opt`.
+        assert_eq!(build(false, false, false, "off", false, false), vec![false]);
+        assert_eq!(build(true, true, false, "", false, false), vec![true]);
+
+        // 1. Non-AMD (`heap_first_lane_enabled() == false`) with explicit `LARP_HEAP_NONUNIFORM=1`:
+        //    must STILL preserve `nonUniform = true` through `bitcode::opt`!
+        assert_eq!(
+            build(false, false, false, "1", false, false),
+            vec![true],
+            "promoted handle must survive bitcode::opt when heap_first_lane_enabled() is false"
+        );
+
+        // 2. AMD RDNA 4 (`host_is_amd_rdna4() == true`) with explicit `LARP_HEAP_NONUNIFORM=1`:
+        //    must STILL preserve `nonUniform = true` through `bitcode::opt`!
+        assert_eq!(
+            build(true, false, true, "1", false, false),
+            vec![true],
+            "promoted handle must survive bitcode::opt on RDNA 4 when explicitly opted in"
+        );
+
+        // 3. AMD RDNA 4 default (NOT promoted by `LARP_HEAP_NONUNIFORM`): an ordinary
+        //    explicit `nonuniform = true` on a provably wave-uniform index still folds back
+        //    to `nonUniform = false` so RDNA 4 keeps full uniform-handle scalarization perf.
+        assert_eq!(
+            build(true, false, true, "", true, false),
+            vec![false],
+            "RDNA 4 without LARP_HEAP_NONUNIFORM promotion must keep folding uniform nonUniform handles"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Post-`bitcode::opt` `nonUniform` flags of `dx.op.createHandleFromHeap` calls
+    /// from the most recent [`Shader::finish`] on this thread.
+    static POST_OPT_HEAP_NONUNIFORM: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]

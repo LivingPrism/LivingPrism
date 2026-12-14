@@ -471,6 +471,210 @@ impl Readers {
     }
 }
 
+/// Whether an instruction writes or atomically modifies a UAV (`Image`,
+/// `Buffer`, non-LDS `global_` flat store/atomic, or scalar store/atomic).
+fn writes_uav(fields: &Fields, name: &str) -> bool {
+    let uav = matches!(fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. })
+        || (matches!(fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_"));
+    uav && (name.contains("store") || name.contains("atomic"))
+}
+
+/// Whether an instruction reads or writes a UAV or memory view (so a preceding
+/// UAV write must be fenced before this instruction runs after a barrier).
+/// Includes `Fields::Smem` `s_buffer_load*` and `Fields::Image` `image_sample*`
+/// / `image_gather*` so RDNA split-L0 WGP coherence stays sound across aliasing
+/// views.
+fn accesses_uav(fields: &Fields, name: &str) -> bool {
+    match fields {
+        Fields::Image { .. } => {
+            !name.starts_with("image_bvh")
+                && (name.contains("load")
+                    || name.contains("store")
+                    || name.contains("atomic")
+                    || name.contains("sample")
+                    || name.contains("gather"))
+        }
+        Fields::Buffer { .. } => {
+            name.contains("load") || name.contains("store") || name.contains("atomic")
+        }
+        Fields::Flat { lds: false, .. } => {
+            name.starts_with("global_")
+                && (name.contains("load") || name.contains("store") || name.contains("atomic"))
+        }
+        Fields::Smem { .. } => {
+            name.starts_with("s_buffer_load")
+                || name.contains("store")
+                || name.contains("atomic")
+        }
+        _ => false,
+    }
+}
+
+/// DXIL barrier mode: group synchronization, plus a UAV memory fence when needed.
+const fn barrier_mode(needs_uav_fence: bool) -> u32 {
+    if needs_uav_fence { 1 | 2 | 8 } else { 1 | 8 }
+}
+
+/// Sites `(block, inst)` of `s_barrier` instructions that need a UAV fence:
+/// forward fixpoint checks whether a UAV write can reach the barrier, and
+/// backward fixpoint checks whether a UAV/memory read or write is reachable
+/// after it. Falls back to whole-program `writes_uav` when any block ends with
+/// `Exit::Indirect`.
+fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
+    let is_barrier =
+        |inst: &Inst| matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier";
+    let accesses = |b: usize, i: usize, inst: &Inst| {
+        accesses_uav(&inst.fields, inst.name())
+            || (matches!(inst.fields, Fields::Smem { .. })
+                && scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY))
+    };
+    if p.blocks.is_empty() {
+        return HashSet::new();
+    }
+    if p.blocks.iter().any(|blk| matches!(blk.exit, Exit::Indirect)) {
+        let any_write = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| writes_uav(&i.fields, i.name()));
+        let mut fences = HashSet::new();
+        if any_write {
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    if is_barrier(inst) {
+                        fences.insert((b, i));
+                    }
+                }
+            }
+        }
+        return fences;
+    }
+
+    let n = p.blocks.len();
+    let mut reachable = vec![false; n];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(b) = stack.pop() {
+        for s in p.blocks[b].exit.successors() {
+            if s < n && !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+
+    let mut preds = vec![Vec::new(); n];
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if !reachable[b] {
+            continue;
+        }
+        for s in blk.exit.successors() {
+            if s < n {
+                preds[s].push(b);
+            }
+        }
+    }
+
+    let gen_write: Vec<bool> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, blk)| reachable[b] && blk.insts.iter().any(|i| writes_uav(&i.fields, i.name())))
+        .collect();
+    let gen_access: Vec<bool> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, blk)| {
+            reachable[b]
+                && blk
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .any(|(i, inst)| accesses(b, i, inst))
+        })
+        .collect();
+
+    let mut write_in = vec![false; n];
+    let mut write_out = gen_write.clone();
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            if !reachable[b] {
+                continue;
+            }
+            let new_in = preds[b].iter().any(|&q| write_out[q]);
+            if new_in != write_in[b] {
+                write_in[b] = new_in;
+                changed = true;
+            }
+            let new_out = new_in || gen_write[b];
+            if new_out != write_out[b] {
+                write_out[b] = new_out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut access_out = vec![false; n];
+    let mut access_in = gen_access.clone();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            if !reachable[b] {
+                continue;
+            }
+            let new_out = p.blocks[b]
+                .exit
+                .successors()
+                .into_iter()
+                .any(|s| s < n && access_in[s]);
+            if new_out != access_out[b] {
+                access_out[b] = new_out;
+                changed = true;
+            }
+            let new_in = gen_access[b] || new_out;
+            if new_in != access_in[b] {
+                access_in[b] = new_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut fences = HashSet::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if !reachable[b] {
+            continue;
+        }
+        let mut write_before = vec![false; blk.insts.len()];
+        let mut seen_write = write_in[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if is_barrier(inst) {
+                write_before[i] = seen_write;
+            }
+            if writes_uav(&inst.fields, inst.name()) {
+                seen_write = true;
+            }
+        }
+        let mut seen_access = access_out[b];
+        for (i, inst) in blk.insts.iter().enumerate().rev() {
+            if is_barrier(inst) && write_before[i] && seen_access {
+                fences.insert((b, i));
+            }
+            if accesses(b, i, inst) {
+                seen_access = true;
+            }
+        }
+    }
+    fences
+}
+
 /// What [`Lower::new`] takes from the program alone: the same for every attempt of [`lower`],
 /// which differ only in what the attempts before found (`bad`, `ask`, `together`, `wavewise`),
 /// so made once and borrowed by each (each field is the [`Lower`] field of its name). A program
@@ -493,7 +697,7 @@ struct Fixed<'a> {
     every: Option<Vec<bool>>,
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
-    writes_uavs: bool,
+    uav_fences: HashSet<Site>,
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -545,6 +749,8 @@ impl<'a> Fixed<'a> {
         }
         let whole_blocks = std::cell::OnceCell::new();
         let left = crate::ir::left(p);
+        let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
+        let uav_fences = uav_fences(p, &scalar);
         Fixed {
             phi_at,
             readers: Readers::of(p, x.res),
@@ -555,7 +761,7 @@ impl<'a> Fixed<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
-            scalar: x.res.scalar.iter().copied().collect(),
+            scalar,
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
@@ -596,10 +802,7 @@ impl<'a> Fixed<'a> {
             uniform_joins: std::cell::OnceCell::new(),
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
+            uav_fences,
         }
     }
 
@@ -1219,8 +1422,8 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// Barriers that require a UAV memory fence (`1 | 2 | 8`).
+    uav_fences: &'a HashSet<Site>,
     /// Per-UAV `globallycoherent` (`0x4000`) set for `CoherentViewsMode::Narrow`.
     coherent_uavs: CoherentUavs,
     /// src0 of the current instruction as DPP fetched it.
@@ -1421,6 +1624,14 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// Static `full` ray-flag sets shared across >= 2 CFG-disjoint ray-query
+    /// sites in this program (computed lazily on the first ray-query site),
+    /// and the entry-block `allocateRayQuery(full)` handle per shared flag set.
+    rq_shareable_flags: Option<HashSet<u32>>,
+    rq_shared_handles: HashMap<u32, V>,
+    /// Compute program whose group memory is written and never read: declares no
+    /// title LDS and skips `ds_write*` / non-reading LDS ops in [`Self::ds`].
+    dead_lds: bool,
     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
@@ -5347,6 +5558,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_AMD_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_AMD_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator the host GPU's minimum hardware wave width (`WaveLaneCountMin`).
@@ -5359,6 +5571,31 @@ pub fn set_host_min_wave(lanes: u32) {
 /// without affecting NVIDIA GPUs.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator whether the host GPU is an AMD RDNA 2 card (RX 6000,
+/// [`super::rdna2_device`]).
+pub fn set_host_amd_rdna2(on: bool) {
+    HOST_AMD_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Alias for [`set_host_amd_rdna2`].
+pub fn set_host_rdna2(on: bool) {
+    set_host_amd_rdna2(on);
+}
+
+/// Whether [`set_host_amd_rdna2`] / [`set_host_rdna2`] said the host GPU is an AMD RDNA 2 card.
+pub fn host_is_amd_rdna2() -> bool {
+    #[cfg(test)]
+    if let Some(rdna2) = TEST_HOST_AMD_RDNA2.get() {
+        return rdna2;
+    }
+    HOST_AMD_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Alias for [`host_is_amd_rdna2`].
+pub fn host_is_rdna2() -> bool {
+    host_is_amd_rdna2()
 }
 
 /// Tells the translator whether the host GPU is an AMD RDNA 4 GPU
@@ -5393,6 +5630,9 @@ pub fn host_is_rdna4() -> bool {
 thread_local! {
     /// For tests on this thread: overrides [`host_is_amd`] without racing on `HOST_IS_AMD`.
     pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides [`host_is_amd_rdna2`] without racing on `HOST_AMD_RDNA2`.
+    pub(super) static TEST_HOST_AMD_RDNA2: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     /// For tests on this thread: overrides [`host_is_amd_rdna4`] without racing on `HOST_AMD_RDNA4`.
     pub(super) static TEST_HOST_AMD_RDNA4: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -6555,10 +6795,7 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let writes_uavs = insts().any(|i| writes_uav(&i.fields, i.name()));
         // A compute program whose threads hand each other data through memory across its group
         // barriers (`s_barrier`): mark UAVs globally coherent. The console runs a group on one
         // CU (shared vector cache); an AMD RDNA host runs it on a WGP (two CUs with separate
@@ -6605,6 +6842,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut dead_lds = false;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
@@ -6613,6 +6851,23 @@ impl<'a> Lower<'a> {
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
+            }
+            // Group memory written and never read: declare none and skip its writes (`ds`).
+            dead_lds = s.lds_dwords > 0
+                && super::by_hash::current_lowering() == Default::default()
+                && !insts().any(|i| match &i.fields {
+                    Fields::Ds { dst, gds, .. } => {
+                        *gds
+                            || i.name().starts_with("ds_gws")
+                            || (dst.is_some()
+                                && !(i.name().starts_with("ds_swizzle")
+                                    || i.name() == "ds_bpermute_b32"))
+                    }
+                    Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => true,
+                    _ => false,
+                });
+            if dead_lds {
+                s.lds_dwords = 0;
             }
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
@@ -6650,7 +6905,10 @@ impl<'a> Lower<'a> {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || matches!(
+                            n,
+                            "v_readlane_b32" | "v_writelane_b32" | "v_permlane64_b32"
+                        )
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
@@ -6665,14 +6923,17 @@ impl<'a> Lower<'a> {
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
             // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
+            // `v_readlane`, `v_writelane`, `v_permlane64`, `ds_permute`, masks as numbers or
+            // lane-constant masks), nor when LDS may be shared within the console wave without
+            // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
-                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || matches!(
+                            n,
+                            "v_readlane_b32" | "v_writelane_b32" | "v_permlane64_b32"
+                        )
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
@@ -6995,7 +7256,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs: fixed.writes_uavs,
+            uav_fences: &fixed.uav_fences,
             coherent_uavs,
             src0: None,
             console_lanes,
@@ -7084,6 +7345,9 @@ impl<'a> Lower<'a> {
             round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            rq_shareable_flags: None,
+            rq_shared_handles: HashMap::new(),
+            dead_lds,
             user_zero: None,
             user_zero_loading: false,
             mesh_mode,
@@ -11695,7 +11959,7 @@ impl<'a> Lower<'a> {
         };
         let input = |v: Value| {
             p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-                Reg::V(c @ 0..=2) => u8::try_from(c).ok(),
+                Reg::V(c @ 0..=2) => Some(c),
                 _ => None,
             })
         };
@@ -11889,6 +12153,9 @@ impl<'a> Lower<'a> {
             let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
+            return Ok(());
+        }
+        if self.dead_lds {
             return Ok(());
         }
         if self.s.lds_dwords == 0 {
@@ -12356,7 +12623,7 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let mode = barrier_mode(self.uav_fences.contains(&(b, i)));
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -13204,14 +13471,8 @@ impl<'a> Lower<'a> {
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            let cb_words = self.cbuffer_dwords(h, addr, count);
+            let both: Vec<(V, V)> = cb_words.into_iter().zip(raw).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -13283,10 +13544,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        for k in 0..count {
-            let x = match constant {
-                Some(base) => {
+        match constant {
+            Some(base) => {
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
                     let byte = base + 4 * k;
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
@@ -13304,15 +13565,15 @@ impl<'a> Lower<'a> {
                             r
                         }
                     };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
                 }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+            }
+            None => {
+                for (k, x) in self.cbuffer_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
                 }
-            };
-            self.write(inst, Reg::S(code + k as u8), x, None);
+            }
         }
         Ok(())
     }
@@ -13653,31 +13914,102 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
-    fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+    /// Loads `count` consecutive dwords starting at byte offset `addr` of constant
+    /// buffer `h`: loads the minimum row span once and computes the 3 lane predicates
+    /// once, or skips predicates completely when `addr` is provably 16-byte aligned.
+    fn cbuffer_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        if count == 0 {
+            return Vec::new();
+        }
         let c = self.cur;
+        if let Some(base) = self.s.m.int_value(addr) {
+            let base = base as u32;
+            let base_row = base >> 4;
+            let comp0 = (base >> 2) & 3;
+            let num_rows = (comp0 + count).div_ceil(4);
+            let mut rows = Vec::with_capacity(num_rows as usize);
+            for r in 0..num_rows {
+                let ri = self.s.m.i32(base_row.wrapping_add(r));
+                rows.push(self.s.op(
+                    c,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, ri],
+                ));
+            }
+            return (0..count)
+                .map(|k| {
+                    let slot = comp0 + k;
+                    self.s.m.extract(c, rows[(slot >> 2) as usize], slot & 3)
+                })
+                .collect();
+        }
         let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
-        let r = self.s.op(
-            c,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, ri],
-        );
+        let row0 = self.s.m.bin(c, Bin::LShr, addr, four);
+        if self.s.m.is_aligned_16(addr) {
+            let num_rows = count.div_ceil(4);
+            let mut rows = Vec::with_capacity(num_rows as usize);
+            for r in 0..num_rows {
+                let ri = if r == 0 {
+                    row0
+                } else {
+                    let off = self.s.m.i32(r);
+                    self.s.m.bin(c, Bin::Add, row0, off)
+                };
+                rows.push(self.s.op(
+                    c,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, ri],
+                ));
+            }
+            return (0..count)
+                .map(|k| self.s.m.extract(c, rows[(k >> 2) as usize], k & 3))
+                .collect();
+        }
+        let num_rows = (count + 3).div_ceil(4);
+        let total_slots = (count + 3) as usize;
+        let mut elems = Vec::with_capacity(total_slots);
+        for r in 0..num_rows {
+            let ri = if r == 0 {
+                row0
+            } else {
+                let off = self.s.m.i32(r);
+                self.s.m.bin(c, Bin::Add, row0, off)
+            };
+            let row = self.s.op(
+                c,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                self.s.t.cbuf_ret,
+                59,
+                &[h, ri],
+            );
+            let needed = (total_slots - elems.len()).min(4) as u32;
+            for j in 0..needed {
+                elems.push(self.s.m.extract(c, row, j));
+            }
+        }
         let two = self.s.m.i32(2);
         let three = self.s.m.i32(3);
-        let comp = self.s.m.bin(c, Bin::LShr, a, two);
+        let comp = self.s.m.bin(c, Bin::LShr, addr, two);
         let comp = self.s.m.bin(c, Bin::And, comp, three);
-        let mut x = self.s.m.extract(c, r, 0);
-        for j in 1..4 {
-            let e = self.s.m.extract(c, r, j);
-            let jc = self.s.m.i32(j);
-            let is = self.s.m.cmp(c, pred::EQ, comp, jc);
-            x = self.s.m.select(c, is, e, x);
-        }
-        x
+        let (k1, k2, k3) = (self.s.m.i32(1), self.s.m.i32(2), self.s.m.i32(3));
+        let is1 = self.s.m.cmp(c, pred::EQ, comp, k1);
+        let is2 = self.s.m.cmp(c, pred::EQ, comp, k2);
+        let is3 = self.s.m.cmp(c, pred::EQ, comp, k3);
+        (0..count as usize)
+            .map(|k| {
+                let mut x = elems[k];
+                x = self.s.m.select(c, is1, elems[k + 1], x);
+                x = self.s.m.select(c, is2, elems[k + 2], x);
+                self.s.m.select(c, is3, elems[k + 3], x)
+            })
+            .collect()
     }
 
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
@@ -19248,10 +19580,7 @@ impl<'a> Lower<'a> {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
             } else {
-                for k in 0..count {
-                    let four = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, byte, four);
-                    let x = self.cbuffer_dword(h, a);
+                for (k, x) in self.cbuffer_dwords(h, byte, count).into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
             }
@@ -19839,6 +20168,9 @@ impl<'a> Lower<'a> {
             .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
         {
             return Err("a 16-bit output the stage data does not mark");
+        }
+        if stores.is_empty() {
+            return Ok(());
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
@@ -21420,7 +21752,7 @@ mod int_image_load_tests {
         n
     }
 
-    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -23026,12 +23358,15 @@ mod v4_rdna4_compiler_tests {
         assert!(!flat, "native Windows Cat B1 CS must NOT flatten [8,8,1] -> [64,1,1]");
         assert_eq!(ht, Some([8, 8, 1]));
 
-        // 3) Excluded: wave64 CS with lds > 0 && group > 32 ([16, 8, 1] = 128 threads) -> stays None (Wave64)!
-        let (ws, _, _) = lower_case(true, [16, 8, 1], 1, &[S_ENDPGM], AmdWave32Mode::Safe);
+        // Live LDS probe (`ds_read_b32 v1, v0`) so `dead_lds` preserves the LDS allocation.
+        let ds_read: [u32; 2] = [0x36u32 << 26 | 0x036u32 << 18, 1u32 << 24];
+
+        // 3) Excluded: wave64 CS with live lds > 0 && group > 32 ([16, 8, 1] = 128 threads) -> stays None (Wave64)!
+        let (ws, _, _) = lower_case(true, [16, 8, 1], 1, &[ds_read[0], ds_read[1], S_ENDPGM], AmdWave32Mode::Safe);
         assert_eq!(ws, None, "wave64 CS with LDS and group > 32 must stay native Wave64");
 
-        // 4) Excluded: wave64 CS with lds > 0 && group == 64 ([8, 8, 1]) -> stays Some(64)!
-        let (ws, _, _) = lower_case(true, [8, 8, 1], 1, &[S_ENDPGM], AmdWave32Mode::Safe);
+        // 4) Excluded: wave64 CS with live lds > 0 && group == 64 ([8, 8, 1]) -> stays Some(64)!
+        let (ws, _, _) = lower_case(true, [8, 8, 1], 1, &[ds_read[0], ds_read[1], S_ENDPGM], AmdWave32Mode::Safe);
         assert_eq!(ws, Some(64), "single-wave64 CS with LDS must keep WaveSize(64)");
 
         // 5) Excluded: wave64 CS with console_lanes (`v_mbcnt_lo_u32_b32 v1, -1, 0`) -> stays Some(64)!
@@ -23045,10 +23380,10 @@ mod v4_rdna4_compiler_tests {
         assert_eq!(ws, None, "Off mode must not emit WaveSize(32) on wave64 CS");
 
         // 7) Opt-in `LARP_COMPUTE_WAVE32=1`: wave-independent multi-wave LDS CS gets WaveSize(32),
-        //    while cross-lane and single-wave LDS shaders keep WaveSize(64) and tiny groups (< 32) stay None.
+        //    while cross-lane and single-wave live-LDS shaders keep WaveSize(64) and tiny groups (< 32) stay None.
         let prev_cw32 = super::TEST_COMPUTE_WAVE32.replace(Some(true));
-        let (ws_lds_multi, _, _) = lower_case(true, [16, 8, 1], 1, &[S_ENDPGM], AmdWave32Mode::Off);
-        let (ws_lds_one, _, _) = lower_case(true, [8, 8, 1], 1, &[S_ENDPGM], AmdWave32Mode::Off);
+        let (ws_lds_multi, _, _) = lower_case(true, [16, 8, 1], 1, &[ds_read[0], ds_read[1], S_ENDPGM], AmdWave32Mode::Off);
+        let (ws_lds_one, _, _) = lower_case(true, [8, 8, 1], 1, &[ds_read[0], ds_read[1], S_ENDPGM], AmdWave32Mode::Off);
         let (ws_lanes, _, _) = lower_case(true, [8, 8, 1], 0, &[mbcnt[0], mbcnt[1], S_ENDPGM], AmdWave32Mode::Off);
         let (ws_tiny, _, _) = lower_case(false, [16, 1, 1], 0, &[S_ENDPGM], AmdWave32Mode::Off);
         super::TEST_COMPUTE_WAVE32.set(prev_cw32);
@@ -23508,5 +23843,610 @@ mod v4_rdna4_compiler_tests {
             assert!(!super::plain_ints_enabled());
             super::TEST_HOST_AMD.set(prev);
         }
+    }
+}
+
+#[cfg(test)]
+mod uav_fence_tests {
+    use super::{accesses_uav, barrier_mode, uav_fences, writes_uav};
+    use crate::gfx10::{Cache, Encoding, Fields, Instruction, Operand};
+    use crate::ir::{Block, Exit, Inst, Program};
+    use std::collections::HashMap;
+
+    fn flat(lds: bool) -> Fields {
+        Fields::Flat {
+            addr: None,
+            data: None,
+            dst: None,
+            saddr: None,
+            offset: 0,
+            cache: Cache::default(),
+            lds,
+        }
+    }
+
+    fn smem() -> Fields {
+        Fields::Smem {
+            data: None,
+            base: Operand::Scalar { code: 0, dwords: 2 },
+            offset: 0,
+            soffset: Operand::Const(0),
+            cache: Cache::default(),
+        }
+    }
+
+    fn image() -> Fields {
+        Fields::Image {
+            data: Operand::Vector { reg: 0, dwords: 4 },
+            addr: Vec::new(),
+            rsrc: Operand::Scalar { code: 8, dwords: 8 },
+            sampler: Some(Operand::Scalar { code: 16, dwords: 4 }),
+            dmask: 0xF,
+            dim: 1,
+            unorm: false,
+            r128: false,
+            a16: false,
+            d16: false,
+            tfe: false,
+            lwe: false,
+            cache: Cache::default(),
+        }
+    }
+
+    fn synthetic_inst(encoding: Encoding, opcode: u16, fields: Fields) -> Inst {
+        Inst {
+            machine: Instruction {
+                offset: 0,
+                encoding,
+                opcode,
+                words: vec![0],
+            },
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn barrier_inst() -> Inst {
+        synthetic_inst(Encoding::Sopp, 0x00A, Fields::Sopp { imm: 0 })
+    }
+
+    fn global_store_inst() -> Inst {
+        synthetic_inst(Encoding::Global, 0x01C, flat(false))
+    }
+
+    fn global_load_inst() -> Inst {
+        synthetic_inst(Encoding::Global, 0x00C, flat(false))
+    }
+
+    fn s_buffer_load_inst() -> Inst {
+        synthetic_inst(Encoding::Smem, 0x008, smem())
+    }
+
+    fn s_load_inst() -> Inst {
+        synthetic_inst(Encoding::Smem, 0x000, smem())
+    }
+
+    fn image_sample_inst() -> Inst {
+        synthetic_inst(Encoding::Mimg, 0x020, image())
+    }
+
+    fn image_gather4_inst() -> Inst {
+        synthetic_inst(Encoding::Mimg, 0x040, image())
+    }
+
+    fn program(blocks: Vec<(Vec<Inst>, Exit)>) -> Program {
+        Program {
+            wave64: true,
+            vgprs: 8,
+            blocks: blocks
+                .into_iter()
+                .map(|(insts, exit)| Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts,
+                    exit,
+                })
+                .collect(),
+            inputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn global_flat_stores_and_atomics_request_uav_fence() {
+        let fields = flat(false);
+        assert!(writes_uav(&fields, "global_store_dword"));
+        assert!(writes_uav(&fields, "global_atomic_add"));
+        assert!(!writes_uav(&fields, "global_load_dword"));
+    }
+
+    #[test]
+    fn lds_backed_flat_store_does_not_request_uav_fence() {
+        assert!(!writes_uav(&flat(true), "global_store_dword"));
+    }
+
+    #[test]
+    fn write_before_and_read_after_barrier_requests_uav_fence() {
+        let p = program(vec![
+            (vec![global_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![global_load_inst()], Exit::End),
+        ]);
+        let fences = uav_fences(&p, &HashMap::new());
+        assert!(fences.contains(&(1, 0)));
+        assert_eq!(barrier_mode(fences.contains(&(1, 0))), 1 | 2 | 8);
+    }
+
+    #[test]
+    fn trailing_barrier_with_no_uav_access_after_omits_uav_fence() {
+        let p = program(vec![
+            (vec![global_store_inst(), barrier_inst()], Exit::Jump(1)),
+            (vec![], Exit::End),
+        ]);
+        let fences = uav_fences(&p, &HashMap::new());
+        assert!(!fences.contains(&(0, 1)));
+        assert_eq!(barrier_mode(fences.contains(&(0, 1))), 1 | 8);
+    }
+
+    #[test]
+    fn barrier_with_no_prior_uav_write_omits_uav_fence() {
+        let p = program(vec![
+            (vec![global_load_inst(), barrier_inst()], Exit::Jump(1)),
+            (vec![global_store_inst(), barrier_inst()], Exit::Jump(2)),
+            (vec![global_load_inst()], Exit::End),
+        ]);
+        let fences = uav_fences(&p, &HashMap::new());
+        assert!(!fences.contains(&(0, 1)));
+        assert!(fences.contains(&(1, 1)));
+    }
+
+    #[test]
+    fn loop_backedge_and_indirect_exit_request_uav_fence() {
+        let looped = program(vec![
+            (vec![], Exit::Jump(1)),
+            (
+                vec![barrier_inst(), global_store_inst()],
+                Exit::Branch { taken: 1, not_taken: 2 },
+            ),
+            (vec![], Exit::End),
+        ]);
+        let loop_fences = uav_fences(&looped, &HashMap::new());
+        assert!(loop_fences.contains(&(1, 0)));
+
+        let indirect = program(vec![
+            (vec![barrier_inst()], Exit::Jump(1)),
+            (vec![global_store_inst()], Exit::Indirect),
+        ]);
+        let ind_fences = uav_fences(&indirect, &HashMap::new());
+        assert!(ind_fences.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn s_buffer_load_and_image_sample_gather_after_barrier_request_uav_fence() {
+        // Soundness hardening: `s_buffer_load*`, `image_sample*`, and `image_gather*`
+        // after `s_barrier` must be classified as memory reads so RDNA split-L0 WGP
+        // coherence fences preceding UAV writes, whereas non-MEMORY `s_load_dword`
+        // (descriptor table load) does not trigger a spurious UAV fence.
+        assert!(accesses_uav(&smem(), "s_buffer_load_dword"));
+        assert!(!accesses_uav(&smem(), "s_load_dword"));
+        assert!(accesses_uav(&image(), "image_sample"));
+        assert!(accesses_uav(&image(), "image_sample_l"));
+        assert!(accesses_uav(&image(), "image_gather4"));
+        assert!(!accesses_uav(&image(), "image_bvh64_intersect_ray"));
+
+        let p_sbuf = program(vec![
+            (vec![global_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![s_buffer_load_inst()], Exit::End),
+        ]);
+        assert!(
+            uav_fences(&p_sbuf, &HashMap::new()).contains(&(1, 0)),
+            "global_store -> s_barrier -> s_buffer_load_dword must fence UAVs"
+        );
+
+        let p_sample = program(vec![
+            (vec![global_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![image_sample_inst()], Exit::End),
+        ]);
+        assert!(
+            uav_fences(&p_sample, &HashMap::new()).contains(&(1, 0)),
+            "global_store -> s_barrier -> image_sample must fence UAVs"
+        );
+
+        let p_gather = program(vec![
+            (vec![global_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![image_gather4_inst()], Exit::End),
+        ]);
+        assert!(
+            uav_fences(&p_gather, &HashMap::new()).contains(&(1, 0)),
+            "global_store -> s_barrier -> image_gather4 must fence UAVs"
+        );
+
+        let p_table_sload = program(vec![
+            (vec![global_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![s_load_inst()], Exit::End),
+        ]);
+        assert!(
+            !uav_fences(&p_table_sload, &HashMap::new()).contains(&(1, 0)),
+            "non-MEMORY s_load_dword after barrier should not force a UAV fence"
+        );
+    }
+}
+
+#[cfg(test)]
+mod smem_vectorized_tests {
+    use crate::emit::bitcode::{Bin, Module};
+    use crate::emit::shader::recording;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
+
+    pub(super) const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_lshl_b32(sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | 0x01E << 23 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    const fn s_buffer_load_dwordx16(dst: u8, base: u8, soffset: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x0C << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25,
+        ]
+    }
+
+    pub(super) const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | 0x01 << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_load_dwordx4(vdata: u8, vaddr: u8, srsrc: u8, idxen: bool) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x0E << 18 | if idxen { 1 << 13 } else { 0 },
+            128 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    pub(super) const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    fn lower_root_cbv_cs(body: &[u32]) -> (Vec<u8>, Vec<String>) {
+        let mut words = vec![
+            s_mov_b32(8, 2),
+            s_mov_b32(9, 3),
+            s_mov_b32(10, 0xFF),
+            0x0001_0000,
+            s_mov_b32(11, 0x80),
+            s_mov_b32(12, 4),
+            s_mov_b32(13, 5),
+            s_mov_b32(14, 0xFF),
+            0x0001_0000,
+            s_mov_b32(15, 0x80),
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 16,
+                    dwords: 2,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 2,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 6 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let (lowered, ops) = recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = lowered.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        (lowered.dxil, ops)
+    }
+
+    fn count_eq_cmps(dxil: &[u8]) -> usize {
+        let mut eqs = 0usize;
+        super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(12) && code == 28 && ops.get(2) == Some(&32) {
+                eqs += 1;
+            }
+        });
+        eqs
+    }
+
+    #[test]
+    fn is_aligned_16_recognizes_constants_shifts_and_combinations() {
+        let mut m = Module::default();
+        let void = m.void();
+        let ft = m.func_ty(void, vec![]);
+        let _f = m.function("t", ft, None, true);
+        let b = m.new_block();
+        let c0 = m.i32(0);
+        let c16 = m.i32(16);
+        let c4 = m.i32(4);
+        let c3 = m.i32(3);
+        let c_hi = m.i32(!15u32);
+        assert!(m.is_aligned_16(c0));
+        assert!(m.is_aligned_16(c16));
+        assert!(!m.is_aligned_16(c4));
+        let shl4 = m.bin(b, Bin::Shl, c3, c4);
+        let shl3 = m.bin(b, Bin::Shl, c3, c3);
+        assert!(m.is_aligned_16(shl4));
+        assert!(!m.is_aligned_16(shl3));
+        let masked = m.bin(b, Bin::And, c3, c_hi);
+        let sum_aligned = m.bin(b, Bin::Add, shl4, masked);
+        let sum_mixed = m.bin(b, Bin::Add, shl4, c4);
+        assert!(m.is_aligned_16(sum_aligned));
+        assert!(!m.is_aligned_16(sum_mixed));
+    }
+
+    #[test]
+    fn smem_x16_dynamic_cbv_batches_to_five_loads_and_three_lane_preds() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&s_buffer_load_dwordx16(16, 8, 0));
+        body.push(v_mov_b32(0, 31));
+        body.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        let (dxil, ops) = lower_root_cbv_cs(&body);
+        let cb_loads = ops.iter().filter(|n| *n == "cbufferLoadLegacy.i32").count();
+        assert_eq!(
+            cb_loads,
+            2 + 5,
+            "x16 dynamic CBV must emit 5 CBV loads (plus 2 user-data/bias): {ops:?}"
+        );
+        assert_eq!(count_eq_cmps(&dxil), 3, "expected 3 EQ compares for lane extraction");
+    }
+
+    #[test]
+    fn smem_x16_aligned_dynamic_cbv_uses_four_loads_and_zero_lane_preds() {
+        let mut body = vec![s_lshl_b32(6, 0, 128 + 4)];
+        body.extend_from_slice(&s_buffer_load_dwordx16(16, 8, 6));
+        body.push(v_mov_b32(0, 31));
+        body.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        let (dxil, ops) = lower_root_cbv_cs(&body);
+        let cb_loads = ops.iter().filter(|n| *n == "cbufferLoadLegacy.i32").count();
+        assert_eq!(
+            cb_loads,
+            2 + 4,
+            "aligned x16 CBV should emit 4 CBV loads (plus 2 user-data/bias): {ops:?}"
+        );
+        assert_eq!(count_eq_cmps(&dxil), 0, "aligned fast path needs no EQ lane compares");
+    }
+
+    #[test]
+    fn buffer_cbv_x4_uses_single_load_on_aligned_index() {
+        let mut body = vec![v_mov_b32(1, 0)];
+        body.extend_from_slice(&buffer_load_dwordx4(2, 1, 8, true));
+        body.extend_from_slice(&buffer_store_dword(2, 12, 0));
+        let (dxil, ops) = lower_root_cbv_cs(&body);
+        let cb_loads = ops.iter().filter(|n| *n == "cbufferLoadLegacy.i32").count();
+        assert_eq!(
+            cb_loads,
+            2 + 1,
+            "idx*16 aligned x4 CBV should emit 1 CBV load (plus 2 user-data/bias): {ops:?}"
+        );
+        assert_eq!(count_eq_cmps(&dxil), 0);
+    }
+}
+
+#[cfg(test)]
+mod dead_lds_tests {
+    use super::smem_vectorized_tests::{buffer_store_dword, s_mov_b32, v_mov_b32, S_ENDPGM};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    fn ds_write_b32(addr: u8, data0: u8) -> [u32; 2] {
+        [
+            0x36u32 << 26 | 0x00du32 << 18,
+            u32::from(addr) | u32::from(data0) << 8,
+        ]
+    }
+
+    fn ds_read_b32(dst: u8, addr: u8) -> [u32; 2] {
+        [
+            0x36u32 << 26 | 0x036u32 << 18,
+            u32::from(addr) | u32::from(dst) << 24,
+        ]
+    }
+
+    fn ds_swizzle_b32(dst: u8, src: u8, offset0: u8, offset1: u8) -> [u32; 2] {
+        [
+            0x36u32 << 26 | 0x035u32 << 18 | u32::from(offset1) << 8 | u32::from(offset0),
+            u32::from(src) | u32::from(dst) << 24,
+        ]
+    }
+
+    fn lower_lds_cs(body: &[u32]) -> Vec<u8> {
+        let mut words = vec![
+            s_mov_b32(12, 4),
+            s_mov_b32(13, 5),
+            s_mov_b32(14, 0xFF),
+            0x0001_0000,
+            s_mov_b32(15, 0x80),
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 2,
+                user_data: 4,
+                slot: 2,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1) | (1 << 15),
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = lowered.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        lowered.dxil
+    }
+
+    fn count_tgsm_globals(dxil: &[u8]) -> usize {
+        let mut count = 0usize;
+        super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(8) && code == 7 && ops.get(1).is_some_and(|&v| (v >> 2) == 3) {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    #[test]
+    fn write_only_lds_is_eliminated() {
+        let mut body = vec![v_mov_b32(0, 0), v_mov_b32(1, 7)];
+        body.extend_from_slice(&ds_write_b32(0, 1));
+        body.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        let dxil = lower_lds_cs(&body);
+        assert_eq!(count_tgsm_globals(&dxil), 0, "write-only LDS should be eliminated");
+    }
+
+    #[test]
+    fn read_and_written_lds_is_preserved() {
+        let mut body = vec![v_mov_b32(0, 0), v_mov_b32(1, 7)];
+        body.extend_from_slice(&ds_write_b32(0, 1));
+        body.extend_from_slice(&ds_read_b32(2, 0));
+        body.extend_from_slice(&buffer_store_dword(2, 12, 0));
+        let dxil = lower_lds_cs(&body);
+        assert_eq!(count_tgsm_globals(&dxil), 1, "read LDS must keep its addrspace(3) allocation");
+    }
+
+    #[test]
+    fn write_only_lds_with_swizzle_is_still_eliminated() {
+        let mut body = vec![v_mov_b32(0, 0), v_mov_b32(1, 7)];
+        body.extend_from_slice(&ds_swizzle_b32(2, 1, 0x1f, 0x80));
+        body.extend_from_slice(&ds_write_b32(0, 2));
+        body.extend_from_slice(&buffer_store_dword(2, 12, 0));
+        let dxil = lower_lds_cs(&body);
+        assert_eq!(count_tgsm_globals(&dxil), 0, "ds_swizzle_b32 does not touch LDS");
     }
 }

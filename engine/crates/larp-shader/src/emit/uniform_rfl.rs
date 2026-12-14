@@ -692,9 +692,7 @@ fn collect_free(
                     }
                 }
                 if let ValuKind::Select { lo, hi, .. } = k {
-                    let Some(&(_, cmp_hi)) = answers.get(&lo) else {
-                        return None;
-                    };
+                    let &(_, cmp_hi) = answers.get(&lo)?;
                     if cmp_hi != hi || st.mask_bits(lo, hi).is_none() {
                         return None;
                     }

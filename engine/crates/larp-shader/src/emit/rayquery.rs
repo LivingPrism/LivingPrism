@@ -28,8 +28,11 @@
 //!                     outputs' values at E where it missed -> X
 //! ```
 
+use std::collections::{HashMap, HashSet};
+
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+use crate::ir::Exit;
 use crate::native::RootType;
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
@@ -66,6 +69,98 @@ pub(super) struct OpenQuery {
     traced: V,
     /// The ray as traced, as dwords: origin, direction, t min, t max.
     ray: [V; 8],
+}
+
+/// Returns every static `full` flag set shared by at least two CFG-disjoint
+/// ray-query sites in `p`. Sites with `>= 2` identical-flag sites may safely
+/// reuse a single entry-block `allocateRayQuery(full)` handle without diluting
+/// any site's flags or hoisting a single site into `entry`.
+fn shared_flag_groups(p: &crate::ir::Program) -> HashSet<u32> {
+    shared_flag_groups_with(p, |id| sites::site(id).map(|site| site.flags))
+}
+
+fn shared_flag_groups_with<F>(p: &crate::ir::Program, site_flags: F) -> HashSet<u32>
+where
+    F: Fn(u32) -> Option<u32>,
+{
+    let mut groups: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut traces: HashMap<u32, Vec<(usize, usize, u32)>> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let Some(syn) = Synthetic::of(&inst.machine) else {
+                continue;
+            };
+            if syn.kind == Kind::Init {
+                continue;
+            }
+            let Some(flags) = site_flags(syn.site) else {
+                return HashSet::new();
+            };
+            let full = flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+            groups.entry(full).or_default().insert(syn.site);
+            if syn.kind == Kind::Trace {
+                traces.entry(full).or_default().push((b, i, syn.site));
+            }
+        }
+    }
+    let mut shareable = HashSet::new();
+    for (full, group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let traces_for_full = traces.get(&full).map(Vec::as_slice).unwrap_or(&[]);
+        if group_is_disjoint(p, traces_for_full, &group) {
+            shareable.insert(full);
+        }
+    }
+    shareable
+}
+
+fn group_is_disjoint(
+    p: &crate::ir::Program,
+    traces: &[(usize, usize, u32)],
+    group: &HashSet<u32>,
+) -> bool {
+    for &(start_b, trace_i, site_id) in traces {
+        let mut visited = vec![false; p.blocks.len()];
+        let mut stack = vec![(start_b, trace_i + 1)];
+        while let Some((b, start_i)) = stack.pop() {
+            let block = &p.blocks[b];
+            let mut closed = false;
+            for inst in &block.insts[start_i..] {
+                let Some(other) = Synthetic::of(&inst.machine) else {
+                    continue;
+                };
+                if other.kind == Kind::Init {
+                    continue;
+                }
+                if other.site == site_id {
+                    match other.kind {
+                        Kind::Committed => {
+                            closed = true;
+                            break;
+                        }
+                        Kind::Trace => return false,
+                        _ => {}
+                    }
+                } else if group.contains(&other.site) {
+                    return false;
+                }
+            }
+            if !closed {
+                if matches!(block.exit, Exit::Indirect) {
+                    return false;
+                }
+                for succ in block.exit.successors() {
+                    if !visited[succ] {
+                        visited[succ] = true;
+                        stack.push((succ, 0));
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 thread_local! {
@@ -135,8 +230,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let (rq, flags) = self.ray_query_handle(trace, site.flags);
         let mask = self.s.m.i32(site.mask);
         emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
@@ -226,15 +320,41 @@ impl<'a> Lower<'a> {
         Ok((rp.slot, a.offset / 4))
     }
 
+    /// Returns `(rq_handle, flags_val)` for a site with static `site_flags`.
+    /// When at least two CFG-disjoint sites in this program share the exact same
+    /// `full` flag set, reuses a single entry-block `allocateRayQuery(full)` handle
+    /// instead of allocating per site.
+    fn ray_query_handle(&mut self, block: usize, site_flags: u32) -> (V, V) {
+        let i32t = self.s.t.i32;
+        let full = site_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+        let flags = self.s.m.i32(full);
+        let shareable = self
+            .rq_shareable_flags
+            .get_or_insert_with(|| shared_flag_groups(self.x.p))
+            .contains(&full);
+        if shareable {
+            let rq = match self.rq_shared_handles.get(&full).copied() {
+                Some(rq) => rq,
+                None => {
+                    let rq = self.s.op(self.s.entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+                    self.rq_shared_handles.insert(full, rq);
+                    rq
+                }
+            };
+            (rq, flags)
+        } else {
+            let rq = self.s.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+            (rq, flags)
+        }
+    }
+
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
-        let i32t = self.s.t.i32;
         let c = self.cur;
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let (rq, flags) = self.ray_query_handle(c, site.flags);
         let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         ray[6] = self.as_int(tmin);
         let traced = match guard {
@@ -1143,5 +1263,156 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    fn syn_inst(kind: super::sites::Kind, site: u32, offset: usize) -> crate::ir::Inst {
+        let machine = super::sites::Synthetic { kind, site, spare: 0, fields: 0 }.machine(offset);
+        crate::ir::Inst {
+            machine,
+            fields: crate::gfx10::Fields::Valu(Default::default()),
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn make_program(blocks: Vec<crate::ir::Block>) -> crate::ir::Program {
+        crate::ir::Program {
+            wave64: false,
+            vgprs: 8,
+            blocks,
+            inputs: Vec::new(),
+        }
+    }
+
+    fn make_block(insts: Vec<crate::ir::Inst>, exit: crate::ir::Exit) -> crate::ir::Block {
+        crate::ir::Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts,
+            exit,
+        }
+    }
+
+    #[test]
+    fn single_site_is_not_hoisted_or_shared() {
+        use super::sites::Kind;
+        let p = make_program(vec![make_block(
+            vec![syn_inst(Kind::Query, 0, 0)],
+            crate::ir::Exit::End,
+        )]);
+        let groups = super::shared_flag_groups_with(&p, |_| Some(0x1));
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn identical_flag_query_sites_share_one_group() {
+        use super::sites::Kind;
+        let p = make_program(vec![make_block(
+            vec![syn_inst(Kind::Query, 0, 0), syn_inst(Kind::Query, 1, 24)],
+            crate::ir::Exit::End,
+        )]);
+        let groups = super::shared_flag_groups_with(&p, |_| Some(0x1 | 0x4));
+        assert_eq!(
+            groups,
+            std::collections::HashSet::from([0x1 | 0x4 | super::RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES])
+        );
+    }
+
+    #[test]
+    fn different_flag_sites_do_not_dilute_flags() {
+        use super::sites::Kind;
+        let p = make_program(vec![make_block(
+            vec![syn_inst(Kind::Query, 0, 0), syn_inst(Kind::Query, 1, 24)],
+            crate::ir::Exit::End,
+        )]);
+        let groups = super::shared_flag_groups_with(&p, |id| match id {
+            0 => Some(0x1),
+            1 => Some(0x5),
+            _ => None,
+        });
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn mixed_flag_groups_share_independently() {
+        use super::sites::Kind;
+        let p = make_program(vec![make_block(
+            vec![
+                syn_inst(Kind::Query, 0, 0),
+                syn_inst(Kind::Query, 1, 24),
+                syn_inst(Kind::Query, 2, 48),
+                syn_inst(Kind::Query, 3, 72),
+            ],
+            crate::ir::Exit::End,
+        )]);
+        let groups = super::shared_flag_groups_with(&p, |id| match id {
+            0 | 2 => Some(0x1),
+            1 | 3 => Some(0x5),
+            _ => None,
+        });
+        assert_eq!(
+            groups,
+            std::collections::HashSet::from([
+                0x1 | super::RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+                0x5 | super::RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
+            ])
+        );
+    }
+
+    #[test]
+    fn overlapping_candidate_body_rejects_sharing() {
+        use super::sites::Kind;
+        let p = make_program(vec![
+            make_block(vec![syn_inst(Kind::Trace, 0, 0)], crate::ir::Exit::Jump(1)),
+            make_block(vec![syn_inst(Kind::Query, 1, 24)], crate::ir::Exit::Jump(2)),
+            make_block(vec![syn_inst(Kind::Committed, 0, 48)], crate::ir::Exit::End),
+        ]);
+        let groups = super::shared_flag_groups_with(&p, |_| Some(0x10));
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn disjoint_candidate_body_sites_in_sequence_and_loop_share() {
+        use super::sites::Kind;
+        // Loop header (0): Init(0), Init(1), Trace(0) -> (1) loop Proceed(0) <-> (1), exit (2): Committed(0)
+        // -> (3): Trace(1) -> (4): Proceed(1) <-> (4), exit (5): Committed(1) -> branch back to (0) or End.
+        let p = make_program(vec![
+            make_block(
+                vec![syn_inst(Kind::Init, 0, 0), syn_inst(Kind::Init, 1, 4), syn_inst(Kind::Trace, 0, 8)],
+                crate::ir::Exit::Jump(1),
+            ),
+            make_block(
+                vec![syn_inst(Kind::Proceed, 0, 12)],
+                crate::ir::Exit::Branch { taken: 1, not_taken: 2 },
+            ),
+            make_block(vec![syn_inst(Kind::Committed, 0, 16)], crate::ir::Exit::Jump(3)),
+            make_block(vec![syn_inst(Kind::Trace, 1, 20)], crate::ir::Exit::Jump(4)),
+            make_block(
+                vec![syn_inst(Kind::Proceed, 1, 24)],
+                crate::ir::Exit::Branch { taken: 4, not_taken: 5 },
+            ),
+            make_block(
+                vec![syn_inst(Kind::Committed, 1, 28)],
+                crate::ir::Exit::Branch { taken: 0, not_taken: 6 },
+            ),
+            make_block(Vec::new(), crate::ir::Exit::End),
+        ]);
+        let groups = super::shared_flag_groups_with(&p, |_| Some(0x10));
+        assert_eq!(
+            groups,
+            std::collections::HashSet::from([0x10 | super::RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES])
+        );
+    }
+
+    #[test]
+    fn indirect_exit_while_trace_open_rejects_sharing() {
+        use super::sites::Kind;
+        let p = make_program(vec![
+            make_block(vec![syn_inst(Kind::Trace, 0, 0)], crate::ir::Exit::Indirect),
+            make_block(vec![syn_inst(Kind::Query, 1, 24)], crate::ir::Exit::End),
+        ]);
+        let groups = super::shared_flag_groups_with(&p, |_| Some(0x10));
+        assert!(groups.is_empty());
     }
 }

@@ -489,6 +489,52 @@ impl Module {
         }
     }
 
+    /// Whether integer value `v` is provably a multiple of 16.
+    pub fn is_aligned_16(&self, v: V) -> bool {
+        fn const_u32(m: &Module, v: V, depth: u8) -> Option<u32> {
+            if depth == 0 {
+                return None;
+            }
+            if let Some(x) = m.int_value(v) {
+                return Some(x as u32);
+            }
+            let V::Inst(i) = v else {
+                return None;
+            };
+            match m.insts[i as usize].op {
+                Op::Bin(Bin::And, a, b) => {
+                    Some(const_u32(m, a, depth - 1)? & const_u32(m, b, depth - 1)?)
+                }
+                _ => None,
+            }
+        }
+        fn check(m: &Module, v: V, depth: u8) -> bool {
+            if depth == 0 {
+                return false;
+            }
+            if let Some(x) = m.int_value(v) {
+                return (x & 15) == 0;
+            }
+            let V::Inst(i) = v else {
+                return false;
+            };
+            match m.insts[i as usize].op {
+                Op::Bin(Bin::Shl, _, s) => {
+                    const_u32(m, s, 4).is_some_and(|n| (4..32).contains(&n))
+                }
+                Op::Bin(Bin::Mul, a, b) | Op::Bin(Bin::And, a, b) => {
+                    check(m, a, depth - 1) || check(m, b, depth - 1)
+                }
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Or, a, b) => {
+                    check(m, a, depth - 1) && check(m, b, depth - 1)
+                }
+                Op::Select(_, t, f) => check(m, t, depth - 1) && check(m, f, depth - 1),
+                _ => false,
+            }
+        }
+        check(self, v, 8)
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {
@@ -694,13 +740,11 @@ impl Module {
                         }
                         None => type_max,
                     }
-                } else if (name == "dx.op.flattenedThreadIdInGroup.i32"
+                } else if ((name == "dx.op.flattenedThreadIdInGroup.i32"
                     || name == "dx.op.flattenedThreadIdInGroup")
-                    && args.first().and_then(|&a| self.int_value(a)) == Some(96)
-                {
-                    1023
-                } else if (name == "dx.op.threadIdInGroup.i32" || name == "dx.op.threadIdInGroup")
-                    && args.first().and_then(|&a| self.int_value(a)) == Some(95)
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(96))
+                    || ((name == "dx.op.threadIdInGroup.i32" || name == "dx.op.threadIdInGroup")
+                        && args.first().and_then(|&a| self.int_value(a)) == Some(95))
                 {
                     1023
                 } else if name == "dx.op.waveGetLaneIndex"
@@ -1384,6 +1428,28 @@ impl Module {
     /// Enabled on Windows AMD RDNA 2/3 (`larp-amd` #1077..#1092); off on RDNA 4 / NVIDIA / Intel.
     pub fn set_keep_non_uniform(&mut self, on: bool) {
         self.keep_non_uniform = on;
+    }
+
+    /// For tests: returns the post-optimisation `nonUniform` boolean argument of
+    /// every live `dx.op.createHandleFromHeap` call in the module.
+    #[cfg(test)]
+    pub(crate) fn heap_nonuniform_args(&self) -> Vec<bool> {
+        let mut out = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self
+                        .funcs
+                        .get(*f as usize)
+                        .is_some_and(|func| func.name == "dx.op.createHandleFromHeap")
+                    && let Some(&V::Const(c)) = args.get(3)
+                    && let Some((_, Const::Int(v))) = self.consts.get(c as usize)
+                {
+                    out.push(*v != 0);
+                }
+            }
+        }
+        out
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct

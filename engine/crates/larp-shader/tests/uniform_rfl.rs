@@ -840,9 +840,11 @@ fn case6_negative_exec_zero_trap_and_case2c_guarded_readers() {
 
 #[test]
 fn case7_negative_fp16_partial_write_not_demoted() {
-    // Upper 16 bits of v1 hold lane-specific v0; v_add_f16 preserves upper 16 bits!
+    // Upper 16 bits of v1 hold lane-specific `v0 << 16`; `v_add_f16` preserves those
+    // non-zero upper 16 bits! (Plain `v0` in a 64-thread group has zero upper 16 bits,
+    // which `opt.rs` legally folds away once `console_lanes` narrows `v0 = flat % 64`.)
     let mut body = vec![
-        v_mov_b32(1, vgpr(0)),
+        vop2(0x1A, 1, 0, inline_u(16) as u16), // v_lshlrev_b32 v1, 16, v0
         v_mov_b32(2, 1),
         v_add_f16(1, 0, 2),
         v_readfirstlane_b32(6, 1),

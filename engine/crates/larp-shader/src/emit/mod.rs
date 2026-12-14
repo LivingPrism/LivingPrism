@@ -131,9 +131,10 @@ pub use lower::{
     AmdWave32Mode, CoherentViewsMode, amd_wave32_cache_tag, amd_wave32_mode, bvh_fences_enabled,
     coherent_views_cache_tag, coherent_views_enabled, coherent_views_mode,
     coherent_written_too_enabled, compute_wave32_enabled, heap_first_lane_enabled, host_float_bits,
-    host_is_amd, host_is_amd_rdna4, host_is_rdna4, host_max_wave, host_nvidia, host_uses_wave32,
-    plain_ints_enabled, set_host_amd, set_host_amd_rdna4, set_host_max_wave, set_host_min_wave,
-    set_host_nvidia, set_host_rdna4,
+    host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4, host_is_rdna2, host_is_rdna4,
+    host_max_wave, host_nvidia, host_uses_wave32, plain_ints_enabled, set_host_amd,
+    set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave, set_host_min_wave, set_host_nvidia,
+    set_host_rdna2, set_host_rdna4,
 };
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
@@ -153,6 +154,7 @@ pub use shader::{
     set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::heap_nonuniform_cache_key;
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -324,6 +326,15 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
+/// discrete), by the ranges Linux's `amdgpu` lists for its chips: Navi 21 (`0x73A0`-`0x73BF`),
+/// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`).
+/// The RX 7600M XT (`0x73F0`, Navi 33) is an RDNA 3 exception inside the Navi 23 range.
+/// The RDNA 2 graphics of APUs (Van Gogh, Rembrandt, Raphael, Mendocino) are not counted.
+pub fn rdna2_device(device: u32) -> bool {
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
 /// discrete): Navi 48 (RX 9070 XT, 9070, 9070 GRE: `0x7550`-`0x755F`) and Navi 44 (RX 9060 XT,
 /// 9060: `0x7590`-`0x759F`), as Linux's `amdgpu` lists them.
@@ -378,16 +389,13 @@ pub fn amd_strict_fp() -> bool {
 }
 
 pub(super) fn parse_selective_fast_fp(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
+    !matches!(
+        value.map(str::trim),
         Some(v)
             if v == "0"
                 || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false") =>
-        {
-            false
-        }
-        _ => true,
-    }
+                || v.eq_ignore_ascii_case("false")
+    )
 }
 
 /// Whether selective fast-math (`LARP_SELECTIVE_FAST_FP`) is enabled:
@@ -565,19 +573,61 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Variant requested of [`translate_variant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslateVariant {
+    Normal,
+    QuadMasked,
+    MeshDepthOnly,
+}
+
+thread_local! {
+    /// Whether mesh translation strips non-system vertex/primitive attributes
+    /// for depth-only / shadow-only pipelines with no pixel shader.
+    static MESH_DEPTH_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_mesh_depth_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_DEPTH_ONLY.set(self.0);
+        }
+    }
+    let _reset = Reset(MESH_DEPTH_ONLY.replace(true));
+    f()
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let first = translate_for_host(container);
-    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
-    // that does not translate for 64 lanes is translated once more with the forms for 32
-    // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
-    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() {
-        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+    translate_variant(container, TranslateVariant::Normal)
+}
+
+/// Translates `container` for the requested [`TranslateVariant`].
+pub fn translate_variant(
+    container: &[u8],
+    variant: TranslateVariant,
+) -> Result<HostShader, ShaderError> {
+    let run = || {
+        let first = translate_for_host(container);
+        // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
+        // that does not translate for 64 lanes is translated once more with the forms for 32
+        // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
+        if matches!(first, Err(ShaderError::Unsupported { .. }))
+            && lower::host_runs_wave64()
+            && !host_uses_wave32()
+            && let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container))
+        {
             return Ok(shader);
         }
+        first
+    };
+    match variant {
+        TranslateVariant::Normal => run(),
+        TranslateVariant::QuadMasked => lower::with_quad_mask(run),
+        TranslateVariant::MeshDepthOnly => with_mesh_depth_only(run),
     }
-    first
 }
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
@@ -598,12 +648,20 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
+/// [`translate`] of a mesh program's container for a depth-only pipeline with
+/// no pixel shader: keeps only rasterizer-consumed system outputs (`SV_Position`,
+/// `SV_ClipDistance`, `SV_CullDistance`, `SV_RenderTargetArrayIndex`,
+/// `SV_ViewportArrayIndex`) so dead attribute math and loads are eliminated.
+pub fn translate_mesh_depth_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_variant(container, TranslateVariant::MeshDepthOnly)
+}
+
 /// [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::with_quad_mask(|| translate(container))
+    translate_variant(container, TranslateVariant::QuadMasked)
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -1064,12 +1122,10 @@ fn emit_forms(
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
+        for (p, st, io, res) in forms.iter().flatten() {
+            let again = emit_program(c, native, p, st, io, res);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
         // The form with every skip left out that the code after it cannot see
@@ -1131,12 +1187,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
@@ -1398,6 +1452,18 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     r
 }
 
+/// Strips non-system vertex and primitive outputs for depth-only / shadow-only
+/// mesh pipelines with no pixel shader, keeping only rasterizer-consumed system
+/// values (`SV_Position`, `SV_ClipDistance`, `SV_CullDistance` on vertices;
+/// `SV_RenderTargetArrayIndex`, `SV_ViewportArrayIndex` on primitives).
+pub(crate) fn strip_mesh_non_system_outputs(
+    outputs: &mut Vec<container::SigElement>,
+    prims: &mut Vec<container::SigElement>,
+) {
+    outputs.retain(|e| matches!(e.kind, 3 | 6 | 7));
+    prims.retain(|e| matches!(e.kind, 4 | 5));
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1457,6 +1523,9 @@ fn emit_program(
     // primitive export), so those rows are left out.
     let mut prims = sig(FourCC::PSG1)?;
     prims.retain(|e| !matches!(e.kind, 10 | 30));
+    if native.stage == HwStage::Ms && MESH_DEPTH_ONLY.get() {
+        strip_mesh_non_system_outputs(&mut outputs, &mut prims);
+    }
     for e in &mut prims {
         e.interp = 1;
     }
@@ -1790,6 +1859,20 @@ mod no_live_quads_tests {
         }
     }
 
+    /// RX 6000 cards (RDNA 2) by their device ids, excluding RX 7600M XT (`0x73F0`, Navi 33)
+    /// and cards outside the discrete Navi 21/22/23/24 ranges.
+    #[test]
+    fn rdna2_cards_are_told_by_device_id() {
+        for rdna2 in [0x73A5, 0x73BF, 0x73AB, 0x73DF, 0x73FF, 0x73EF, 0x743F, 0x7422, 0x73A0, 0x7420] {
+            assert!(super::rdna2_device(rdna2), "{rdna2:#06x}");
+        }
+        // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600, 7600M XT (RDNA 3), 9070 XT (RDNA 4),
+        // Raphael's graphics; the ids just outside the ranges.
+        for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+            assert!(!super::rdna2_device(other), "{other:#06x}");
+        }
+    }
+
     /// RX 9000 cards by their device ids, and the cards beside them that are not.
     #[test]
     fn rdna4_cards_are_told_by_device_id() {
@@ -1875,5 +1958,239 @@ mod no_live_quads_tests {
             assert!(super::host_uses_wave32());
             assert!(!w32_barrier_opt());
         });
+    }
+
+    #[test]
+    fn mesh_depth_only_keeps_system_rasterizer_outputs_only() {
+        let sig = |kind: u8, name: &str| super::container::SigElement {
+            name: name.to_owned(),
+            index: 0,
+            kind,
+            comp: 9,
+            cols: 4,
+            col: 0,
+            row: None,
+            interp: 0,
+            usage: 0,
+            half: false,
+        };
+        let mut outputs = vec![
+            sig(0, "TEXCOORD"),
+            sig(3, "SV_Position"),
+            sig(6, "SV_ClipDistance"),
+            sig(7, "SV_CullDistance"),
+        ];
+        let mut prims = vec![
+            sig(0, "TEXCOORD"),
+            sig(4, "SV_RenderTargetArrayIndex"),
+            sig(5, "SV_ViewportArrayIndex"),
+        ];
+        super::strip_mesh_non_system_outputs(&mut outputs, &mut prims);
+        let out_kinds: Vec<u8> = outputs.into_iter().map(|e| e.kind).collect();
+        let prim_kinds: Vec<u8> = prims.into_iter().map(|e| e.kind).collect();
+        assert_eq!(out_kinds, vec![3, 6, 7]);
+        assert_eq!(prim_kinds, vec![4, 5]);
+    }
+
+    /// Builds a minimal synthetic console mesh DXBC container with:
+    /// - `OSG1`: row 0 `SV_Position` (f32x4), row 1 `TEXCOORD0` (f32x4),
+    ///   row 2 `SV_ClipDistance0` (f32x1, placed past the stripped `TEXCOORD` row).
+    /// - `PSG1`: row 0 `TEXCOORD1` (f32x4).
+    /// - GFX10 Wave32 code exporting `pos0`, `param0` (vertex `TEXCOORD0`),
+    ///   `pos1` (`SV_ClipDistance0`), `param1` (primitive `TEXCOORD1`), and `prim`.
+    fn synthetic_mesh_container() -> Vec<u8> {
+        fn write_u16(bytes: &mut [u8], at: usize, value: u16) {
+            bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn write_u64(bytes: &mut [u8], at: usize, value: u64) {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let exp = |target: u32, en: u32, done: bool, regs: [u8; 4]| -> [u32; 2] {
+            let w0 = 0xF800_0000 | (u32::from(done) << 11) | (target << 4) | (en & 0xF);
+            let w1 = u32::from(regs[0])
+                | (u32::from(regs[1]) << 8)
+                | (u32::from(regs[2]) << 16)
+                | (u32::from(regs[3]) << 24);
+            [w0, w1]
+        };
+
+        let mut code: Vec<u32> = vec![
+            0xBEFC_03FF, // s_mov_b32 m0, 0x0000_1003 (3 verts | 1 prim << 12)
+            0x0000_1003,
+            0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0x7E02_02F4, // v_mov_b32 v1, 2.0
+            0x7E04_02F0, // v_mov_b32 v2, 0.5
+            0x7E06_02FF, // v_mov_b32 v3, 0x0020_0400 (triangle indices 0, 1, 2)
+            0x0020_0400,
+        ];
+        code.extend(exp(12, 0xF, false, [0, 1, 2, 0])); // exp pos0 (SV_Position)
+        code.extend(exp(32, 0xF, false, [1, 2, 0, 1])); // exp param0 (vertex TEXCOORD0, row 1)
+        code.extend(exp(13, 0x1, false, [2, 0, 0, 0])); // exp pos1 (SV_ClipDistance0, row 2)
+        code.extend(exp(33, 0xF, false, [0, 1, 2, 0])); // exp param1 (primitive TEXCOORD1, PSG1 row 0)
+        code.extend(exp(20, 0x1, true, [3, 0, 0, 0])); // exp prim done (emitIndices)
+        code.push(0xBF81_0000); // s_endpgm
+
+        const MESH_RECORD: usize = 0x68;
+        const STAGE_DATA: usize = MESH_RECORD + 0x54;
+        const CODE: usize = STAGE_DATA + 0x45C;
+        let mut payload = vec![0u8; CODE];
+        write_u64(&mut payload, 0, 6);
+        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x60] {
+            write_u64(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
+        }
+        write_u64(&mut payload, 0x48, MESH_RECORD as u64);
+        write_u64(&mut payload, MESH_RECORD, CODE as u64);
+        write_u64(&mut payload, MESH_RECORD + 8, (code.len() * 4) as u64);
+        write_u32(&mut payload, MESH_RECORD + 0x14, 1 << 5); // Wave32
+        write_u32(&mut payload, MESH_RECORD + 0x4C, 0); // lds_bytes
+        write_u32(&mut payload, MESH_RECORD + 0x50, 8); // vgprs
+        // Two VS/MS output entries (6 bytes each) at STAGE_DATA + 0xC8, count at +0x188:
+        // [usage(6=Generic), row, param(bit7=prim), row, slot, flags]
+        payload[STAGE_DATA + 0xC8..STAGE_DATA + 0xCE].copy_from_slice(&[6, 1, 0, 1, 0, 0]);
+        payload[STAGE_DATA + 0xCE..STAGE_DATA + 0xD4].copy_from_slice(&[6, 0, 0x81, 0, 0, 0]);
+        write_u32(&mut payload, STAGE_DATA + 0x188, 2);
+        write_u32(&mut payload, STAGE_DATA + 0x194, 1); // PA_CL_VS_OUT_CNTL: clip distance 0
+        // MS_INFO at STAGE_DATA + 0x448: threads=32, max_vertices=3, max_primitives=1, topology=2 (triangles)
+        write_u16(&mut payload, STAGE_DATA + 0x448, 32);
+        write_u16(&mut payload, STAGE_DATA + 0x44A, 3);
+        write_u16(&mut payload, STAGE_DATA + 0x44C, 1);
+        payload[STAGE_DATA + 0x44F] = 2;
+        payload.extend(code.iter().flat_map(|w| w.to_le_bytes()));
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend(0x101u32.to_le_bytes());
+        fssm.extend((payload.len() as u64).to_le_bytes());
+        fssm.extend(payload);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+        let (packed, status) = zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+
+        // DXIL part: 24-byte program header + 24-byte XDAT index + XBCH native blob.
+        let mut dxil_part = vec![0u8; 48];
+        write_u32(&mut dxil_part, 0, 0xD0066); // Mesh SM 6.6
+        dxil_part[8..12].copy_from_slice(b"DXIL");
+        write_u32(&mut dxil_part, 12, 0x106);
+        dxil_part[24..28].copy_from_slice(b"XDAT");
+        write_u32(&mut dxil_part, 28, 1);
+        write_u32(&mut dxil_part, 32, 0x24);
+        write_u32(&mut dxil_part, 36, 0x0d); // Native program blob
+        write_u32(&mut dxil_part, 40, 48);
+        write_u32(&mut dxil_part, 44, (24 + packed.len()) as u32);
+        dxil_part.extend(b"XBCH");
+        dxil_part.extend(3u32.to_le_bytes());
+        dxil_part.extend((packed.len() as u64).to_le_bytes());
+        dxil_part.extend((fssm.len() as u64).to_le_bytes());
+        dxil_part.extend_from_slice(packed);
+        dxil_part.resize(dxil_part.len().next_multiple_of(4), 0);
+        let dwords = (dxil_part.len() / 4) as u32;
+        write_u32(&mut dxil_part, 4, dwords);
+
+        let sig = |name: &str, index: u32, kind: u8, row: u32, cols: u8| {
+            super::container::SigElement {
+                name: name.to_owned(),
+                index,
+                kind,
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols,
+                usage: (1u8 << cols) - 1,
+                half: false,
+            }
+        };
+        let osg1 = super::container::signature(
+            &[
+                sig("SV_Position", 0, 3, 0, 4),
+                sig("TEXCOORD", 0, 0, 1, 4),
+                sig("SV_ClipDistance", 0, 6, 2, 1),
+            ],
+            false,
+        );
+        let psg1 = super::container::signature(&[sig("TEXCOORD", 1, 0, 0, 4)], false);
+        super::container::build(&[(b"DXIL", &dxil_part), (b"OSG1", &osg1), (b"PSG1", &psg1)])
+    }
+
+    #[test]
+    fn mesh_depth_only_end_to_end_strips_non_system_outputs_and_validates() {
+        let input = synthetic_mesh_container();
+        let (normal_res, normal_ops) = super::shader::recording(|| super::translate(&input));
+        let mut normal = normal_res.expect("normal mesh translation should succeed");
+        let (depth_res, depth_ops) =
+            super::shader::recording(|| super::translate_mesh_depth_only(&input));
+        let mut depth = depth_res.expect("depth-only mesh translation should succeed");
+        let variant = super::translate_variant(&input, super::TranslateVariant::MeshDepthOnly)
+            .expect("translate_variant(MeshDepthOnly) should succeed");
+        assert_eq!(depth.dxil, variant.dxil);
+
+        let count_op = |ops: &[String], needle: &str| {
+            ops.iter().filter(|op| op.as_str() == needle).count()
+        };
+        // Normal (color pass invariance): SV_Position (4) + TEXCOORD0 (4) + SV_ClipDistance0 (1) = 9,
+        // primitive TEXCOORD1 = 4, emitIndices >= 1.
+        assert_eq!(
+            count_op(&normal_ops, "storeVertexOutput.f32"),
+            9,
+            "normal mesh should emit all 9 vertex output scalars: {normal_ops:?}"
+        );
+        assert_eq!(
+            count_op(&normal_ops, "storePrimitiveOutput.f32"),
+            4,
+            "normal mesh should emit all 4 primitive output scalars: {normal_ops:?}"
+        );
+        assert!(
+            count_op(&normal_ops, "emitIndices") >= 1,
+            "normal mesh should emit indices: {normal_ops:?}"
+        );
+
+        // MeshDepthOnly: stripped TEXCOORD vertex (4) & primitive (4) calls are eliminated,
+        // while SV_Position (4) + SV_ClipDistance0 (1) = 5 and emitIndices remain intact.
+        assert_eq!(
+            count_op(&depth_ops, "storeVertexOutput.f32"),
+            5,
+            "depth-only mesh must keep only SV_Position(4) + SV_ClipDistance(1): {depth_ops:?}"
+        );
+        assert_eq!(
+            count_op(&depth_ops, "storePrimitiveOutput.f32"),
+            0,
+            "depth-only mesh must eliminate non-system storePrimitiveOutput: {depth_ops:?}"
+        );
+        assert!(
+            count_op(&depth_ops, "emitIndices") >= 1,
+            "depth-only mesh must keep emitIndices: {depth_ops:?}"
+        );
+
+        // Verify emitted signature parts for both normal and depth-only containers.
+        let sig_kinds = |dxil: &[u8], fourcc: crate::FourCC| -> Vec<u8> {
+            let parsed = crate::Container::parse(dxil).expect("emitted DXBC container");
+            parsed
+                .part(fourcc)
+                .map(|p| {
+                    super::signature(p.data)
+                        .expect("valid signature part")
+                        .into_iter()
+                        .map(|e| e.kind)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(sig_kinds(&normal.dxil, crate::FourCC::OSG1), vec![3, 0, 6]);
+        assert_eq!(sig_kinds(&normal.dxil, crate::FourCC::PSG1), vec![0]);
+        assert_eq!(sig_kinds(&depth.dxil, crate::FourCC::OSG1), vec![3, 6]);
+        assert!(sig_kinds(&depth.dxil, crate::FourCC::PSG1).is_empty());
+
+        // Validate BOTH outputs with dxil.dll when available.
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut normal.dxil)
+                .expect("normal mesh DXIL must pass dxil.dll validation");
+            v.validate(&mut depth.dxil)
+                .expect("depth-only mesh DXIL must pass dxil.dll validation");
+        }
     }
 }
