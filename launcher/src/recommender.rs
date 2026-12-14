@@ -461,21 +461,21 @@ pub fn recommend(
     match specs.gpu.vendor {
         GpuVendor::Amd => {
             let vram_gb = (vram_mb + 512) / 1024;
-            // Match engine `cardmem::SHARE_UNDER` (12 GiB DXGI budget) + handheld UMA rule:
-            // handheld UMA APUs and `<= 12 GB` (`< 14_000 MiB`) discrete AMD GPUs keep
-            // `LARP_PACK_COPIES=1` for VRAM copy-packing, while `>= 16 GB` discrete AMD GPUs
-            // (RX 9070 / 9070 XT / 7900 XT/XTX / 6800+) and unknown `vram_mb == 0` probes use
-            // `0` to avoid 256 KiB slab overhead and live FSR/FG switch faults.
-            let pack_copies =
-                if specs.gpu.arch.is_handheld_apu() || (vram_mb > 0 && vram_mb < 14_000) {
-                    "1"
-                } else {
-                    "0"
-                };
+            // Match engine `cardmem::SHARE_UNDER` (12 GiB DXGI budget) + handheld UMA rule
+            // (`cardmem::share_pool` & `cardmem::pack_copies`): handheld UMA APUs and
+            // `<= 12 GB` (`< 14_000 MiB`) discrete AMD GPUs enable `LARP_PACK_COPIES=1` and
+            // `LARP_ALIAS_SHARE=1` to stay within tight VRAM budgets, while `>= 16 GB` discrete
+            // AMD GPUs (RX 9070 / 9070 XT / 7900 XT/XTX / 6800+) and unknown `vram_mb == 0`
+            // probes use `0` so each resource keeps its own dedicated host copy (avoiding
+            // 256 KiB slab overhead, live FSR/FG switch faults, and aliased-pool hangs).
+            let tight_vram_amd =
+                specs.gpu.arch.is_handheld_apu() || (vram_mb > 0 && vram_mb < 14_000);
+            let pack_copies = if tight_vram_amd { "1" } else { "0" };
+            let alias_share = if tight_vram_amd { "1" } else { "0" };
 
             // Mandatory AMD stability & VRAM locks (zero quality/FPS loss, prevents 45-min collapse).
             ps1.push(kv("LARP_PACK_COPIES", pack_copies));
-            ps1.push(kv("LARP_ALIAS_SHARE", "1"));
+            ps1.push(kv("LARP_ALIAS_SHARE", alias_share));
             ps1.push(kv("LARP_AUTO_FPS", "0"));
             ps1.push(kv("LARP_MFG_UNLOCKER", "0"));
             ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
@@ -525,11 +525,11 @@ pub fn recommend(
                     amdnr_mode = Some(AmdnrMode::StandardFsrMochi);
 
                     reasons_en.push(format!(
-                        "{} ({vram_gb} GB): FSR {mode} + VRS ON maximizes native FPS with clean edges.",
+                        "{} ({vram_gb} GB): FSR {mode} + VRS OFF maximizes native FPS with clean, flicker-free edges.",
                         specs.gpu.arch.badge_label()
                     ));
                     reasons_ar.push(format!(
-                        "بطاقة {} ({vram_gb} GB): وضع FSR {mode} مع VRS يعطي أعلى إطارات أساسية بدون تشويش.",
+                        "بطاقة {} ({vram_gb} GB): وضع FSR {mode} مع إيقاف VRS يعطي أعلى إطارات أساسية بحواف نظيفة بدون وميض.",
                         specs.gpu.arch.badge_label()
                     ));
                 }
@@ -617,7 +617,7 @@ pub fn recommend(
                 }
             }
 
-            if pack_copies == "1" {
+            if tight_vram_amd {
                 reasons_en.push(
                     "AMD VRAM locks ON: PACK_COPIES=1 + ALIAS_SHARE=1 (<=12 GB / handheld UMA) save ~2.3 GB & prevent late-session drops."
                         .into(),
@@ -628,11 +628,11 @@ pub fn recommend(
                 );
             } else {
                 reasons_en.push(
-                    "AMD VRAM locks ON: ALIAS_SHARE=1 + PACK_COPIES=0 (>=16 GB discrete) prevent 256 KiB slab faults on live FSR/FG switches."
+                    "AMD VRAM direct copies: PACK_COPIES=0 + ALIAS_SHARE=0 (>=16 GB discrete) keep dedicated host copies & prevent slab/pool faults."
                         .into(),
                 );
                 reasons_ar.push(
-                    "حماية ذاكرة AMD: تفعيل ALIAS_SHARE=1 مع PACK_COPIES=0 (16 GB+ منفصلة) يمنع أخطاء تبديل FSR/FG المباشر."
+                    "ذاكرة AMD المباشرة: إيقاف PACK_COPIES=0 و ALIAS_SHARE=0 (16 GB+ منفصلة) يُبقي نسخاً مستقلة ويمنع أخطاء تشارك الذاكرة."
                         .into(),
                 );
             }
@@ -882,9 +882,9 @@ pub fn recommend(
 }
 
 /// Verified flagship profile for `RX 9070 XT · 9800X3D` (and `RDNA 4 16GB · X3D`):
-/// High GI/Lighting/Reflections/Shadows/BVH/Water/Decals + Medium Volumetrics/Particles/Fur + VRS ON.
+/// High GI/Lighting/Reflections/Shadows/BVH/Water/Decals + Medium Volumetrics/Particles/Fur + VRS OFF (native default).
 fn push_verified_rdna4_x3d_quality(settings: &mut Vec<(String, String, String)>) {
-    settings.push(s("untested", "vrs_enabled", "on"));
+    settings.push(s("untested", "vrs_enabled", "off"));
     settings.push(s("untested", "global_illumination_quality", "high"));
     settings.push(s("untested", "lighting_quality", "high"));
     settings.push(s("untested", "reflection_quality", "high"));
@@ -902,7 +902,7 @@ fn push_verified_rdna4_x3d_quality(settings: &mut Vec<(String, String, String)>)
 fn push_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Preset) {
     match preset {
         Preset::MaxFps => {
-            settings.push(s("untested", "vrs_enabled", "on"));
+            settings.push(s("untested", "vrs_enabled", "off"));
             settings.push(s("untested", "lighting_quality", "medium"));
             settings.push(s("untested", "global_illumination_quality", "medium"));
             settings.push(s("untested", "volumetrics_quality", "low"));
@@ -911,7 +911,7 @@ fn push_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Prese
             settings.push(s("untested", "rt_local_shadows", "low"));
         }
         Preset::Balanced => {
-            settings.push(s("untested", "vrs_enabled", "on"));
+            settings.push(s("untested", "vrs_enabled", "off"));
             settings.push(s("untested", "lighting_quality", "medium"));
             settings.push(s("untested", "global_illumination_quality", "medium"));
             settings.push(s("untested", "volumetrics_quality", "medium"));
@@ -922,7 +922,7 @@ fn push_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Prese
             settings.push(s("untested", "water_quality", "high"));
         }
         Preset::UltraRr => {
-            settings.push(s("untested", "vrs_enabled", "on"));
+            settings.push(s("untested", "vrs_enabled", "off"));
             settings.push(s("untested", "lighting_quality", "high"));
             settings.push(s("untested", "global_illumination_quality", "high"));
             settings.push(s("untested", "volumetrics_quality", "medium"));
@@ -1083,21 +1083,31 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
+    fn ini_val<'a>(rec: &'a Recommendation, sec: &str, key: &str) -> Option<&'a str> {
+        rec.settings_ini
+            .iter()
+            .rev()
+            .find(|(s, k, _)| s.eq_ignore_ascii_case(sec) && k.eq_ignore_ascii_case(key))
+            .map(|(_, _, v)| v.as_str())
+    }
+
     #[test]
-    fn amd_pack_copies_follows_12gb_share_under_threshold() {
+    fn amd_pack_copies_and_alias_share_follow_12gb_share_under_threshold() {
         let amdnr = absent_amdnr();
 
-        // Failed DXGI probe (vram_mb = 0) on discrete AMD must NEVER falsely force PACK_COPIES=1
+        // Failed DXGI probe (vram_mb = 0) on discrete AMD must NEVER falsely force PACK_COPIES=1 or ALIAS_SHARE=1
         let unknown_vram = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 0);
         let rec_unknown = recommend(&unknown_vram, Preset::Balanced, &amdnr);
         assert_eq!(ps1_val(&rec_unknown, "LARP_PACK_COPIES"), Some("0"));
-        assert_eq!(ps1_val(&rec_unknown, "LARP_ALIAS_SHARE"), Some("1"));
+        assert_eq!(ps1_val(&rec_unknown, "LARP_ALIAS_SHARE"), Some("0"));
+        assert_eq!(ini_val(&rec_unknown, "untested", "vrs_enabled"), Some("off"));
 
-        // <= 12 GB discrete AMD GPUs (< 14_000 MiB, matching engine 12 GiB DXGI budget) keep 1
+        // <= 12 GB discrete AMD GPUs (< 14_000 MiB, matching engine 12 GiB DXGI budget) keep both 1
         let rx7600_8gb = amd_specs("AMD Radeon RX 7600", 0x7480, GpuArch::Rdna3, 8_192);
         let rec_8gb = recommend(&rx7600_8gb, Preset::Balanced, &amdnr);
         assert_eq!(ps1_val(&rec_8gb, "LARP_PACK_COPIES"), Some("1"));
         assert_eq!(ps1_val(&rec_8gb, "LARP_ALIAS_SHARE"), Some("1"));
+        assert_eq!(ini_val(&rec_8gb, "untested", "vrs_enabled"), Some("off"));
 
         let vram_11_5gb = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 11_776);
         let rec_11_5gb = recommend(&vram_11_5gb, Preset::Balanced, &amdnr);
@@ -1114,23 +1124,57 @@ mod tests {
         assert_eq!(ps1_val(&rec_12288, "LARP_PACK_COPIES"), Some("1"));
         assert_eq!(ps1_val(&rec_12288, "LARP_ALIAS_SHARE"), Some("1"));
 
-        // Handheld UMA APUs (RDNA 3.5) ALWAYS keep PACK_COPIES=1, even with 16 GB shared allocation
+        // Exact 14_000 MiB boundary: 13_999 -> 1, 14_000 -> 0
+        let below_14k = amd_specs("AMD Radeon RX 6750 XT", 0x73DF, GpuArch::Rdna2, 13_999);
+        let rec_below_14k = recommend(&below_14k, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_below_14k, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_below_14k, "LARP_ALIAS_SHARE"), Some("1"));
+
+        let at_14k = amd_specs("AMD Radeon RX 6800", 0x73BF, GpuArch::Rdna2, 14_000);
+        let rec_at_14k = recommend(&at_14k, Preset::Balanced, &amdnr);
+        assert_eq!(ps1_val(&rec_at_14k, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(ps1_val(&rec_at_14k, "LARP_ALIAS_SHARE"), Some("0"));
+
+        // Handheld UMA APUs (RDNA 3.5) ALWAYS keep PACK_COPIES=1 and ALIAS_SHARE=1, even with 16 GB shared allocation
         let handheld_8gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 8_192);
         let rec_hh8 = recommend(&handheld_8gb, Preset::Balanced, &amdnr);
         assert_eq!(ps1_val(&rec_hh8, "LARP_PACK_COPIES"), Some("1"));
         assert_eq!(ps1_val(&rec_hh8, "LARP_ALIAS_SHARE"), Some("1"));
+        assert_eq!(ini_val(&rec_hh8, "untested", "vrs_enabled"), Some("off"));
 
         let handheld_16gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 16_384);
         let rec_hh16 = recommend(&handheld_16gb, Preset::Balanced, &amdnr);
         assert_eq!(ps1_val(&rec_hh16, "LARP_PACK_COPIES"), Some("1"));
         assert_eq!(ps1_val(&rec_hh16, "LARP_ALIAS_SHARE"), Some("1"));
 
-        // >= 16 GB discrete AMD GPUs (e.g. 16_191 MiB RX 9070 XT) disable copy-packing (0)
+        // >= 16 GB discrete AMD GPUs (e.g. 16_191 MiB RX 9070 XT) disable both copy-packing and alias-sharing (0),
+        // keep VRS OFF across all 3 presets (including verified RDNA 4 X3D Balanced), and never contradict in reasons.
         let rx9070xt_16gb = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 16_191);
         for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
             let rec_16gb = recommend(&rx9070xt_16gb, preset, &amdnr);
             assert_eq!(ps1_val(&rec_16gb, "LARP_PACK_COPIES"), Some("0"));
-            assert_eq!(ps1_val(&rec_16gb, "LARP_ALIAS_SHARE"), Some("1"));
+            assert_eq!(ps1_val(&rec_16gb, "LARP_ALIAS_SHARE"), Some("0"));
+            assert_eq!(ini_val(&rec_16gb, "untested", "vrs_enabled"), Some("off"));
+            assert!(
+                rec_16gb.reasons_en.iter().all(|r| !r.contains("VRS ON") && !r.contains("ALIAS_SHARE=1")),
+                "EN reasons must not claim VRS ON or ALIAS_SHARE=1 on >=16 GB discrete AMD: {:?}",
+                rec_16gb.reasons_en
+            );
+            assert!(
+                rec_16gb.reasons_ar.iter().all(|r| !r.contains("ALIAS_SHARE=1")),
+                "AR reasons must not claim ALIAS_SHARE=1 on >=16 GB discrete AMD: {:?}",
+                rec_16gb.reasons_ar
+            );
+        }
+
+        // Standard (non-X3D) quality tiers must also keep VRS OFF across MaxFps, Balanced, and UltraRr.
+        let mut rx7900xtx = amd_specs("AMD Radeon RX 7900 XTX", 0x744C, GpuArch::Rdna3, 24_576);
+        rx7900xtx.cpu.is_x3d = false;
+        for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+            let rec = recommend(&rx7900xtx, preset, &amdnr);
+            assert_eq!(ps1_val(&rec, "LARP_PACK_COPIES"), Some("0"));
+            assert_eq!(ps1_val(&rec, "LARP_ALIAS_SHARE"), Some("0"));
+            assert_eq!(ini_val(&rec, "untested", "vrs_enabled"), Some("off"));
         }
     }
 }

@@ -275,7 +275,8 @@ fn recommender_amd_rdna4_locks_stability_and_forbids_dxgi_spoofing() {
         let rec = recommend(&specs, preset, &amdnr);
         assert_eq!(rec.console_profile, ConsoleProfile::SeriesX);
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
-        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
+        assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_AUTO_FPS"), Some("0"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_DSTORAGE_STAGING_MB"), Some("64"));
@@ -435,27 +436,34 @@ fn recommender_covers_eight_hardware_tiers() {
     let absent = amdnr_absent_status();
     let full = amdnr_full_status();
 
-    // 1. AMD RDNA 3.5 Handheld (16 GB RAM, 8 GB VRAM) -> Series S + staging 32 + "1 level down" + PACK_COPIES=1
+    // 1. AMD RDNA 3.5 Handheld (16 GB RAM, 8 GB VRAM) -> Series S + staging 32 + "1 level down" + PACK_COPIES=1 + ALIAS_SHARE=1
     let handheld = mock_specs(MockRig { vendor_id: VENDOR_AMD, device_id: 0x150E, gpu_name: "AMD Radeon 890M", vram_mb: 8_192, ram_total_mb: 16_384, hz: 120, free_disk_mb: 120_000, is_x3d: false });
     let r1 = recommend(&handheld, Preset::Balanced, &absent);
     assert_eq!(r1.console_profile, ConsoleProfile::SeriesS);
     assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_DSTORAGE_STAGING_MB"), Some("32"));
     assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
+    assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
+    assert_eq!(find_ini(&r1.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ini(&r1.settings_ini, "picture", "texture_detail"), Some("1 level down"));
 
-    // 2. AMD RDNA 3 (RX 7900 XTX 24 GB, 32 GB RAM) -> Series X + staging 64
+    // 2. AMD RDNA 3 (RX 7900 XTX 24 GB, 32 GB RAM) -> Series X + staging 64 + PACK_COPIES=0 + ALIAS_SHARE=0
     let rdna3 = mock_specs(MockRig { vendor_id: VENDOR_AMD, device_id: 0x744C, gpu_name: "AMD Radeon RX 7900 XTX", vram_mb: 24_576, ram_total_mb: 32_768, hz: 165, free_disk_mb: 250_000, is_x3d: true });
     let r2 = recommend(&rdna3, Preset::UltraRr, &full);
     assert_eq!(r2.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_DSTORAGE_STAGING_MB"), Some("64"));
+    assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+    assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
+    assert_eq!(find_ini(&r2.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ini(&r2.optiscaler_ini, "Spoofing", "Dxgi"), Some("false"));
 
-    // 3. AMD RDNA 2 (RX 6700 XT 12 GB, 16 GB RAM) -> Series X + staging 32 + fsr + PACK_COPIES=1 (<=12 GB DXGI budget)
+    // 3. AMD RDNA 2 (RX 6700 XT 12 GB, 16 GB RAM) -> Series X + staging 32 + fsr + PACK_COPIES=1 + ALIAS_SHARE=1 (<=12 GB DXGI budget)
     let rdna2 = mock_specs(MockRig { vendor_id: VENDOR_AMD, device_id: 0x73DF, gpu_name: "AMD Radeon RX 6700 XT", vram_mb: 12_288, ram_total_mb: 16_384, hz: 144, free_disk_mb: 100_000, is_x3d: false });
     let r3 = recommend(&rdna2, Preset::Balanced, &absent);
     assert_eq!(r3.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ini(&r3.settings_ini, "picture", "upscaler"), Some("fsr"));
     assert_eq!(find_ps1(&r3.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
+    assert_eq!(find_ps1(&r3.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
+    assert_eq!(find_ini(&r3.settings_ini, "untested", "vrs_enabled"), Some("off"));
 
     // 4. AMD RDNA 1 (RX 5700 XT 8 GB) -> unsupported warning in BOTH EN & AR
     let rdna1 = mock_specs(MockRig { vendor_id: VENDOR_AMD, device_id: 0x731F, gpu_name: "AMD Radeon RX 5700 XT", vram_mb: 8_192, ram_total_mb: 16_384, hz: 144, free_disk_mb: 50_000, is_x3d: false });
@@ -471,6 +479,7 @@ fn recommender_covers_eight_hardware_tiers() {
     assert_eq!(find_ini(&r5.settings_ini, "picture", "upscaler"), Some("dlss"));
     assert_eq!(find_ini(&r5.settings_ini, "picture", "reflex"), Some("on"));
     assert_eq!(find_ini(&r5.settings_ini, "picture", "ray_reconstruction"), Some("on"));
+    assert_eq!(find_ini(&r5.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ps1(&r5.user_ps1_vars, "LARP_AUTO_FPS"), Some("0"));
     assert!(r5.reasons_en.iter().any(|s| s.contains("2048 MiB")));
     assert!(r5.reasons_ar.iter().any(|s| s.contains("2048 MiB")));
@@ -492,6 +501,7 @@ fn recommender_covers_eight_hardware_tiers() {
     let r8 = recommend(&arc, Preset::Balanced, &absent);
     assert_eq!(r8.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ini(&r8.settings_ini, "picture", "upscaler"), Some("fsr"));
+    assert_eq!(find_ini(&r8.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ps1(&r8.user_ps1_vars, "LARP_AUTO_FPS"), Some("0"));
     assert_eq!(find_ps1(&r8.user_ps1_vars, "LARP_DISPLAY_MODE"), Some("borderless"));
 
@@ -694,8 +704,10 @@ fn apply_recommendation_creates_backup_and_rollback_restores_exact_bytes() {
     let new_ps1 = fs::read_to_string(&p_ps1).unwrap();
     assert!(new_ps1.contains("$env:LARP_AUTO_FPS = '0'"));
     assert!(new_ps1.contains("$env:LARP_PACK_COPIES = '0'"));
+    assert!(new_ps1.contains("$env:LARP_ALIAS_SHARE = '0'"));
     let new_settings = fs::read_to_string(&p_settings).unwrap();
     assert_eq!(read_ini_value(&new_settings, "picture", "ray_reconstruction").as_deref(), Some("on"));
+    assert_eq!(read_ini_value(&new_settings, "untested", "vrs_enabled").as_deref(), Some("off"));
 
     let rb = rollback_latest(sb.path()).expect("rollback_latest");
     assert!(rb.restored_files.len() >= 3);
@@ -1120,7 +1132,7 @@ fn graphics_settings_round_trip_writes_exact_valid_larp_enums_and_locks_dxgi_fal
     assert!(ps1.contains("$env:MY_KEEP = 'yes'"));
     assert_eq!(read_ps1_env_value(&ps1, "LARP_DISPLAY_MODE").as_deref(), Some("fullscreen"));
     assert_eq!(read_ps1_env_value(&ps1, "LARP_PACK_COPIES").as_deref(), Some("0"));
-    assert_eq!(read_ps1_env_value(&ps1, "LARP_ALIAS_SHARE").as_deref(), Some("1"));
+    assert_eq!(read_ps1_env_value(&ps1, "LARP_ALIAS_SHARE").as_deref(), Some("0"));
     assert_eq!(read_ps1_env_value(&ps1, "LARP_AUTO_FPS").as_deref(), Some("0"));
 
     // Verify OptiScaler.ini switched to Dani-RR 0.9 AND locked Dxgi = false.
@@ -1630,10 +1642,10 @@ fn verified_profile_rx_9070_xt_and_9800x3d_emits_exact_owner_verified_settings()
     assert_eq!(get_ini("untested", "volumetrics_quality"), Some("medium"));
     assert_eq!(get_ini("untested", "particle_quality"), Some("medium"));
     assert_eq!(get_ini("untested", "fur_display_quality"), Some("medium"));
-    assert_eq!(get_ini("untested", "vrs_enabled"), Some("on"));
+    assert_eq!(get_ini("untested", "vrs_enabled"), Some("off"));
 
     assert_eq!(get_ps1("LARP_KEPT_MIPS_MB"), Some("256"));
-    assert_eq!(get_ps1("LARP_ALIAS_SHARE"), Some("1"));
+    assert_eq!(get_ps1("LARP_ALIAS_SHARE"), Some("0"));
     assert_eq!(get_ps1("LARP_PACK_COPIES"), Some("0"));
     assert_eq!(get_ps1("LARP_DSTORAGE_STAGING_MB"), Some("64"));
     assert_eq!(get_ps1("LARP_AUTO_FPS"), Some("0"));
@@ -1747,7 +1759,7 @@ fn engine_experience_switches_and_avpk_arabic_pack_header_parsing() {
     );
     assert_eq!(
         read_ps1_env_value(&ps1_text, "LARP_ALIAS_SHARE").as_deref(),
-        Some("1"),
+        Some("0"),
         "toggling custom loading screen must preserve LARP_ALIAS_SHARE"
     );
 
