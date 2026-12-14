@@ -42,13 +42,17 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 
 ## Captures (RX 9070 XT · 1920x1080 · English UI)
 
-| Portable Rust Launcher | Live 3D Gameplay (`1080p FSR 4.1.2 UQ`, FG OFF) |
+| Portable Rust Launcher | Live 3D Daytime Gameplay (`1080p FSR 4.1.2 + Ray Reconstruction`) |
 | :---: | :---: |
-| ![LivingPrism Launcher](screenshots/en_launcher_v241.png) | ![Live 3D Gameplay](screenshots/en_bal_3d_uq_1.png) |
+| ![LivingPrism Launcher](screenshots/en_launcher_v241.png) | ![Live 3D Daytime Gameplay](screenshots/en_amdnr_3d_mochi.png) |
 
-| In-Game Settings -> `Performance` Tab *(hooked native menu, not OptiScaler)* | Live `FSR 4.1.2 + FSR FG 4.0.2 (2x)` After 8/8 Live Resets |
+| In-Game Settings -> `Performance` Tab *(native menu, `50 FPS`, not OptiScaler)* | Live `FSR 4.1.2 + FSR FG 4.0.2 (2x)` After 8/8 Live Resets (`44 base / 87 FG`, GPU `100%`) |
 | :---: | :---: |
 | ![In-Game Performance Tab](screenshots/en_bal_menu_perf.png) | ![FSR FG 2x After 8 Live Switches](screenshots/en_fg2x_3d_after8.png) |
+
+| In-Game Settings -> `Display` Tab (`54 FPS`, `18.4 ms`) | In-Game Settings -> `Graphics` Tab (`56 FPS`, `17.8 ms`, GPU `100%`) |
+| :---: | :---: |
+| ![In-Game Display Tab](screenshots/en_bal_menu_display.png) | ![In-Game Graphics Tab](screenshots/en_bal_menu_graphics.png) |
 
 ---
 
