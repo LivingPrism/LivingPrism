@@ -157,17 +157,18 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'beta') }}
           body: |
             ### Highlights
-            - **Plain, inspectable portable `.zip` archive** (`LivingPrism-${{ github.ref_name }}-win64.zip`) — zero self-extracting `.exe` wrappers or packers. Extract anywhere to inspect all files; run `LivingPrism.exe` (portable mode) or invoke `bin\LivingPrismEngine.exe` directly.
-            - **Cleaned `CREDITS.md` & `README.md`:** Strict upstream attribution to `larp` (`GPL-3.0-or-later`), removed inflated version labels, and aligned telemetry table metrics.
-            - **Per-binary `SHA256SUMS.txt`:** Includes hashes for the `.zip` archive plus `LivingPrism.exe`, `bin/LivingPrismEngine.exe`, and `mods/ArabicVice.dll`.
+            - **VRAM Trilogy (`~8.45 GB` on 16 GB RX 9070 XT, Series X RT ON, VRS OFF):** 5 size-segregated D3D12MA pools + live GPU-copy compaction (`#5691`), `4 MiB` `CardTilesFixed` RT BVH heaps (`#5692`), Tier-2 tiled alias pool & reset view cleanup (`#5693`, auto-off on AMD/Wine), and `LARP_ASYNC_RESIDENT`.
+            - **CPU, Streaming & FPS Boost (Zero Quality Loss):** 8-thread deferred D3D12 command lists (`LARP_DEFER_LISTS` + `adapt.rs`, FG-safe via `dlssfg::submitted_as`), GPU compute BC detiling (`detile_gpu.rs`), `128 MiB` `MIPS_READ_POOL`, shared upload arenas (`#5399`), `768 MiB` DirectStorage inflate cache, async APU/DSP audio + XMA `PacketCursor`, 3 lossless `-O3` shaders, and `LARP_SHED_DXIL` (`~658 MB` RAM freed).
+            - **Crash-Safety & UX Fixes:** Disabled VRS across all launcher presets and scoped `LARP_ALIAS_SHARE` to `< 14 GB`/UMA (fixing building flicker & `0x887A0006`), hardened all 49 settings against live GPU-teardown TDRs, fixed `mvfg.rs` UAF, added C SEH AMD compiler guard, and replaced Landing `[Y]` Account Picker with `[Y] Settings` (`الإعدادات`).
+            - **Plain Portable ZIP** (`LivingPrism-${{ github.ref_name }}-win64.zip`) + per-binary `SHA256SUMS.txt` (zero SFX/packers).
 
             ### How to Update
-            1. Download `LivingPrism-${{ github.ref_name }}-win64.zip` and verify against `SHA256SUMS.txt`.
-            2. Extract to any folder and run `LivingPrism.exe` (or run `bin\LivingPrismEngine.exe` directly).
-            3. Optional third-party SDK DLLs (Agility SDK / FSR / DLSS / XeSS) are never bundled; place them in `bin/` manually or use the opt-in **Setup Runtimes** button.
+            1. Download `LivingPrism-${{ github.ref_name }}-win64.zip` and verify `SHA256SUMS.txt`.
+            2. Extract anywhere and run `LivingPrism.exe` (or `bin\LivingPrismEngine.exe` directly).
+            3. Optional SDK DLLs (Agility / FSR / DLSS / XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
 
             ### Credits
-            Direct `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`). See `CREDITS.md` and `LICENSE` for full attribution. Zero copyrighted game files or proprietary SDK DLLs are included.
+            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with lossless VRAM/CPU/streaming optimizations ported from **`Project-Kovak`** (`wagnur/Project-Kovak`, `GPL-3.0-or-later`). See `CREDITS.md` and `LICENSE`. Zero game files or proprietary SDKs included.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt

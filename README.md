@@ -14,7 +14,7 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 
 - **Plain `.zip` portable archive (`LivingPrism-<tag>-win64.zip`):** Extract anywhere and inspect every file before running anything:
   ```text
-  LivingPrism-v1.0.0-beta.2-win64/
+  LivingPrism-v1.0.0-beta.3-win64/
   ├── LivingPrism.exe               # Optional portable Rust GUI launcher (~1.3 MB, no embedded SFX payload)
   ├── bin/
   │   ├── LivingPrismEngine.exe     # Direct fork of larp (can also be invoked directly from PowerShell)
@@ -32,9 +32,11 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 
 ## Concrete Changes vs. Upstream `larp`
 
+- **VRAM Trilogy & Async Residency (`~8.45 GB` VRAM on 16 GB dGPU, zero quality loss):** 5 size-segregated D3D12MA texture pools + `16,384`-entry allocation-info cache + TLSF narrow search + live GPU-copy texture compaction (`#5691`), `4 MiB` `CardTilesFixed` RT BVH heaps (`#5692`), Tier-2 reserved/tiled alias pool & prompt reset view clearing (`#5693`, auto-gated off on AMD/Wine), and `EnqueueMakeResident` async residency (`LARP_ASYNC_RESIDENT`) alongside 4-tier `SetResidencyPriority`.
+- **Concurrent Deferred D3D12 Command-List Replay & Streaming (`LARP_DEFER_LISTS`):** 8-thread deferred command-list translation (`list/thin.rs` + `adapt.rs`) wired safely with all Frame Generators (`dlssfg::submitted_as`), GPU compute BC detiling (`detile_gpu.rs`), `128 MiB` `MIPS_READ_POOL`, `#3092/#5698` precreate/burst, `#5399` shared upload arenas + `refill.rs`, `768 MiB` DirectStorage zlib inflate cache (`inflate_cache.rs`), async APU/DSP audio + XMA `PacketCursor`, and hybrid E-core/priority scheduling (ported with attribution from `Project-Kovak`, `GPL-3.0-or-later`).
+- **Crash-Safety Hardening & Building-Flicker Fixes:** Disabled `vrs_enabled` across all launcher presets and scoped `LARP_ALIAS_SHARE` strictly to `< 14 GB` / UMA (`recommender.rs`), hardened all 49 in-game settings so GPU-teardown options safely require restart instead of triggering live `0x887A0006` TDRs, fixed live `mvfg.rs` history UAF, added C SEH AMD shader-compiler crash guard (`seh_guard.c`), `LARP_SHED_DXIL` (`~658 MB` RAM freed after warmup), `LARP_PATCH_CLZERO`, and 3 additional lossless `-O3` replacement shaders.
 - **Multi-`RayQuery` replacement shader consolidation ([`engine/shaders/replace/`](engine/shaders/replace/), [`replace_shaders.rs`](engine/crates/larp-shader/tests/replace_shaders.rs)):** Consolidated 39 `static RayQuery<...>` globals down to 11 non-overlapping local `RayQuery` allocations across 8 compute replacement shaders (16 dual-heap `1M`/`2M` DXILs), validated with `dxil.dll`.
-- **Live `FSR FG 2x` upscaler-switch `0x887A0006` fix ([`launcher/src/recommender.rs`](launcher/src/recommender.rs)):** Restricted `LARP_PACK_COPIES=1` (`256 KiB` copy-heap slab packing) strictly to `< 14 GB` VRAM GPUs and UMA handhelds instead of forcing it on `16 GB+` discrete AMD GPUs, resolving `0x36000..0x37000 mod 0x40000` GPU faults during live `upscaler_mode` switches.
-- **In-game 3-tab Settings UI & HUD ([`engine/apps/larp/src/native_graphics.rs`](engine/apps/larp/src/native_graphics.rs)):** Hooked native in-game Settings menus split into `Display`, `Performance`, and `Graphics` tabs, plus a lightweight in-engine FPS / FG / frametime HUD overlay.
+- **In-game 3-tab Settings UI & Landing `[Y] Settings` ([`engine/apps/larp/src/native_graphics.rs`](engine/apps/larp/src/native_graphics.rs)):** Hooked native in-game Settings menus split into `Display`, `Performance`, and `Graphics` tabs, plus replaced the Landing Screen `[Y]` Account Picker with direct `[Y] Settings` (`الإعدادات`) access to LivingPrism's standalone overlay.
 - **Companion Rust portable launcher ([`launcher/`](launcher/)):** Pure-Rust Win32/Direct2D GUI for hardware preset generation, save import/backup, optional official runtime downloads, and `--check` diagnostics.
 - **Optional Arabic localization module ([`arabic-vice/`](arabic-vice/)):** Standalone C++20 contextual shaper, BiDi reorderer, and Scaleform font glyph injector (can be toggled off cleanly via `Enabled = 0` in `mods/ArabicVice/ArabicVice.ini`).
 
@@ -56,15 +58,17 @@ An early, open-source (`GPL-3.0-or-later`) fork of **`larp`** (`engine/`) paired
 
 ---
 
-## Single-Rig Baseline Measurements
+## Single-Rig Baseline Measurements (`v1.0.0-beta.3`)
 
-Tested on **AMD Radeon RX 9070 XT (16 GB) + Ryzen 7 9800X3D · Windows 11 · `1920x1080`** (warm pipeline cache). Independent multi-GPU logs (RTX 20/30/40/50, RX 6000/7000, handheld APUs) are welcome in GitHub Issues.
+Tested on **AMD Radeon RX 9070 XT (16 GB) + Ryzen 7 9800X3D · Windows 11 · `1920x1080` · Series X Quality · RT ON · VRS OFF · `LARP_ALIAS_SHARE=0`** (warm pipeline cache, `658.7 MB` DXIL RAM shed after warmup). Independent multi-GPU logs (RTX 20/30/40/50, RX 6000/7000, handheld APUs) are welcome in GitHub Issues.
 
-| Test Run | Upscaler / FG | Draws / Frame | Measured FPS / Frame Time | Frame Pacing / Notes |
+| Test Run | Upscaler / FG / Flags | Draws / Frame | Measured FPS / Frame Time | VRAM & Frame Pacing |
 | :--- | :--- | :---: | :---: | :--- |
-| **Native 3D Balanced** | FSR 4.1.2 Ultra Quality (`FG OFF`) | `5,761` | `56.2 FPS` (`17.8 ms` avg) | `p50 17.7 ms` · `p95 19.7 ms` · `p99 21.1 ms` · `0` errors |
-| **8x Live `upscaler_mode` Switch Stress** | FSR 4.1.2 Native + FSR FG 4.0.2 (`2x`) | `6,491` | `44.0 FPS` base (`22.7 ms`) · `87 FPS` FG | Steady-state on Native 100% after `8/8` consecutive live resets (`196.3s`, `0` GPU hangs) |
-| **User-Installed OptiScaler + NeuralHub 0.9.0** | FSR 4.1.2 + Ray Reconstruction | `7,237–7,648` | `41.4 – 48.2 FPS` (`20.8 – 24.2 ms`) | `[Spoofing] Dxgi = false` · `0` errors |
+| **3D Default (`beta.3`)** | FSR 4.1.2 Ultra Quality (`FG OFF`, `DEFER_LISTS=1`, `ACE=0`) | `7,993–8,197` | `59.1 – 64.0 FPS` (`~61.7` avg) | `8,656 MB` (`8.45 GB`) · `p50 15.6–16.8 ms` · `0` errors |
+| **3D Ultra Quality + Async Compute** | FSR 4.1.2 Ultra Quality (`FG OFF`, `DEFER_LISTS=1`, `ACE=1`) | `7,981–8,016` | `62.5 – 65.3 FPS` (`~64.0` avg) | `8,687 MB` (`8.48 GB`) · `p50 15.2–16.0 ms` · `p95 18.1–18.5 ms` · `0` errors |
+| **3D Performance (No FG)** | FSR 4.1.2 Performance (`FG OFF`, `DEFER_LISTS=1`) | `8,095–8,373` | `62.0 – 67.6 FPS` | `8,114 MB` (`7.92 GB`) · `p50 14.8–16.2 ms` · `0` errors |
+| **3D Performance + FSR FG 2x** | FSR 4.1.2 Performance + FSR FG 4.0.2 (`2x`, `DEFER_LISTS=1`, `ACE=1`) | `8,235–8,294` | `60.4 – 62.5` base (`~121–125 FPS` FG 2x) | `8,462 MB` (`8.26 GB`) · `p50 15.8–16.3 ms` · `0` errors |
+| **User-Installed OptiScaler + NeuralHub 0.9.0** | DLSS Ray Reconstruction (`preset F`, `DEFER_LISTS=1`, `ACE=1`) | `8,051–8,244` | `49.1 – 49.4 FPS` (`20.1 ms` median) | `9,635 MB` (`9.41 GB` incl. NeuralHub) · `0.3 ms` frame delta · `0` errors |
 
 ---
 
