@@ -1030,6 +1030,7 @@ mod tests {
     /// Apply writes. "Never ask" is remembered.
     #[test]
     fn nothing_changes_without_the_players_yes() {
+        let _held = crate::settings::test_globals();
         let dir = std::env::temp_dir().join(format!("larp-recommend-ask-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         // (An RTX 30: no line of its reaches the layer's own state at once.)

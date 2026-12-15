@@ -4412,6 +4412,7 @@ mod tests {
 
     #[test]
     fn moving_up_from_the_bottom_moves_the_highlight_inside_the_list() {
+        let _held = crate::settings::test_globals();
         use crate::settings::{Opt, SETTINGS, file};
         let mut state = State {
             path: Default::default(),
