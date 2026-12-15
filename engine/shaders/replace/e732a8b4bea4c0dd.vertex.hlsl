@@ -63,7 +63,8 @@ static const float2 TILE_CORNERS[6] = {
 
 VSOutput main(uint vid : SV_VertexID, uint instId : SV_InstanceID)
 {
-    const uint tabB = ud[2].y;
+    UD_INIT;
+    const uint tabB = UD(2).y;
 
     // Tile coordinate list: Buffer<float4> at table B + 0x20 (dword 8, slot_view (1,1)).
     Buffer<float4> tileList = ResourceDescriptorHeap[min(table_word(tabB, 32u), NULL_VIEW_SLOT)];

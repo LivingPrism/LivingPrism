@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -168,6 +168,12 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Sidecar `-DLARP_NVIDIA_USER_ZERO=1` build for NVIDIA graphics pipelines
+    /// (`#2811` immunity: every user-data cbuffer load adds `USER_ZERO` at dword 0).
+    nvidia_uz: Option<Box<File>>,
+    /// Whether this container's `b0 space0` loads were bitcode-verified to use
+    /// dynamic `#2811` `USER_ZERO` row indexing from `ud[0].x`.
+    user_zero_verified: bool,
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
@@ -239,6 +245,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "heap-2097152",
         "nvidia-od",
         "nvidia-od/heap-2097152",
+        "nvidia-uz",
+        "nvidia-uz/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
     ] {
@@ -311,38 +319,16 @@ const RETIRED: &[(&str, &str)] = &[
 ];
 
 /// Non-`USER_ZERO` hand-written graphics-stage replacement shaders retired ONLY
-/// on NVIDIA GPUs (their constant-row cbuffer reads bypass the `#2811` NVIDIA
+/// on NVIDIA GPUs (constant-row cbuffer reads bypass the `#2811` NVIDIA
 /// `USER_ZERO` fix, causing black objects, black tiles, red foliage flicker,
-/// and swapped textures/models on NVIDIA drivers 566–621). Kept 100% active on
-/// AMD RDNA 2/3/3.5/4 (preserving fast `43e24028`, `7c649c42`, `456f02b5`, and
-/// Zero-GS Tiled Lighting) and Intel; compute replacements stay active on all
-/// vendors.
-pub const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[
-    ("456f02b52910aabc", "pixel"),
-    ("7c649c422f6208e4", "pixel"),
-    ("64ea0f3428db6a24", "pixel"),
-    ("6539386abadf88c7", "pixel"),
-    ("43e24028d4a1faef", "pixel"),
-    ("43fc2af1f70920f1", "pixel"),
-    ("2d0cace65bc05bb2", "pixel"),
-    ("1cd9bc634417a981", "pixel"),
-    ("78a7a69c077ecfdc", "pixel"),
-    ("3084ebdc38f9b9ec", "pixel"),
-    ("41a3abc010f0e04d", "pixel"),
-    ("59b1ba494f18c894", "pixel"),
-    ("d9fcb8a4425fc59b", "pixel"),
-    ("c3f65a5eb6b8cbb3", "pixel"),
-    ("e732a8b4bea4c0dd", "vertex"),
-    ("1d7b30217b395cd8", "vertex"),
-    ("23f70fe3863757dc", "vertex"),
-    ("25ebc92075b62822", "vertex"),
-    ("72c739b61097456d", "vertex"),
-    ("f841ad74ec6e7367", "mesh"),
-    ("5bd95fdec765c0d6", "mesh"),
-    ("89a622617919c92a", "mesh"),
-    ("a6a6702e5c2a8ba9", "mesh"),
-    ("adc5c689b0552cc2", "mesh"),
-];
+/// and swapped textures/models on NVIDIA drivers 566–621).
+///
+/// All 24 graphics-stage replacements now ship bitcode-verified `nvidia-uz/`
+/// `USER_ZERO` sidecars (`-DLARP_NVIDIA_USER_ZERO=1`, `UD(row)`), unlocking
+/// them safely on NVIDIA RTX 20/30/40/50 while keeping AMD/Intel base DXILs
+/// bit-for-bit unchanged. Any graphics replacement whose `nvidia-uz/` sidecar
+/// is missing or fails bitcode verification still fails closed in [`apply`].
+pub const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[];
 
 fn retired_globally(hash: &str, stage: &str) -> bool {
     RETIRED.iter().any(|&(h, s)| h == hash && s == stage)
@@ -606,6 +592,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_nvidia_uz = files.values().filter(|f| f.nvidia_uz.is_some()).count(),
         // Diagnostics builds only: plain builds never read `rt-counts/`.
         with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
@@ -631,6 +618,36 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
         Err(why) => {
             *refused += 1;
             tracing::warn!(file = %path.display(), "{label} shader replacement refused: {why}");
+            None
+        }
+    }
+}
+
+fn load_nvidia_uz_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    let mut variant = load_variant(path, base, label, refused)?;
+    match larp_shader::emit::verify_nvidia_user_zero_dxil(&variant.bytes) {
+        Ok(report)
+            if !binds_user_data(&variant.bindings)
+                || (report.b0_bound && report.user_zero_loads > 0 && report.dynamic_b0_loads > 0) =>
+        {
+            variant.user_zero_verified = true;
+            Some(variant)
+        }
+        Ok(report) => {
+            *refused += 1;
+            tracing::warn!(
+                file = %path.display(),
+                ?report,
+                "{label} shader replacement refused: PSV0 binds b0 space0 without verified dynamic USER_ZERO loads"
+            );
+            None
+        }
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(
+                file = %path.display(),
+                "{label} shader replacement refused: {why}"
+            );
             None
         }
     }
@@ -668,6 +685,18 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        if let Some(mut uz) =
+            load_nvidia_uz_variant(&dir.join("nvidia-uz").join(&fname), file, "nvidia-uz", refused)
+        {
+            uz.wide = load_nvidia_uz_variant(
+                &dir.join("nvidia-uz").join("heap-2097152").join(&fname),
+                file,
+                "nvidia-uz wide",
+                refused,
+            )
+            .map(Box::new);
+            file.nvidia_uz = Some(Box::new(uz));
         }
         // The counters only a diagnostics build reads (`crate::rt`, positions):
         // a plain build leaves the folder alone.
@@ -895,6 +924,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        nvidia_uz: None,
+        user_zero_verified: false,
         counted: None,
     };
     Ok(((hash, stage), file))
@@ -1071,6 +1102,84 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether a container's `PSV0` declares `b0 space0` (`UserData` root constants).
+fn binds_user_data(bindings: &[Binding]) -> bool {
+    bindings
+        .iter()
+        .any(|b| b.kind == 2 && b.space == USER_DATA_SPACE && b.lower == 0)
+}
+
+/// Attaches `RootType::Other(USER_ZERO)` at dword 0 (`ud[0].x`) for an NVIDIA
+/// `nvidia-uz/` graphics replacement shader, failing closed if the translation
+/// declares no user data or already assigns a non-`USER_ZERO` root parameter to
+/// dword 0. Any translator-placed `USER_ZERO` at another index is replaced so
+/// root constants stay tight.
+fn with_user_zero(host: &HostShader) -> Result<HostShader, String> {
+    const USER_ZERO_INDEX: u32 = 0;
+    let zero = RootType::Other(USER_ZERO);
+    if host.user_data.is_empty() {
+        return Err("translation declares no user data (b0 space0) for USER_ZERO".to_owned());
+    }
+    if let Some(conflict) = host
+        .user_data
+        .iter()
+        .find(|u| u.index == USER_ZERO_INDEX && u.root != zero)
+    {
+        return Err(format!(
+            "USER_ZERO dword {USER_ZERO_INDEX} collides with translation user data {:?} (slot {}, dword {})",
+            conflict.root, conflict.slot, conflict.dword
+        ));
+    }
+    let mut with = host.clone();
+    with.user_data.retain(|u| u.root != zero);
+    with.user_data.push(UserData {
+        index: USER_ZERO_INDEX,
+        slot: 0,
+        root: zero,
+        dword: 0,
+    });
+    with.user_data.sort_by_key(|u| u.index);
+    Ok(with)
+}
+
+/// Selects the NVIDIA graphics variant when `nvidia && stage != "compute"` and
+/// `base` binds `b0 space0`: requires a bitcode-verified `nvidia-uz/` sidecar
+/// (or a native `USER_ZERO` base container) for the active view heap, failing
+/// closed (`None`, staying on the translated shader) otherwise.
+fn select_nvidia_graphics_variant<'a>(
+    hash: &str,
+    stage: &str,
+    base: &'a File,
+    o3_variant: Option<&'a File>,
+    nvidia: bool,
+) -> Option<(&'a File, bool)> {
+    if !nvidia || stage == "compute" || !binds_user_data(&base.bindings) {
+        return o3_variant.map(|f| (f, false));
+    }
+    if let Some(uz) = base
+        .nvidia_uz
+        .as_deref()
+        .and_then(|f| pick_heap_variant(hash, stage, f))
+        && uz.user_zero_verified
+    {
+        return Some((uz, true));
+    }
+    if let Some(o3) = o3_variant
+        && (o3.user_zero_verified
+            || larp_shader::emit::verify_nvidia_user_zero_dxil(&o3.bytes)
+                .is_ok_and(|r| r.b0_bound && r.user_zero_loads > 0 && r.dynamic_b0_loads > 0))
+    {
+        return Some((o3, true));
+    }
+    tracing::warn!(
+        hash,
+        stage,
+        file = %base.path.display(),
+        "shader replacement skipped on NVIDIA: missing verified USER_ZERO (nvidia-uz) variant; the translation is used"
+    );
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1223,7 +1332,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         .or_else(|| pick_heap_variant(hash, stage, base));
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    let (file, needs_user_zero) = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
@@ -1260,7 +1369,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     driver = %driver,
                     "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
                 );
-                od_variant?
+                (od_variant?, false)
             }
             NvidiaShadowPolicy::UseO3 => {
                 if env
@@ -1274,11 +1383,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                         "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
                     );
                 }
-                o3_variant?
+                (o3_variant?, false)
             }
         }
     } else {
-        o3_variant?
+        select_nvidia_graphics_variant(hash, stage, base, o3_variant, larp_shader::emit::host_nvidia())?
     };
     if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
         REFUSED.fetch_add(1, Relaxed);
@@ -1303,6 +1412,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if needs_user_zero {
+        with = match with_user_zero(&with) {
+            Ok(with) => with,
+            Err(why) => {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    file = %file.path.display(),
+                    "shader replacement refused: {why}; the translation is used"
+                );
+                return None;
+            }
+        };
+    }
     // Translated pure-table shaders decode raw-view shifts from `t252` bits
     // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
     // HLSL shaders receive stripped `t252` words and still read `t253`, which
@@ -1798,26 +1922,10 @@ mod env_tests {
             assert!(retired_for_vendor(hash, stage, true), "{hash}.{stage} must retire on NVIDIA");
             assert!(retired_for_vendor(hash, stage, false), "{hash}.{stage} must retire on AMD/Intel");
         }
-        assert!(NVIDIA_RETIRED_GRAPHICS.contains(&("456f02b52910aabc", "pixel")));
-        assert!(NVIDIA_RETIRED_GRAPHICS.contains(&("7c649c422f6208e4", "pixel")));
-        for &(hash, stage) in &[
-            ("1cd9bc634417a981", "pixel"),
-            ("78a7a69c077ecfdc", "pixel"),
-            ("3084ebdc38f9b9ec", "pixel"),
-            ("41a3abc010f0e04d", "pixel"),
-            ("59b1ba494f18c894", "pixel"),
-            ("d9fcb8a4425fc59b", "pixel"),
-            ("89a622617919c92a", "mesh"),
-            ("a6a6702e5c2a8ba9", "mesh"),
-            ("adc5c689b0552cc2", "mesh"),
-            ("c3f65a5eb6b8cbb3", "pixel"),
-        ] {
-            assert!(
-                NVIDIA_RETIRED_GRAPHICS.contains(&(hash, stage)),
-                "{hash}.{stage} must be retired on NVIDIA"
-            );
-        }
-        assert_eq!(NVIDIA_RETIRED_GRAPHICS.len(), 24);
+        // All 24 graphics replacements now ship verified `nvidia-uz/` USER_ZERO sidecars,
+        // so none need to remain unconditionally retired on NVIDIA; any shader left in
+        // NVIDIA_RETIRED_GRAPHICS still stays retired only on NVIDIA.
+        assert!(NVIDIA_RETIRED_GRAPHICS.is_empty());
         for &(hash, stage) in NVIDIA_RETIRED_GRAPHICS {
             assert!(
                 retired_for_vendor(hash, stage, true),
@@ -1831,6 +1939,154 @@ mod env_tests {
         // Compute replacements remain active on NVIDIA too.
         assert!(!retired_for_vendor("43ce3255529b200a", "compute", true));
         assert!(!retired_for_vendor("43e24028d4a1faef", "compute", true));
+    }
+
+    #[test]
+    fn with_user_zero_attaches_dword_zero_replaces_old_zero_and_fails_closed_on_conflict() {
+        use super::{HostShader, HwStage, RootType, USER_ZERO, UserData, with_user_zero};
+        let make_host = |user_data: Vec<UserData>| HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+
+        // Typical translated NVIDIA graphics shader: tables at dwords 8 & 9, translator USER_ZERO at 12.
+        let host = make_host(vec![
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 9, slot: 1, root: RootType::Table, dword: 0 },
+            UserData { index: 12, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 },
+        ]);
+        let updated = with_user_zero(&host).expect("dword 0 is free");
+        assert_eq!(updated.user_data.len(), 3);
+        assert_eq!(
+            updated.user_data[0],
+            UserData { index: 0, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 }
+        );
+        assert_eq!(updated.user_data[1].index, 8);
+        assert_eq!(updated.user_data[2].index, 9);
+        // Tight root constants: dropping translator's index 12 shrinks 16 -> 12 dwords.
+        assert_eq!(updated.user_data_dwords(), 12);
+
+        // Idempotent if dword 0 already holds USER_ZERO.
+        let again = with_user_zero(&updated).expect("idempotent");
+        assert_eq!(again.user_data, updated.user_data);
+
+        // Collision on dword 0 with a real root parameter MUST fail closed.
+        let colliding = make_host(vec![
+            UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+            UserData { index: 8, slot: 1, root: RootType::Table, dword: 0 },
+        ]);
+        let err = with_user_zero(&colliding).unwrap_err();
+        assert!(err.contains("collides"), "unexpected error: {err}");
+
+        // Empty user_data MUST fail closed (never invent b0).
+        let empty = make_host(Vec::new());
+        assert!(with_user_zero(&empty).is_err());
+    }
+
+    #[test]
+    fn select_nvidia_graphics_variant_requires_verified_uz_on_nvidia_and_leaves_amd_untouched() {
+        use super::{Binding, File, USER_DATA_SPACE, select_nvidia_graphics_variant};
+        let b0 = Binding {
+            kind: 2,
+            space: USER_DATA_SPACE,
+            lower: 0,
+            upper: 0,
+            structure: false,
+        };
+        let make_file = |name: &str, bindings: Vec<Binding>, verified: bool| File {
+            path: PathBuf::from(name),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings,
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            nvidia_uz: None,
+            user_zero_verified: verified,
+            counted: None,
+        };
+
+        // Graphics shader WITHOUT nvidia-uz sidecar: AMD uses base, NVIDIA fails closed!
+        let base_no_uz = make_file("456f02b52910aabc.pixel.dxil", vec![b0], false);
+        let (amd_f, amd_uz) =
+            select_nvidia_graphics_variant("456f02b52910aabc", "pixel", &base_no_uz, Some(&base_no_uz), false)
+                .expect("AMD must use base graphics DXIL");
+        assert_eq!(amd_f.path, PathBuf::from("456f02b52910aabc.pixel.dxil"));
+        assert!(!amd_uz);
+        assert!(
+            select_nvidia_graphics_variant("456f02b52910aabc", "pixel", &base_no_uz, Some(&base_no_uz), true)
+                .is_none(),
+            "NVIDIA must fail closed when verified nvidia-uz sidecar is missing"
+        );
+
+        // Compute shader with b0: NVIDIA uses base without USER_ZERO.
+        let (nv_cs, nv_cs_uz) =
+            select_nvidia_graphics_variant("43ce3255529b200a", "compute", &base_no_uz, Some(&base_no_uz), true)
+                .expect("compute shader does not require USER_ZERO");
+        assert_eq!(nv_cs.path, PathBuf::from("456f02b52910aabc.pixel.dxil"));
+        assert!(!nv_cs_uz);
+
+        // Graphics shader WITH verified nvidia-uz sidecar: NVIDIA selects nvidia-uz + USER_ZERO, AMD still uses base!
+        let mut base_with_uz = make_file("456f02b52910aabc.pixel.dxil", vec![b0], false);
+        base_with_uz.nvidia_uz = Some(Box::new(make_file(
+            "nvidia-uz/456f02b52910aabc.pixel.dxil",
+            vec![b0],
+            true,
+        )));
+        let (nv_f, nv_uz) = select_nvidia_graphics_variant(
+            "456f02b52910aabc",
+            "pixel",
+            &base_with_uz,
+            Some(&base_with_uz),
+            true,
+        )
+        .expect("NVIDIA must select verified nvidia-uz sidecar");
+        assert_eq!(nv_f.path, PathBuf::from("nvidia-uz/456f02b52910aabc.pixel.dxil"));
+        assert!(nv_uz);
+        let (amd_f2, amd_uz2) = select_nvidia_graphics_variant(
+            "456f02b52910aabc",
+            "pixel",
+            &base_with_uz,
+            Some(&base_with_uz),
+            false,
+        )
+        .expect("AMD must ignore nvidia-uz sidecar");
+        assert_eq!(amd_f2.path, PathBuf::from("456f02b52910aabc.pixel.dxil"));
+        assert!(!amd_uz2);
+
+        // Unverified nvidia-uz sidecar MUST fail closed on NVIDIA.
+        let mut base_bad_uz = make_file("456f02b52910aabc.pixel.dxil", vec![b0], false);
+        base_bad_uz.nvidia_uz = Some(Box::new(make_file(
+            "nvidia-uz/456f02b52910aabc.pixel.dxil",
+            vec![b0],
+            false,
+        )));
+        assert!(
+            select_nvidia_graphics_variant(
+                "456f02b52910aabc",
+                "pixel",
+                &base_bad_uz,
+                Some(&base_bad_uz),
+                true,
+            )
+            .is_none(),
+            "NVIDIA must refuse unverified nvidia-uz sidecar"
+        );
     }
 
     fn synthetic_dxil_container(kind_raw: u16, bitcode_len: usize) -> Vec<u8> {

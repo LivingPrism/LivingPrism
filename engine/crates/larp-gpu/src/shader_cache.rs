@@ -13,11 +13,13 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -237,35 +239,227 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
+/// Version 1 did not distinguish translations made for 32-lane hosts.
+const SHADER_CACHE_VERSION: u32 = 2;
+/// Maximum encoded shader bytes queued for background disk persistence before
+/// overflow entries skip disk persistence instead of stalling compiler threads.
+const SHADER_WRITER_CAP_BYTES: usize = 128 << 20;
+
+struct WriteJob {
+    cache: Cache,
+    path: PathBuf,
+    bytes: Arc<[u8]>,
+    replace: bool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
+#[derive(Default)]
+struct WriterState {
+    pending: HashMap<PathBuf, Arc<[u8]>>,
+    queue: VecDeque<WriteJob>,
+    queued_bytes: usize,
+    in_flight: usize,
+    closed: bool,
+    #[cfg(test)]
+    paused: bool,
+}
+
+struct WriterShared {
+    state: Mutex<WriterState>,
+    work: Condvar,
+    drained: Condvar,
+}
+
+struct ShaderCacheWriter {
+    shared: Arc<WriterShared>,
+    cap_bytes: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShaderCacheWriter {
+    fn start(cap_bytes: usize) -> Option<Self> {
+        Self::start_inner(cap_bytes, false)
     }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+
+    #[cfg(test)]
+    fn start_paused(cap_bytes: usize) -> Self {
+        Self::start_inner(cap_bytes, true).expect("spawn test shader cache writer")
     }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+
+    fn start_inner(cap_bytes: usize, #[allow(unused_variables)] paused: bool) -> Option<Self> {
+        let state = WriterState {
+            #[cfg(test)]
+            paused,
+            ..WriterState::default()
+        };
+        let shared = Arc::new(WriterShared {
+            state: Mutex::new(state),
+            work: Condvar::new(),
+            drained: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("larp-shader-cache-writer".into())
+            .spawn(move || Self::run(worker_shared));
+        match thread {
+            Ok(handle) => Some(Self {
+                shared,
+                cap_bytes,
+                thread: Some(handle),
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "shader cache: background writer thread did not start; translations stay in memory"
+                );
+                None
+            }
+        }
+    }
+
+    fn run(shared: Arc<WriterShared>) {
+        static WRITE_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
+        loop {
+            let job = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    #[cfg(test)]
+                    if state.paused && !state.closed {
+                        state = shared.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
+                    }
+                    if state.closed {
+                        break None;
+                    }
+                    state = shared.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(job) = job else {
+                break;
+            };
+            if let Err(e) = job.cache.write_atomic(&job.path, &job.bytes, job.replace)
+                && !WRITE_FAILED_LOGGED.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    error = %e,
+                    path = %job.path.display(),
+                    "shader cache: background write failed (said once)"
+                );
+            }
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .pending
+                .get(&job.path)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &job.bytes))
+            {
+                state.pending.remove(&job.path);
+            }
+            state.queued_bytes = state.queued_bytes.saturating_sub(job.bytes.len());
+            state.in_flight -= 1;
+            if state.in_flight == 0 {
+                shared.drained.notify_all();
+            }
+        }
+    }
+
+    fn lookup_pending(&self, path: &Path) -> Option<Arc<[u8]>> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .get(path)
+            .cloned()
+    }
+
+    fn enqueue(&self, cache: Cache, path: PathBuf, bytes: Arc<[u8]>, replace: bool) -> bool {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        if !replace && state.pending.contains_key(&path) {
+            return true;
+        }
+        let len = bytes.len();
+        if state.queued_bytes > 0 && state.queued_bytes.saturating_add(len) > self.cap_bytes {
+            return false;
+        }
+        state.pending.insert(path.clone(), Arc::clone(&bytes));
+        state.queued_bytes = state.queued_bytes.saturating_add(len);
+        state.in_flight += 1;
+        state.queue.push_back(WriteJob {
+            cache,
+            path,
+            bytes,
+            replace,
+        });
+        self.shared.work.notify_one();
+        true
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.in_flight > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .shared
+                .drained
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn set_paused(&self, paused: bool) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.paused = paused;
+        if !paused {
+            self.shared.work.notify_all();
+        }
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+impl Drop for ShaderCacheWriter {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                state.paused = false;
+            }
+            state.closed = true;
+            self.shared.work.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static WRITER: OnceLock<Option<ShaderCacheWriter>> = OnceLock::new();
+
+fn writer() -> Option<&'static ShaderCacheWriter> {
+    WRITER
+        .get_or_init(|| ShaderCacheWriter::start(SHADER_WRITER_CAP_BYTES))
+        .as_ref()
+}
+
+/// Waits up to `timeout` for queued background shader-cache writes to finish.
+/// Returns `true` when drained or if no background writer was ever started.
+pub(crate) fn flush_pending(timeout: Duration) -> bool {
+    match WRITER.get().and_then(|w| w.as_ref()) {
+        Some(w) => w.flush(timeout),
+        None => true,
+    }
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -283,36 +477,75 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<(HostShader, bool), String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
+    cached_with_writer(cache, writer(), id, build, wave32, diagnostics, rules, container, translate)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_with_writer(
+    cache: &Cache,
+    writer: Option<&ShaderCacheWriter>,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<(HostShader, bool), String> {
+    let wave_byte = [u8::from(wave32)];
+    let diag_byte = [u8::from(diagnostics)];
+    let key = CacheKey::from_parts_slices(
         id,
-        translate,
-        ran: AtomicBool::new(false),
+        SHADER_CACHE_VERSION,
+        &[build, &wave_byte, &diag_byte, rules, container],
+    );
+    let path = cache.path_for(&key);
+
+    if let Some(bytes) = writer.and_then(|w| w.lookup_pending(&path))
+        && let Some(shader) = decode(&bytes)
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: from pending write queue");
+        return Ok((shader, true));
+    }
+
+    let mut replace = false;
+    let disk = {
+        let _zone = larp_tracy::zone!("shader cache: read");
+        cache.read_bytes(&path)
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+    if let Some(bytes) = disk {
+        if let Some(shader) = decode(&bytes) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
             return Ok((shader, true));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
+        replace = true;
     }
+
+    // Translate in memory and return directly without writing or reading back on
+    // the compiler worker thread (eliminates Windows Defender scan stalls on miss).
+    let shader = translate(container)?;
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container).map(|shader| (shader, false))
+    let encoded: Arc<[u8]> = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        Arc::from(encode(&shader))
+    };
+    let queued = writer.is_some_and(|w| w.enqueue(cache.clone(), path.clone(), encoded, replace));
+    if queued {
+        tracing::trace!(path = %path.display(), "shader cache: translated and queued for background write");
+    } else {
+        static SKIPPED_LOGGED: AtomicBool = AtomicBool::new(false);
+        if !SKIPPED_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                cap_mb = SHADER_WRITER_CAP_BYTES >> 20,
+                "shader cache: background writer unavailable or full; returning translated shader without disk persistence (said once)"
+            );
+        }
+    }
+    Ok((shader, queued))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -569,12 +802,14 @@ fn page_boundary_shader_cache_replays_dispatch() {
         lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
     });
     assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+    assert!(flush_pending(Duration::from_secs(10)), "background shader cache writer drained");
 
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {
         lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    assert!(flush_pending(Duration::from_secs(10)));
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
 
@@ -661,6 +896,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     assert_eq!(uncached.dxil, vec![0x44, 0x58, 0x42, 0x43, 9]);
     assert_eq!(counts(), before);
 
+    assert!(flush_pending(Duration::from_secs(10)));
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }
 
@@ -791,5 +1027,186 @@ fn mesh_depth_only_variant_is_isolated_from_normal_and_quad_on_disk() {
         assert!(persisted);
         assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
     }
+    assert!(flush_pending(Duration::from_secs(10)));
     std::fs::remove_dir_all(dir).expect("remove test variant cache");
+}
+
+#[cfg(test)]
+#[test]
+fn miss_returns_in_memory_without_disk_readback_then_persists_in_background() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _counts = COUNTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-async-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open async shader cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag, 0xAA, 0xBB, 0xCC],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    };
+
+    let build_digest = [0x77u8; 32];
+    let rules = [0x22u8; 32];
+    let container = b"async-writeback-container";
+    let key = CacheKey::from_parts_slices(
+        "shader.dxil",
+        SHADER_CACHE_VERSION,
+        &[&build_digest, &[1u8], &[0u8], &rules, container],
+    );
+    let path = cache.path_for(&key);
+
+    let writer = ShaderCacheWriter::start_paused(SHADER_WRITER_CAP_BYTES);
+    let calls = AtomicUsize::new(0);
+    let before = counts();
+
+    // 1. Cold miss: returns translated HostShader immediately in memory while
+    //    the background writer is still paused (ZERO disk write / read-back on caller).
+    let (cold, persisted) = cached_with_writer(
+        &cache,
+        Some(&writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        container,
+        |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(stub(1))
+        },
+    )
+    .expect("cold async lookup");
+    assert!(persisted);
+    assert_eq!(cold.dxil, stub(1).dxil);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(counts(), (before.0, before.1 + 1));
+    assert!(
+        !path.exists(),
+        "miss must not synchronously write or read back from disk on the compiler thread"
+    );
+    assert!(writer.lookup_pending(&path).is_some());
+
+    // 2. Immediate repeat before disk flush hits the in-memory pending queue.
+    let (pending_hit, persisted) = cached_with_writer(
+        &cache,
+        Some(&writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        container,
+        |_| panic!("pending entry must not re-translate"),
+    )
+    .expect("pending queue hit");
+    assert!(persisted);
+    assert_eq!(pending_hit.dxil, stub(1).dxil);
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+
+    // 3. Unpause background writer and wait for drain: entry reaches disk and leaves pending.
+    writer.set_paused(false);
+    assert!(writer.flush(Duration::from_secs(5)));
+    assert!(path.is_file(), "background writer must persist entry to disk");
+    assert!(writer.lookup_pending(&path).is_none());
+
+    // 4. Subsequent lookup hits the persisted file on disk with zero re-translation.
+    let (disk_hit, persisted) = cached_with_writer(
+        &cache,
+        Some(&writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        container,
+        |_| panic!("disk entry must not re-translate"),
+    )
+    .expect("disk cache hit");
+    assert!(persisted);
+    assert_eq!(disk_hit.dxil, stub(1).dxil);
+    assert_eq!(counts(), (before.0 + 2, before.1 + 1));
+
+    // 5. Corrupt file on disk self-heals via in-memory translate + background replacement.
+    std::fs::write(&path, b"corrupt-bytes").expect("corrupt entry");
+    let (repaired, persisted) = cached_with_writer(
+        &cache,
+        Some(&writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        container,
+        |_| Ok(stub(2)),
+    )
+    .expect("corrupt entry self-heal");
+    assert!(persisted);
+    assert_eq!(repaired.dxil, stub(2).dxil);
+    assert!(writer.flush(Duration::from_secs(5)));
+    let (after_repair, persisted) = cached_with_writer(
+        &cache,
+        Some(&writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        container,
+        |_| panic!("repaired entry must hit on disk"),
+    )
+    .expect("repaired disk hit");
+    assert!(persisted);
+    assert_eq!(after_repair.dxil, stub(2).dxil);
+
+    // 6. Memory cap overflow safely skips disk persistence without blocking or losing HostShader.
+    let tiny_writer = ShaderCacheWriter::start_paused(32);
+    let (first_over, p1) = cached_with_writer(
+        &cache,
+        Some(&tiny_writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        b"cap-first",
+        |_| Ok(stub(3)),
+    )
+    .expect("first entry admitted when queue empty");
+    assert!(p1, "first entry admitted when queue is empty even if larger than cap");
+    assert_eq!(first_over.dxil, stub(3).dxil);
+    let (second_over, p2) = cached_with_writer(
+        &cache,
+        Some(&tiny_writer),
+        "shader.dxil",
+        &build_digest,
+        true,
+        false,
+        &rules,
+        b"cap-second",
+        |_| Ok(stub(4)),
+    )
+    .expect("overflow entry still returns HostShader in memory");
+    assert!(!p2, "overflow entry must report persisted=false when writer cap is full");
+    assert_eq!(second_over.dxil, stub(4).dxil);
+    drop(tiny_writer);
+    drop(writer);
+    std::fs::remove_dir_all(dir).expect("remove test async cache");
 }

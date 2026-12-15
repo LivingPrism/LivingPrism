@@ -79,6 +79,7 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_MIN_BLOCK_STREAMING = 4;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -127,6 +128,15 @@ struct Heaps {
     // In compact mode the xlarge pool still covers a full 4K BC7 mip chain (~21 MiB).
     // With larger blocks, non-RT textures above 16 MiB use dedicated heaps.
     D3D12MA::Pool* pools[5];
+    // Secondary lock-independent streaming pool paired with `pools[4]` so
+    // `larp-texheap-prewarm` can run `CreateHeap(block)` off-thread without
+    // locking the active streaming pool's mutex. Zero blocks on <= 8 GB GPUs.
+    D3D12MA::Pool* streamingSecondary = nullptr;
+    std::atomic<int> streamingPrimary{0};
+    std::mutex standbyLock;
+    D3D12MA::Allocation* standbyHold = nullptr;
+    int standbyPoolIdx = 1;
+    std::atomic<UINT64> standbyHoldBytes{0};
     UINT64 block;
     // Each pool's heap size, by pool.
     UINT64 sizes[5];
@@ -236,6 +246,10 @@ static Piece* piece_of(ID3D12Resource* texture) {
     return static_cast<Piece*>(held);
 }
 
+static D3D12MA::Pool* streaming_pool(Heaps* heaps, int idx) {
+    return idx == 0 ? heaps->pools[4] : heaps->streamingSecondary;
+}
+
 // The allocator and its size-segregated pools of heaps.
 static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
     D3D12MA::ALLOCATOR_DESC desc = {};
@@ -246,8 +260,10 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     Heaps* made = new Heaps();
     made->allocator = nullptr;
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
+    made->streamingSecondary = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    const bool min_block_streaming = (flags & LARP_D3D12MA_MIN_BLOCK_STREAMING) != 0;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
@@ -257,9 +273,24 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
+        pool.MinBlockCount = (i == 4 && min_block_streaming) ? 1 : 0;
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
+        if (FAILED(hr) && pool.MinBlockCount > 0) {
+            pool.MinBlockCount = 0;
+            hr = made->allocator->CreatePool(&pool, &made->pools[i]);
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        D3D12MA::POOL_DESC secondary = {};
+        secondary.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
+        secondary.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        secondary.HeapFlags = holds(0) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        secondary.BlockSize = made->sizes[4];
+        secondary.MinBlockCount = 0;
+        hr = made->allocator->CreatePool(&secondary, &made->streamingSecondary);
     }
     if (FAILED(hr)) {
+        if (made->streamingSecondary) made->streamingSecondary->Release();
         for (D3D12MA::Pool* pool : made->pools)
             if (pool) pool->Release();
         if (made->allocator) made->allocator->Release();
@@ -380,15 +411,57 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         *how = 2;
     } else {
         pool = pool_for(target, on_small, info->SizeInBytes);
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
-        hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        if (pool == 4 && heaps->streamingSecondary) {
+            const int primary = heaps->streamingPrimary.load(std::memory_order_relaxed);
+            const int secondary = 1 - primary;
+            D3D12MA::ALLOCATION_DESC in = {};
+            in.CustomPool = streaming_pool(heaps, primary);
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            *how = 1;
+            if (FAILED(hr) && heaps->standbyHoldBytes.load(std::memory_order_acquire) != 0) {
+                int target_pool = -1;
+                {
+                    std::lock_guard<std::mutex> g(heaps->standbyLock);
+                    if (heaps->standbyHold) {
+                        D3D12MA::Allocation* hold = heaps->standbyHold;
+                        target_pool = heaps->standbyPoolIdx;
+                        heaps->standbyHold = nullptr;
+                        heaps->standbyHoldBytes.store(0, std::memory_order_release);
+                        hold->Release();
+                    }
+                }
+                if (target_pool >= 0) {
+                    in.CustomPool = streaming_pool(heaps, target_pool);
+                    hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+                    if (SUCCEEDED(hr)) {
+                        heaps->streamingPrimary.store(target_pool, std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (FAILED(hr)) {
+                in.CustomPool = streaming_pool(heaps, secondary);
+                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+                if (SUCCEEDED(hr)) {
+                    heaps->streamingPrimary.store(secondary, std::memory_order_relaxed);
+                }
+            }
+            if (FAILED(hr)) {
+                in.CustomPool = streaming_pool(heaps, primary);
+                in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+                if (!grow) *how = 1;
+            }
+        } else {
+            D3D12MA::ALLOCATION_DESC in = {};
+            in.CustomPool = heaps->pools[pool];
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+                       (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+            if (FAILED(hr) && !grow) {
+                in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+                hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+                *how = 1;
+            }
         }
     }
     if (FAILED(hr)) return hr;
@@ -434,12 +507,86 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
-// allocator's own counts; no pass over its heaps).
+// allocator's own counts; no pass over its heaps). Any idle standby block reservation is excluded from
+// `taken` so callers see it as free heap room ready for streamed textures.
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);
+    const UINT64 standby = heaps->standbyHoldBytes.load(std::memory_order_relaxed);
     *all = own.Stats.BlockBytes;
-    *taken = own.Stats.AllocationBytes;
+    *taken = own.Stats.AllocationBytes > standby ? own.Stats.AllocationBytes - standby : 0;
+}
+
+static UINT64 streaming_free_bytes(Heaps* heaps) {
+    D3D12MA::Statistics s0 = {};
+    D3D12MA::Statistics s1 = {};
+    heaps->pools[4]->GetStatistics(&s0);
+    if (heaps->streamingSecondary) heaps->streamingSecondary->GetStatistics(&s1);
+    const UINT64 block_bytes = s0.BlockBytes + s1.BlockBytes;
+    const UINT64 alloc_bytes = s0.AllocationBytes + s1.AllocationBytes;
+    const UINT64 standby = heaps->standbyHoldBytes.load(std::memory_order_relaxed);
+    const UINT64 used = alloc_bytes > standby ? alloc_bytes - standby : 0;
+    return block_bytes > used ? block_bytes - used : 0;
+}
+
+extern "C" UINT64 larp_d3d12ma_streaming_free(Heaps* heaps) {
+    return streaming_free_bytes(heaps);
+}
+
+// Prewarms one standby block on the currently inactive streaming pool off-thread
+// (zero lock contention on the active streaming pool). Returns S_OK when a new
+// standby block was allocated, S_FALSE when sufficient free room or a standby
+// block already exists.
+extern "C" HRESULT larp_d3d12ma_prewarm_streaming(Heaps* heaps) {
+    return guarded([&]() -> HRESULT {
+        if (!heaps->streamingSecondary) return S_FALSE;
+        if (heaps->standbyHoldBytes.load(std::memory_order_acquire) != 0) return S_FALSE;
+        if (streaming_free_bytes(heaps) >= heaps->sizes[4] / 4) return S_FALSE;
+
+        const int target = 1 - heaps->streamingPrimary.load(std::memory_order_relaxed);
+        D3D12MA::ALLOCATION_DESC alloc_desc = {};
+        alloc_desc.CustomPool = streaming_pool(heaps, target);
+        alloc_desc.Flags = D3D12MA::ALLOCATION_FLAG_WITHIN_BUDGET;
+        D3D12_RESOURCE_ALLOCATION_INFO info = {};
+        info.SizeInBytes = heaps->sizes[4];
+        info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+        D3D12MA::Allocation* alloc = nullptr;
+        HRESULT hr = heaps->allocator->AllocateMemory(&alloc_desc, &info, &alloc);
+        if (FAILED(hr) || !alloc) return hr;
+
+        bool kept = false;
+        {
+            std::lock_guard<std::mutex> g(heaps->standbyLock);
+            if (!heaps->standbyHold) {
+                heaps->standbyHold = alloc;
+                heaps->standbyPoolIdx = target;
+                heaps->standbyHoldBytes.store(alloc->GetSize(), std::memory_order_release);
+                kept = true;
+            }
+        }
+        if (!kept) {
+            alloc->Release();
+            return S_FALSE;
+        }
+        return S_OK;
+    });
+}
+
+// Releases any unused standby block reservation cleanly back to the pool so
+// normal VRAM trim can reclaim it under memory pressure.
+extern "C" void larp_d3d12ma_release_standby(Heaps* heaps) {
+    if (heaps->standbyHoldBytes.load(std::memory_order_acquire) == 0) return;
+    guarded([&]() -> HRESULT {
+        std::lock_guard<std::mutex> g(heaps->standbyLock);
+        if (heaps->standbyHold) {
+            D3D12MA::Allocation* hold = heaps->standbyHold;
+            heaps->standbyHold = nullptr;
+            heaps->standbyHoldBytes.store(0, std::memory_order_release);
+            hold->Release();
+        }
+        return S_OK;
+    });
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
@@ -527,6 +674,10 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    if (FAILED(hr) && pool == 4 && heaps->streamingSecondary) {
+        in.CustomPool = heaps->streamingSecondary;
+        hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    }
     if (FAILED(hr)) return hr;
     // Only into a heap that holds more than the one it leaves, or the move frees nothing.
     bool denser = false;
@@ -574,6 +725,12 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
+        *count += s.BlockCount;
+        *bytes += s.BlockBytes;
+    }
+    if (heaps->streamingSecondary) {
+        D3D12MA::Statistics s = {};
+        heaps->streamingSecondary->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }

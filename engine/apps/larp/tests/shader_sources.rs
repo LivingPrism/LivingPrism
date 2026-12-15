@@ -104,23 +104,32 @@ fn view_heap_layout_is_found_through_transitive_includes_and_ignores_comments() 
 }
 
 /// CI guard: every non-compute replacement `.hlsl` in `engine/shaders/replace/`
-/// that reads `b0` (`space0` user data) without the `#2811` `USER_ZERO` fix must
-/// be listed in `larp_gpu::shader_replace::NVIDIA_RETIRED_GRAPHICS` so NVIDIA
-/// drivers 566-621 cannot read stale descriptor slots.
+/// that reads `b0` (`space0` user data) must EITHER:
+/// 1. Have verified `nvidia-uz/` (and `nvidia-uz/heap-2097152/` when using
+///    `LARP_VIEW_HEAP_SIZE`) DXIL builds whose bitcode passes
+///    `larp_shader::emit::verify_nvidia_user_zero_dxil` (dynamic `USER_ZERO`
+///    indexing with zero constant non-zero `b0` loads), OR
+/// 2. Be listed in `larp_gpu::shader_replace::NVIDIA_RETIRED_GRAPHICS` so
+///    NVIDIA drivers 566-621 never read stale root-constant rows.
 #[test]
-fn every_non_compute_b0_replacement_without_user_zero_is_nvidia_retired() {
-    use std::path::Path;
+fn every_non_compute_b0_replacement_has_verified_user_zero_or_is_nvidia_retired() {
+    use std::path::{Path, PathBuf};
 
-    let replace_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("shaders")
-        .join("replace");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let replace_dir = repo.join("shaders").join("replace");
+    let out_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("target"))
+        .join("shader-replace");
+    let uz_dir = out_dir.join("nvidia-uz");
     let files = shader_sources::source_files(&replace_dir).expect("replacement shader directory");
     let mut read = |path: &Path| std::fs::read_to_string(path).ok();
 
     let mut checked = 0usize;
-    let mut missing = Vec::new();
+    let mut verified_uz = 0usize;
+    let mut retired_count = 0usize;
+    let mut unguarded = Vec::new();
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -138,15 +147,51 @@ fn every_non_compute_b0_replacement_without_user_zero_is_nvidia_retired() {
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         let reads_b0 = shader_sources::mentions(&source, &replace_dir, "register(b0, space0)", &mut read)
             || shader_sources::mentions(&source, &replace_dir, "register(b0)", &mut read);
-        let uses_user_zero = shader_sources::mentions(&source, &replace_dir, "USER_ZERO", &mut read);
-        if reads_b0 && !uses_user_zero {
-            checked += 1;
-            if !larp_gpu::shader_replace::NVIDIA_RETIRED_GRAPHICS
-                .iter()
-                .any(|&(h, s)| h == hash && s == stage)
-            {
-                missing.push(format!("{hash}.{stage}"));
+        if !reads_b0 {
+            continue;
+        }
+        checked += 1;
+
+        let is_retired = larp_gpu::shader_replace::NVIDIA_RETIRED_GRAPHICS
+            .iter()
+            .any(|&(h, s)| h == hash && s == stage);
+        if is_retired {
+            retired_count += 1;
+            continue;
+        }
+
+        let uses_layout =
+            shader_sources::mentions(&source, &replace_dir, "LARP_VIEW_HEAP_SIZE", &mut read);
+        let variants: Vec<PathBuf> = if uses_layout {
+            vec![
+                uz_dir.join(format!("{stem}.dxil")),
+                uz_dir.join("heap-2097152").join(format!("{stem}.dxil")),
+            ]
+        } else {
+            vec![uz_dir.join(format!("{stem}.dxil"))]
+        };
+
+        let mut all_ok = true;
+        for dxil_path in &variants {
+            let Ok(bytes) = std::fs::read(dxil_path) else {
+                unguarded.push(format!("{stem}: missing {}", dxil_path.display()));
+                all_ok = false;
+                continue;
+            };
+            match larp_shader::emit::verify_nvidia_user_zero_dxil(&bytes) {
+                Ok(r) if r.b0_bound && r.user_zero_loads >= 1 && r.dynamic_b0_loads >= 1 => {}
+                Ok(r) => {
+                    unguarded.push(format!("{stem} ({}): incomplete USER_ZERO {r:?}", dxil_path.display()));
+                    all_ok = false;
+                }
+                Err(why) => {
+                    unguarded.push(format!("{stem} ({}): {why}", dxil_path.display()));
+                    all_ok = false;
+                }
             }
+        }
+        if all_ok {
+            verified_uz += 1;
         }
     }
 
@@ -156,7 +201,16 @@ fn every_non_compute_b0_replacement_without_user_zero_is_nvidia_retired() {
         replace_dir.display()
     );
     assert!(
-        missing.is_empty(),
-        "non-compute replacement shader(s) read b0 without USER_ZERO but are missing from NVIDIA_RETIRED_GRAPHICS: {missing:?}"
+        verified_uz >= 24,
+        "expected all 24 unlocked graphics replacements to have verified nvidia-uz USER_ZERO builds, got {verified_uz}"
+    );
+    assert_eq!(
+        verified_uz + retired_count,
+        checked,
+        "non-compute replacement shader(s) lack verified USER_ZERO nvidia-uz builds and are not in NVIDIA_RETIRED_GRAPHICS: {unguarded:?}"
+    );
+    assert!(
+        unguarded.is_empty(),
+        "non-compute replacement shader(s) lack verified USER_ZERO nvidia-uz builds and are not in NVIDIA_RETIRED_GRAPHICS: {unguarded:?}"
     );
 }

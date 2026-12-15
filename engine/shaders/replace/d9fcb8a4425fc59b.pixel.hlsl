@@ -92,10 +92,11 @@ struct PSOutput {
 PSOutput main(PSInput stage_input) {
     PSOutput stage_output = (PSOutput)0;
 
-    uint tbl_A   = ud[2].x;
-    uint tbl_B   = ud[2].y;
-    uint tbl_C   = ud[2].z;
-    uint mat_off = ud[3].z;
+    UD_INIT;
+    uint tbl_A   = UD(2).x;
+    uint tbl_B   = UD(2).y;
+    uint tbl_C   = UD(2).z;
+    uint mat_off = UD(3).z;
 
     RawView rv_A_6e0 = make_raw(table_entry(tbl_A, 0x6e0u));
     uint dither_seed = raw_load1(rv_A_6e0, 1520u);

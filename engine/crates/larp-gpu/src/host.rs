@@ -2490,14 +2490,25 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
-         something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
-         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
-        busy
-    );
+    if crate::cardzones::times() {
+        tracing::info!(
+            "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+             {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
+             had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
+             something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
+             the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
+            busy
+        );
+    } else {
+        tracing::debug!(
+            "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+             {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
+             had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
+             something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
+             the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
+            busy
+        );
+    }
     Some(busy)
 }
 
@@ -4013,6 +4024,12 @@ static SELECTED_ADAPTER_AMD: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 /// `1` = false, `2` = true. Prevents OptiScaler `[Spoofing] Dxgi = true` from
 /// stripping RDNA 4 Wave32 / fast-math optimizations or splitting the shader cache.
 static SELECTED_ADAPTER_RDNA4: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Pre-spoof [`amd_discrete_adapter`] classification captured alongside
+/// [`SELECTED_ADAPTER_VENDOR`] before `D3D12CreateDevice` loads proxy DLLs:
+/// `0` = unknown, `1` = false, `2` = true. True only for discrete (non-UMA)
+/// AMD GPUs with `>= 6 GiB` dedicated VRAM (keeps handheld UMA APUs like
+/// 780M/890M/8060S conservative even with large BIOS carveouts).
+static SELECTED_ADAPTER_DISCRETE_AMD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Returns the pre-spoof physical PCI VendorId when known.
 pub(crate) fn selected_vendor_id() -> Option<u32> {
@@ -4046,6 +4063,30 @@ pub(crate) fn selected_adapter_is_rdna4() -> Option<bool> {
         2 => Some(true),
         _ => None,
     }
+}
+
+/// Returns the pre-spoof [`amd_discrete_adapter`] result when known.
+pub(crate) fn selected_adapter_is_discrete_amd() -> Option<bool> {
+    match SELECTED_ADAPTER_DISCRETE_AMD.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+fn device_is_uma(device: &ID3D12Device) -> Option<bool> {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: queries `D3D12_FEATURE_ARCHITECTURE1` for node 0 into `arch`.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+            .is_ok()
+    };
+    ok.then(|| arch.UMA.as_bool())
 }
 
 /// Probes the primary high-performance non-software DXGI adapter before
@@ -4118,6 +4159,40 @@ pub(crate) fn probe_primary_adapter_is_nvidia() -> bool {
             let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
             let name = String::from_utf16_lossy(&d.Description[..end]);
             return d.VendorId == 0x10de && !amd_adapter(d.VendorId, &name);
+        }
+        false
+    })
+}
+
+/// Probes whether the primary high-performance non-software DXGI adapter is a
+/// discrete (non-UMA) AMD GPU with `>= 6 GiB` dedicated VRAM. Reuses pre-spoof
+/// [`selected_adapter_is_discrete_amd`] (which also incorporates hardware
+/// `D3D12_FEATURE_DATA_ARCHITECTURE1.UMA`) when device creation has completed.
+pub(crate) fn probe_primary_adapter_is_discrete_amd() -> bool {
+    if let Some(known) = selected_adapter_is_discrete_amd() {
+        return known;
+    }
+    static PROBED: OnceLock<bool> = OnceLock::new();
+    *PROBED.get_or_init(|| {
+        if let Some(known) = selected_adapter_is_discrete_amd() {
+            return known;
+        }
+        // SAFETY: read-only DXGI adapter enumeration.
+        let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            idx += 1;
+            let Ok(d) = (unsafe { adapter.GetDesc1() }) else { continue };
+            if (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]);
+            return amd_discrete_adapter(d.VendorId, d.DeviceId, &name, d.DedicatedVideoMemory as u64, None);
         }
         false
     })
@@ -4252,6 +4327,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                                 if rdna4_adapter(vendor, d.DeviceId, &name) { 2 } else { 1 },
                                 Ordering::Relaxed,
                             );
+                            let uma = device_is_uma(&dev);
+                            SELECTED_ADAPTER_DISCRETE_AMD.store(
+                                if amd_discrete_adapter(vendor, d.DeviceId, &name, d.DedicatedVideoMemory as u64, uma) {
+                                    2
+                                } else {
+                                    1
+                                },
+                                Ordering::Relaxed,
+                            );
                         }
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
@@ -4317,6 +4401,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
         SELECTED_ADAPTER_AMD.store(if amd_adapter(d.VendorId, &name) { 2 } else { 1 }, Ordering::Relaxed);
         SELECTED_ADAPTER_RDNA4.store(
             if rdna4_adapter(d.VendorId, d.DeviceId, &name) { 2 } else { 1 },
+            Ordering::Relaxed,
+        );
+        let uma = device_is_uma(&device);
+        SELECTED_ADAPTER_DISCRETE_AMD.store(
+            if amd_discrete_adapter(d.VendorId, d.DeviceId, &name, d.DedicatedVideoMemory as u64, uma) {
+                2
+            } else {
+                1
+            },
             Ordering::Relaxed,
         );
         crate::amdgen::set_host(d.VendorId, d.DeviceId);
@@ -4417,6 +4510,12 @@ pub(crate) struct HostList {
     /// list has recorded no non-barrier GPU commands, allowing barrier-only
     /// lists to fold into a submission prelude (`PreludeWork::TitleBarriers`).
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    /// Buffered enhanced barriers awaiting flush before the next GPU command,
+    /// query, marker, or `Close()` (`LARP_COALESCE_LIST_BARRIERS`, default ON).
+    pending_barriers: Mutex<crate::barriers::PendingBarriers>,
+    /// Lock-free fast-path indicator for `pending_barriers` so `mark_gpu_work()`
+    /// pays a single relaxed atomic load when no barriers are queued.
+    has_pending_barriers: std::sync::atomic::AtomicBool,
     /// True after any non-barrier GPU command (draw, dispatch, mesh, indirect,
     /// copy, resolve, clear, RT build/copy, query, legacy barrier, upscaler,
     /// HUD-less, or DRED marker/timestamp) has been recorded onto `self.list`.
@@ -9697,6 +9796,8 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 barrier_batches: Mutex::default(),
+                pending_barriers: Mutex::default(),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 has_gpu_work: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -10145,9 +10246,7 @@ impl Host {
                     }
                     PreludeWork::TitleBarriers(batches) => {
                         let l7 = list7.as_ref().expect("barrier interface for title barriers");
-                        for batch in batches {
-                            batch.record(l7);
-                        }
+                        crate::barriers::record_batches(l7, &batches);
                     }
                     PreludeWork::Fills(fills) => {
                         noted.read.extend(
@@ -15311,6 +15410,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -15467,6 +15567,8 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
         self.has_gpu_work.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -15696,6 +15798,7 @@ impl HostList {
         if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
             return;
         }
+        self.flush_pending_barriers();
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
@@ -15990,6 +16093,7 @@ impl HostList {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+                self.flush_pending_barriers();
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -16034,6 +16138,7 @@ impl HostList {
     /// Under `LARP_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
     /// with D3D12's `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` breadcrumb history.
     pub(crate) fn pix_set_marker(&self, name: &str) {
+        self.flush_pending_barriers();
         let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
         let text = if let Some(_notes) = notes.as_ref() {
             #[cfg(feature = "diagnostics")]
@@ -16139,9 +16244,71 @@ impl HostList {
         self.title
     }
 
-    /// Marks that at least one actual GPU command was recorded onto this list.
+    /// Buffers enhanced barriers on this list when `LARP_COALESCE_LIST_BARRIERS`
+    /// is active, coalescing consecutive barrier calls with no intervening GPU
+    /// work while flushing immediately on texture transition conflicts or split
+    /// barriers. Falls back to direct emission when disabled.
+    pub(crate) fn queue_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) {
+        if globals.is_empty() && textures.is_empty() {
+            return;
+        }
+        if !crate::barriers::coalesce_list_barriers() {
+            crate::barriers::record(&self.list7, globals, textures);
+            return;
+        }
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(globals, textures, |g, t| crate::barriers::record(&self.list7, g, t));
+        self.has_pending_barriers.store(!pending.is_empty(), Ordering::Relaxed);
+    }
+
+    /// Flushes any buffered enhanced barriers onto `self.list7` immediately
+    /// before a GPU command, query, marker, or `Close()`. Fast path is a single
+    /// relaxed atomic load with zero lock traffic when empty.
+    #[inline(always)]
+    pub(crate) fn flush_pending_barriers(&self) {
+        if !self.has_pending_barriers.load(Ordering::Relaxed) {
+            return;
+        }
+        self.flush_pending_barriers_slow();
+    }
+
+    #[cold]
+    fn flush_pending_barriers_slow(&self) {
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.is_empty() {
+            pending.flush(|g, t| crate::barriers::record(&self.list7, g, t));
+        }
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
+    }
+
+    /// Coalesces any pending enhanced barriers with `(globals, textures)` and
+    /// flushes them immediately onto `self.list7`.
+    pub(crate) fn flush_barriers_with_extra(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+    ) {
+        if !self.has_pending_barriers.load(Ordering::Relaxed) {
+            if !(globals.is_empty() && textures.is_empty()) {
+                crate::barriers::record(&self.list7, globals, textures);
+            }
+            return;
+        }
+        let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        pending.flush_with_extra(globals, textures, |g, t| crate::barriers::record(&self.list7, g, t));
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
+    }
+
+    /// Marks that at least one actual GPU command was recorded onto this list,
+    /// flushing any buffered enhanced barriers immediately beforehand so
+    /// barriers never reorder across GPU work.
     #[inline]
     pub(crate) fn mark_gpu_work(&self) {
+        self.flush_pending_barriers();
         self.has_gpu_work.store(true, Ordering::Relaxed);
     }
 
@@ -16982,8 +17149,11 @@ impl HostList {
         self.deferred().held.push(thing);
     }
 
-    /// The title's occlusion queries on the list (`crate::query`).
+    /// The title's occlusion queries on the list (`crate::query`). Flushes any
+    /// buffered enhanced barriers first so `BeginQuery`/`EndQuery`/`ResolveQueryData`
+    /// never reorder ahead of pending barriers.
     pub(crate) fn queries(&self) -> &crate::query::OnList {
+        self.flush_pending_barriers();
         &self.queries
     }
 
@@ -18680,6 +18850,7 @@ impl Meter {
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::autotune::second(elapsed.as_secs_f64(), fps, draws);
+        crate::pipeline::note_frame_draws(draws);
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
@@ -24234,6 +24405,8 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             barrier_batches: Mutex::default(),
+            pending_barriers: Mutex::default(),
+            has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
             has_gpu_work: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
@@ -24366,9 +24539,104 @@ fn rdna4_adapter(vendor: u32, device_id: u32, description: &str) -> bool {
     upper.contains("RX 90") || upper.contains("R9700")
 }
 
+/// Minimum dedicated VRAM (6 GiB) required for a discrete AMD GPU to default
+/// `LARP_ASYNC_COMPUTE=1` (covers RDNA 2/3/4 discrete cards while leaving
+/// 4 GB entry cards and UMA APUs conservative unless opted in).
+const DISCRETE_AMD_MIN_VRAM_BYTES: u64 = 6 << 30;
+
+/// Known AMD integrated / handheld UMA APU PCI device IDs and adapter names
+/// used as a pre-device guard before `D3D12_FEATURE_DATA_ARCHITECTURE1.UMA` is
+/// queried on the created D3D12 device.
+fn amd_apu_adapter(device_id: u32, description: &str) -> bool {
+    if matches!(
+        device_id,
+        0x1114
+            | 0x150E
+            | 0x1586
+            | 0x15BF
+            | 0x15C8
+            | 0x1636
+            | 0x1638
+            | 0x163F
+            | 0x164D
+            | 0x164E
+            | 0x1681
+            | 0x1900
+    ) {
+        return true;
+    }
+    let upper = description.to_ascii_uppercase();
+    [
+        "890M",
+        "880M",
+        "860M",
+        "840M",
+        "8060S",
+        "8050S",
+        "8040S",
+        "780M",
+        "760M",
+        "740M",
+        "680M",
+        "660M",
+        "RADEON(TM) GRAPHICS",
+        "RADEON GRAPHICS",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+/// Whether an AMD adapter is a discrete (non-UMA) GPU with at least
+/// [`DISCRETE_AMD_MIN_VRAM_BYTES`] (6 GiB) of dedicated VRAM.
+fn amd_discrete_adapter(
+    vendor: u32,
+    device_id: u32,
+    description: &str,
+    dedicated_vram_bytes: u64,
+    uma: Option<bool>,
+) -> bool {
+    if !amd_adapter(vendor, description) {
+        return false;
+    }
+    if uma == Some(true) || amd_apu_adapter(device_id, description) {
+        return false;
+    }
+    dedicated_vram_bytes >= DISCRETE_AMD_MIN_VRAM_BYTES
+}
+
 #[cfg(test)]
 mod amd_adapter_tests {
-    use super::{amd_adapter, rdna4_adapter};
+    use super::{DISCRETE_AMD_MIN_VRAM_BYTES, amd_adapter, amd_discrete_adapter, rdna4_adapter};
+
+    #[test]
+    fn amd_discrete_adapter_gates_on_non_uma_and_vram_floor() {
+        let gib = |n: u64| n << 30;
+        // Discrete RDNA 4 / 3 / 2 GPUs with >= 6 GiB VRAM enable async compute default.
+        assert!(amd_discrete_adapter(0x1002, 0x7550, "AMD Radeon RX 9070 XT", gib(16), Some(false)));
+        assert!(amd_discrete_adapter(0x1002, 0x7550, "AMD Radeon RX 9070 XT", gib(16), None));
+        assert!(amd_discrete_adapter(0x1002, 0x744C, "AMD Radeon RX 7900 XTX", gib(24), Some(false)));
+        assert!(amd_discrete_adapter(0x1002, 0x73BF, "AMD Radeon RX 6800 XT", gib(16), Some(false)));
+        assert!(amd_discrete_adapter(0x1002, 0x73DF, "AMD Radeon RX 6700 XT", gib(12), None));
+        assert!(amd_discrete_adapter(0x1002, 0x73FF, "AMD Radeon RX 6600", gib(8), Some(false)));
+        assert!(amd_discrete_adapter(0x1002, 0x73FF, "AMD Radeon RX 6600", DISCRETE_AMD_MIN_VRAM_BYTES, None));
+
+        // Below 6 GiB dedicated VRAM stays conservative.
+        assert!(!amd_discrete_adapter(0x1002, 0x743F, "AMD Radeon RX 6500 XT", gib(4), Some(false)));
+        assert!(!amd_discrete_adapter(0x1002, 0x743F, "AMD Radeon RX 6500 XT", DISCRETE_AMD_MIN_VRAM_BYTES - 1, None));
+
+        // Handheld / laptop UMA APUs stay conservative even with 8-16 GiB BIOS UMA carveouts.
+        assert!(!amd_discrete_adapter(0x1002, 0x150E, "AMD Radeon(TM) 890M Graphics", gib(8), None));
+        assert!(!amd_discrete_adapter(0x1002, 0x150E, "AMD Radeon(TM) 890M Graphics", gib(16), Some(true)));
+        assert!(!amd_discrete_adapter(0x1002, 0x15BF, "AMD Radeon 780M Graphics", gib(8), None));
+        assert!(!amd_discrete_adapter(0x1002, 0x1586, "AMD Radeon 8060S Graphics", gib(16), None));
+        // Hardware UMA=true rejects any APU even with an unrecognized PCI ID/name.
+        assert!(!amd_discrete_adapter(0x1002, 0x9999, "AMD Radeon Future APU", gib(16), Some(true)));
+
+        // Non-AMD & DXVK-hidden NVIDIA adapters return false here (NVIDIA has its own flag).
+        assert!(!amd_discrete_adapter(0x10DE, 0x2C05, "NVIDIA GeForce RTX 5070 Ti", gib(16), Some(false)));
+        assert!(!amd_discrete_adapter(0x1002, 0x2C05, "NVIDIA GeForce RTX 5070 Ti", gib(16), Some(false)));
+        assert!(!amd_discrete_adapter(0x8086, 0xE20B, "Intel(R) Arc(TM) B580 Graphics", gib(12), Some(false)));
+    }
 
     #[test]
     fn rdna4_adapter_matches_only_navi4x_and_rx90xx() {

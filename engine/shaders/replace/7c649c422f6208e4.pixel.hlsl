@@ -105,8 +105,9 @@ struct PSInput
 
 float4 main(PSInput inp) : SV_Target0
 {
-    const uint tabA = ud[2].x;
-    const uint tabB = ud[2].y;
+    UD_INIT;
+    const uint tabA = UD(2).x;
+    const uint tabB = UD(2).y;
     const float2 uv = inp.tc0.xy;
 
     // Main post-process constant buffer (table B + 0x540).

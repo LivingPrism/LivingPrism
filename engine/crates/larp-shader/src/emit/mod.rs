@@ -119,6 +119,7 @@ mod sampler;
 mod shader;
 mod threading;
 mod uniform_rfl;
+mod user_zero_verify;
 pub mod validator;
 mod wave;
 
@@ -126,6 +127,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use user_zero_verify::{UserZeroReport, verify_nvidia_user_zero_dxil};
 pub use sampler::StaticSampler;
 pub use lower::{
     AmdWave32Mode, CoherentViewsMode, FMA_SPLIT_TARGET_HASH, FmaSplit, amd_wave32_cache_tag,
@@ -228,23 +230,42 @@ fn w32_requested(value: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
-/// `LARP_W32_BARRIER_OPT` (NVIDIA Wave32 ONLY — default ON on NVIDIA Wave32,
-/// `0`/`off`/`false`/`no` turns it off; ALWAYS OFF on AMD Wave64/RDNA 2/3/3.5/4 and Intel):
-/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization elimination
-/// (intra-block covered/RAR/dead-tail TGSM barriers in `bitcode::opt::W34_BARRIERS`,
-/// same-constant full-word `ds_write` and identical returnless commutative atomic run
-/// coalescing in `lds_left_out`, and hardened `lane_uniform` first-lane elision).
-/// A Wave64 host retrying one program with Wave32 lowering keeps this pass off.
-pub fn w32_barrier_opt() -> bool {
-    if !host_nvidia() || !host_uses_wave32() || lower::retrying_as_wave32() {
-        return false;
-    }
+/// Reads the `LARP_W32_BARRIER_OPT` toggle (default ON unless `0`/`off`/`false`/`no`).
+fn w32_barrier_opt_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_W32_BARRIER_OPT.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| w32_requested(std::env::var_os("LARP_W32_BARRIER_OPT").as_deref()))
+}
+
+/// `LARP_W32_BARRIER_OPT` for a shader with declared DXIL wave size `wave_size`:
+/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization elimination
+/// (intra-block covered/RAR/dead-tail TGSM barriers in `bitcode::opt::W34_BARRIERS`,
+/// same-constant full-word `ds_write` and identical returnless commutative atomic run
+/// coalescing in `lds_left_out`, and hardened `lane_uniform` first-lane elision).
+///
+/// Active strictly on NVIDIA Wave32 hosts (`lower::host_nvidia() && host_uses_wave32()`)
+/// when `wave_size` is untagged or `Some(32)`. Always OFF on AMD (including RDNA 4
+/// explicit `[WaveSize(32)]`, where `amdxc64` can hang with `0x887A0006` under
+/// deleted TGSM barriers / cooperative ballot rewrites) and Intel Arc / WARP, when
+/// `LARP_W32_BARRIER_OPT=0/off/false/no`, or on a Wave64 host retrying one program
+/// with Wave32 lowering.
+pub fn w32_barrier_opt_for(wave_size: Option<u32>) -> bool {
+    if lower::retrying_as_wave32() || !lower::host_nvidia() || !host_uses_wave32() {
+        return false;
+    }
+    if matches!(wave_size, Some(w) if w != 32) {
+        return false;
+    }
+    w32_barrier_opt_enabled()
+}
+
+/// Host-level `LARP_W32_BARRIER_OPT` flag for cache/manifest keying: true only on
+/// NVIDIA Wave32 hosts when enabled and not retrying Wave32 lowering.
+pub fn w32_barrier_opt() -> bool {
+    w32_barrier_opt_for(None)
 }
 
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
@@ -1915,8 +1936,8 @@ mod no_live_quads_tests {
     }
 
     #[test]
-    fn w32_barrier_opt_is_strictly_nvidia_wave32_only() {
-        use super::{TEST_W32_BARRIER_OPT, lower, w32_barrier_opt, w32_requested};
+    fn w32_barrier_opt_unlocks_wave32_and_explicit_amd_wave32_while_keeping_wave64_off() {
+        use super::{TEST_W32_BARRIER_OPT, lower, w32_barrier_opt, w32_barrier_opt_for, w32_requested};
         assert!(w32_requested(None));
         assert!(w32_requested(Some("".as_ref())));
         assert!(w32_requested(Some("1".as_ref())));
@@ -1928,47 +1949,71 @@ mod no_live_quads_tests {
         assert!(!w32_requested(Some("FALSE".as_ref())));
         assert!(!w32_requested(Some(" no ".as_ref())));
 
-        struct Reset(Option<bool>, Option<bool>, Option<bool>);
+        struct Reset(Option<bool>, Option<bool>, Option<bool>, Option<bool>);
         impl Drop for Reset {
             fn drop(&mut self) {
                 TEST_W32_BARRIER_OPT.set(self.0);
                 lower::TEST_HOST_WAVE32.set(self.1);
                 lower::TEST_HOST_NVIDIA.set(self.2);
+                lower::TEST_HOST_AMD.set(self.3);
             }
         }
         let _guard = Reset(
             TEST_W32_BARRIER_OPT.get(),
             lower::TEST_HOST_WAVE32.get(),
             lower::TEST_HOST_NVIDIA.get(),
+            lower::TEST_HOST_AMD.get(),
         );
 
-        // NVIDIA Wave32 honors true/false.
+        // NVIDIA Wave32 honors true/false for untagged and WaveSize(32).
         lower::TEST_HOST_NVIDIA.set(Some(true));
+        lower::TEST_HOST_AMD.set(Some(false));
         lower::TEST_HOST_WAVE32.set(Some(true));
         TEST_W32_BARRIER_OPT.set(Some(true));
         assert!(w32_barrier_opt());
+        assert!(w32_barrier_opt_for(None));
+        assert!(w32_barrier_opt_for(Some(32)));
+        assert!(!w32_barrier_opt_for(Some(64)));
         TEST_W32_BARRIER_OPT.set(Some(false));
         assert!(!w32_barrier_opt());
+        assert!(!w32_barrier_opt_for(None));
+        assert!(!w32_barrier_opt_for(Some(32)));
 
-        // Non-NVIDIA Wave32 (e.g., Intel Arc or AMD forced Wave32) must stay OFF.
+        // AMD hosts (including RDNA 4 explicit WaveSize(32)) stay strictly OFF so
+        // `amdxc64` DXIL remains bit-exact untouched and free of 0x887A0006 hangs.
         lower::TEST_HOST_NVIDIA.set(Some(false));
-        lower::TEST_HOST_WAVE32.set(Some(true));
-        TEST_W32_BARRIER_OPT.set(Some(true));
-        assert!(!w32_barrier_opt());
-
-        // Wave64 hosts (AMD RDNA 2/3/3.5/4) must stay OFF even if opted in.
-        lower::TEST_HOST_NVIDIA.set(Some(false));
+        lower::TEST_HOST_AMD.set(Some(true));
         lower::TEST_HOST_WAVE32.set(Some(false));
         TEST_W32_BARRIER_OPT.set(Some(true));
         assert!(!w32_barrier_opt());
+        assert!(!w32_barrier_opt_for(Some(32)));
+        assert!(!w32_barrier_opt_for(None));
+        assert!(!w32_barrier_opt_for(Some(64)));
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        assert!(!w32_barrier_opt());
+        assert!(!w32_barrier_opt_for(Some(32)));
+        assert!(!w32_barrier_opt_for(None));
 
-        // Forced Wave32 retry path must stay OFF even on NVIDIA.
+        // Non-NVIDIA Wave32 hosts (Intel Arc / WARP) stay strictly OFF.
+        lower::TEST_HOST_NVIDIA.set(Some(false));
+        lower::TEST_HOST_AMD.set(Some(false));
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(!w32_barrier_opt());
+        assert!(!w32_barrier_opt_for(None));
+        assert!(!w32_barrier_opt_for(Some(32)));
+        assert!(!w32_barrier_opt_for(Some(64)));
+
+        // Forced Wave32 retry path must stay OFF on every vendor.
         lower::TEST_HOST_NVIDIA.set(Some(true));
+        lower::TEST_HOST_AMD.set(Some(false));
         lower::TEST_HOST_WAVE32.set(None);
         TEST_W32_BARRIER_OPT.set(Some(true));
         lower::with_forced_wave32(|| {
             assert!(super::host_uses_wave32());
             assert!(!w32_barrier_opt());
+            assert!(!w32_barrier_opt_for(Some(32)));
+            assert!(!w32_barrier_opt_for(None));
         });
     }
 

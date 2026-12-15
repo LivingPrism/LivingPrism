@@ -212,6 +212,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MAX_RESIDENT_MB",
     "LARP_ASYNC_COMPUTE",
     "LARP_REFLEX_SLEEP",
+    // Beta 7 runtime-only performance / prewarm switches (never alter DXIL/PSOs):
+    "LARP_COALESCE_LIST_BARRIERS",
+    "LARP_SMART_TIER1_REPS",
+    "LARP_DEFER_CACHED_COMPUTE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];

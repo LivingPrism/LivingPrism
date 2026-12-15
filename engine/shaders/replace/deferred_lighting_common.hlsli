@@ -36,9 +36,13 @@
 // Interface: user data b0 space0 12 dwords
 //   [dword 8 (ud2.x): table0 byte offset * 8; dword 9 (ud2.y): table1 byte offset * 8]
 cbuffer RootCB : register(b0, space0) {
+#ifdef LARP_NVIDIA_USER_ZERO
+    uint4 ud[3];
+#else
     uint4 ud0;
     uint4 ud1;
     uint4 ud2;
+#endif
 };
 
 ByteAddressBuffer t_views  : register(t252, space1);
@@ -419,8 +423,14 @@ static void eval_pbr_brdf(
 }
 
 PSOut main(float4 sv_pos : SV_Position) {
+#ifdef LARP_NVIDIA_USER_ZERO
+    UD_INIT;
+    const uint t0 = UD(2).x;
+    const uint t1 = UD(2).y;
+#else
     const uint t0 = ud2.x;
     const uint t1 = ud2.y;
+#endif
 
     const uint  px_u  = (uint)sv_pos.x;
     const uint  py_u  = (uint)sv_pos.y;

@@ -303,15 +303,21 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // Only defer a cached compute pipeline when dispatch is guaranteed to wait.
         // The heartbeat may not yet be installed when the first warm-up workers start.
-        static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("LARP_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
-        });
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
+        let watchdog_ready = HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
+        let defer_compute = compute
+            && !self.shaders.iter().any(|s| s.cull)
+            && !early_pipeline(&self.key)
+            && should_defer_compute(
+                defer_compute_policy(),
+                has_dispatched_compute_history(),
+                dispatched_compute_before(&self.key),
+                watchdog_ready,
+            );
         let resident_cap = max_resident_bytes();
         let resident_prewarm_full =
             !compute && resident_cap > 0 && RESIDENT_BYTES.load(Ordering::Relaxed) >= resident_cap / 2;
@@ -1224,24 +1230,296 @@ fn prewarm_mode() -> PrewarmMode {
     })
 }
 
-/// Whether `p` belongs to the essential prewarm set:
-/// 1. 100% of compute pipelines,
+/// Policy for deferring cached compute pipelines (`LARP_DEFER_CACHED_COMPUTE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferComputePolicy {
+    /// Explicitly enabled (`1`/`on`/`true`/`yes`): defer cached compute PSOs
+    /// to first dispatch (still protected synchronously by `waits_for_all()`).
+    Always,
+    /// Explicitly disabled (`0`/`off`/`false`/`no`): keep all compute PSOs resident.
+    Never,
+    /// Default (unset): when `dispatched-compute.txt` has recorded history from
+    /// an earlier run, keep previously dispatched compute PSOs resident and defer
+    /// unvisited cached compute PSOs; on cold runs without history, keep all
+    /// compute PSOs resident.
+    Auto,
+}
+
+fn parse_defer_compute_policy(value: Option<&str>) -> DeferComputePolicy {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => DeferComputePolicy::Always,
+        Some("0" | "off" | "false" | "no") => DeferComputePolicy::Never,
+        _ => DeferComputePolicy::Auto,
+    }
+}
+
+fn defer_compute_policy() -> DeferComputePolicy {
+    static POLICY: OnceLock<DeferComputePolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let policy = parse_defer_compute_policy(std::env::var("LARP_DEFER_CACHED_COMPUTE").ok().as_deref());
+        tracing::info!(
+            ?policy,
+            "pipelines: cached compute deferral policy (LARP_DEFER_CACHED_COMPUTE=auto|1|0)"
+        );
+        policy
+    })
+}
+
+/// Whether a compute pipeline may be deferred to on-demand blob load on first
+/// dispatch. NEVER defers unless the title watchdog + `waits_for_all()` are
+/// active so no first-time compute dispatch can ever be dropped.
+fn should_defer_compute(
+    policy: DeferComputePolicy,
+    has_dispatched_history: bool,
+    was_dispatched: bool,
+    watchdog_ready: bool,
+) -> bool {
+    if !watchdog_ready {
+        return false;
+    }
+    match policy {
+        DeferComputePolicy::Always => true,
+        DeferComputePolicy::Never => false,
+        DeferComputePolicy::Auto => has_dispatched_history && !was_dispatched,
+    }
+}
+
+/// Whether a compute pipeline belongs in the blocking essential hold set.
+fn is_compute_essential(
+    policy: DeferComputePolicy,
+    has_dispatched_history: bool,
+    was_dispatched: bool,
+    watchdog_ready: bool,
+) -> bool {
+    !should_defer_compute(policy, has_dispatched_history, was_dispatched, watchdog_ready)
+}
+
+/// Companion history file beside `drawn-pipelines.txt` recording compute PSO
+/// keys that actually dispatched during gameplay.
+const DISPATCHED_COMPUTE_FILE: &str = "dispatched-compute.txt";
+
+#[derive(Default)]
+struct DispatchedComputeNoted {
+    seen: HashSet<String>,
+    fresh: Vec<String>,
+}
+
+static DISPATCHED_COMPUTE_NOTED: Mutex<Option<DispatchedComputeNoted>> = Mutex::new(None);
+static DISPATCHED_COMPUTE_DISK: Mutex<Option<(HashSet<String>, u64)>> = Mutex::new(None);
+
+fn parse_dispatched_compute(bytes: &[u8]) -> (HashSet<String>, usize) {
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let tail = &bytes[start..];
+    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
+    let whole = if partial { start } else { bytes.len() };
+    let mut keys = HashSet::new();
+    for line in bytes[..whole].split(|&b| b == b'\n') {
+        let Ok(s) = std::str::from_utf8(line) else { continue };
+        let key = s.trim();
+        if key.is_empty() || key.starts_with('#') {
+            continue;
+        }
+        keys.insert(key.to_owned());
+    }
+    (keys, whole)
+}
+
+fn dispatched_compute_keys() -> &'static HashSet<String> {
+    static DISPATCHED: OnceLock<HashSet<String>> = OnceLock::new();
+    DISPATCHED.get_or_init(|| {
+        let keys = super::blobs::dir()
+            .and_then(|dir| std::fs::read(dir.join(DISPATCHED_COMPUTE_FILE)).ok())
+            .map_or_else(HashSet::new, |bytes| parse_dispatched_compute(&bytes).0);
+        if !keys.is_empty() {
+            tracing::info!(
+                count = keys.len(),
+                "pipelines: loaded dispatched compute history (unvisited cached compute PSOs deferred)"
+            );
+        }
+        keys
+    })
+}
+
+fn has_dispatched_compute_history() -> bool {
+    !dispatched_compute_keys().is_empty()
+}
+
+fn dispatched_compute_before(key: &str) -> bool {
+    dispatched_compute_keys().contains(key)
+}
+
+fn note_dispatched_compute(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    note_dispatched_compute_in(&DISPATCHED_COMPUTE_NOTED, key);
+}
+
+fn note_dispatched_compute_in(noted: &Mutex<Option<DispatchedComputeNoted>>, key: &str) {
+    let mut guard = noted.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(DispatchedComputeNoted::default);
+    if state.seen.insert(key.to_owned()) {
+        state.fresh.push(key.to_owned());
+    }
+}
+
+/// Whether newly dispatched compute keys are waiting to be appended to
+/// `dispatched-compute.txt` (checked by `super::blobs::save_soon`).
+pub(super) fn waiting_dispatched_compute() -> bool {
+    DISPATCHED_COMPUTE_NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|n| !n.fresh.is_empty())
+}
+
+/// Appends newly dispatched compute PSO keys to `dispatched-compute.txt`.
+pub(super) fn save_dispatched_compute() -> Option<std::io::Result<usize>> {
+    let dir = super::blobs::dir()?;
+    let mut disk = DISPATCHED_COMPUTE_DISK.lock().unwrap_or_else(|e| e.into_inner());
+    save_dispatched_compute_to(dir, &mut disk, &DISPATCHED_COMPUTE_NOTED)
+}
+
+fn save_dispatched_compute_to(
+    dir: &std::path::Path,
+    disk: &mut Option<(HashSet<String>, u64)>,
+    noted: &Mutex<Option<DispatchedComputeNoted>>,
+) -> Option<std::io::Result<usize>> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let mut fresh = {
+        let mut guard = noted.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_mut()?;
+        std::mem::take(&mut state.fresh)
+    };
+    if fresh.is_empty() {
+        return None;
+    }
+    let path = dir.join(DISPATCHED_COMPUTE_FILE);
+    let result = (|| -> std::io::Result<usize> {
+        let (known, whole) = disk.get_or_insert_with(|| (HashSet::new(), 0));
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if file.metadata()?.len() != *whole {
+            let bytes = std::fs::read(&path)?;
+            let (parsed, parsed_whole) = parse_dispatched_compute(&bytes);
+            let mut end = parsed_whole as u64;
+            if parsed_whole != bytes.len() {
+                let repair = OpenOptions::new().write(true).open(&path)?;
+                if repair.metadata()?.len() != bytes.len() as u64 {
+                    return Err(std::io::Error::other(
+                        "dispatched compute history changed during recovery",
+                    ));
+                }
+                repair.set_len(end)?;
+            } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                file.write_all(b"\n")?;
+                end += 1;
+            }
+            *known = parsed;
+            *whole = end;
+        }
+        fresh.retain(|k| !known.contains(k));
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        let batch: String = fresh.iter().map(|k| format!("{k}\n")).collect();
+        file.write_all(batch.as_bytes())?;
+        *whole += batch.len() as u64;
+        let written = fresh.len();
+        known.extend(fresh.drain(..));
+        Ok(written)
+    })();
+    if result.is_err()
+        && !fresh.is_empty()
+        && let Some(state) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        state.fresh.extend(fresh);
+    }
+    Some(result)
+}
+
+/// Legacy escape hatch (`LARP_SMART_TIER1_REPS=1`, default OFF): when enabled,
+/// promotes one unvisited representative per unique graphics shader pair into
+/// the blocking `Smart` hold. Disabled by default so unvisited shader-pair
+/// permutations compile in idle `COLD_BG` and cold prewarm completes in <= 60s.
+fn parse_smart_tier1_reps(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn smart_tier1_reps_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_smart_tier1_reps(std::env::var("LARP_SMART_TIER1_REPS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines (LARP_SMART_TIER1_REPS=1): promoting unvisited shader-pair representatives to blocking Tier-1 hold"
+            );
+        }
+        on
+    })
+}
+
+/// Pure essential-gate predicate for `PrewarmMode::Smart` (unit-tested directly).
+/// Unvisited `NumRenderTargets == 0` depth-only permutations are intentionally
+/// NOT essential: visited depth-only pipelines are covered by `early_pipeline`,
+/// `drawn_ever`, and `quad_before`, while unvisited ones warm in `COLD_BG`.
+#[allow(clippy::too_many_arguments)]
+fn is_essential_for(
+    computes: bool,
+    compute_essential: bool,
+    is_quad_variant: bool,
+    asked: bool,
+    world: bool,
+    has_cull: bool,
+    drawn: bool,
+    early: bool,
+    quad_hist: bool,
+) -> bool {
+    (computes && compute_essential)
+        || is_quad_variant
+        || asked
+        || world
+        || has_cull
+        || drawn
+        || early
+        || quad_hist
+}
+
+/// Whether `p` belongs to the blocking essential prewarm set:
+/// 1. Essential compute pipelines (all on cold start; dispatched-history compute on warm start),
 /// 2. 100% of quad-mask variants,
 /// 3. 100% of historically drawn (unbounded for disk prewarm), bundled early, and quad-base gameplay pipelines,
-/// 4. 100% of depth-only / UAV-only (`NumRenderTargets == 0`) shadow casters,
-/// 5. Any pipeline already asked for, marked for world load, or containing a cull shader.
+/// 4. Any pipeline already asked for, marked for world load, or containing a cull shader.
+/// Unvisited `NumRenderTargets == 0` depth-only permutations are demoted to `COLD_BG`.
 fn is_essential(p: &Pending) -> bool {
-    p.computes()
-        || p.base.is_some()
-        || p.asked.load(Ordering::Relaxed) != u64::MAX
-        || p.world.load(Ordering::Relaxed)
-        || p.shaders.iter().any(|s| s.cull)
-        || p.graphics
-            .as_deref()
-            .is_some_and(|g| g.targets.NumRenderTargets == 0)
-        || drawn_ever(&p.key)
-        || early_pipeline(&p.key)
-        || quad_before(&p.key)
+    let computes = p.computes();
+    let compute_essential = if computes {
+        is_compute_essential(
+            defer_compute_policy(),
+            has_dispatched_compute_history(),
+            dispatched_compute_before(&p.key),
+            HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all(),
+        )
+    } else {
+        false
+    };
+    is_essential_for(
+        computes,
+        compute_essential,
+        p.base.is_some(),
+        p.asked.load(Ordering::Relaxed) != u64::MAX,
+        p.world.load(Ordering::Relaxed),
+        p.shaders.iter().any(|s| s.cull),
+        drawn_ever(&p.key),
+        early_pipeline(&p.key),
+        quad_before(&p.key),
+    )
 }
 
 /// Deterministic 64-bit FNV-1a signature over a pipeline's ordered
@@ -1293,26 +1571,74 @@ fn manifest_blob_on_disk(key: &str) -> bool {
         && super::manifest::expected(key).is_some_and(|name| super::blobs::on_disk(&name))
 }
 
+/// Tier-2 `COLD_BG` background blob-warming policy (`LARP_BG_PREWARM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BgPrewarmMode {
+    /// Disabled (`LARP_BG_PREWARM=0`/`off`/`false`/`no`).
+    Off,
+    /// Warm deferred blobs only during menus, pause, or loading screens
+    /// (`draws/frame < 250`), pausing automatically during active 3D gameplay
+    /// (`draws/frame >= 400`) so background shader compilation never steals
+    /// CPU/L3/PSO-lock time or causes 100 ms frame spikes (default).
+    IdleOnly,
+    /// Warm continuously even during active 3D gameplay (`LARP_BG_PREWARM=always`).
+    Always,
+}
+
+fn parse_bg_prewarm_mode(value: Option<&str>) -> BgPrewarmMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => BgPrewarmMode::Off,
+        Some("always" | "gameplay") => BgPrewarmMode::Always,
+        _ => BgPrewarmMode::IdleOnly,
+    }
+}
+
 /// `LARP_BG_PREWARM`: enables Tier-2 idle background disk-blob warming for
-/// non-Tier-1 graphics permutations in `PrewarmMode::Smart` (default ON; `0`/`off` disables).
+/// non-Tier-1 graphics permutations in `PrewarmMode::Smart` (default `IdleOnly`;
+/// `always` also warms during active 3D gameplay; `0`/`off` disables).
+#[cfg(test)]
 fn parse_bg_prewarm(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
+    parse_bg_prewarm_mode(value) != BgPrewarmMode::Off
+}
+
+fn bg_prewarm_mode() -> BgPrewarmMode {
+    static MODE: OnceLock<BgPrewarmMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_bg_prewarm_mode(std::env::var("LARP_BG_PREWARM").ok().as_deref());
+        match mode {
+            BgPrewarmMode::Off => {
+                tracing::info!("pipelines (LARP_BG_PREWARM=0): Tier-2 idle background blob warming disabled");
+            }
+            BgPrewarmMode::IdleOnly => {
+                tracing::info!("pipelines (LARP_BG_PREWARM=idle): Tier-2 background blob warming active in menus/loading, paused during active 3D gameplay");
+            }
+            BgPrewarmMode::Always => {
+                tracing::info!("pipelines (LARP_BG_PREWARM=always): Tier-2 background blob warming active continuously including 3D gameplay");
+            }
+        }
+        mode
     })
 }
 
 fn bg_prewarm_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_bg_prewarm(std::env::var("LARP_BG_PREWARM").ok().as_deref());
-        if !on {
-            tracing::info!("pipelines (LARP_BG_PREWARM=0): Tier-2 idle background blob warming disabled");
+    bg_prewarm_mode() != BgPrewarmMode::Off
+}
+
+/// True while the host is rendering active 3D gameplay (`>= 400` draws/frame),
+/// false in menus, pause screens, and loading screens (`< 250` draws/frame).
+static ACTIVE_3D_GAMEPLAY: AtomicBool = AtomicBool::new(false);
+
+/// Updates active-3D-gameplay detection from the host's 1-second draw-rate meter
+/// so `BgPrewarmMode::IdleOnly` pauses `COLD_BG` during 3D gameplay and resumes
+/// immediately on pause/menus/loading screens.
+pub(crate) fn note_frame_draws(draws_per_frame: f64) {
+    if draws_per_frame >= 400.0 {
+        ACTIVE_3D_GAMEPLAY.store(true, Ordering::Relaxed);
+    } else if draws_per_frame < 250.0 {
+        if ACTIVE_3D_GAMEPLAY.swap(false, Ordering::Relaxed) {
+            InWorldWork::Any.signal().notify_all();
         }
-        on
-    })
+    }
 }
 
 /// Maximum workers allowed to run Tier-2 `COLD_BG` disk warming simultaneously:
@@ -1734,7 +2060,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
-        if !p.computes() {
+        if p.computes() {
+            // The next start keeps dispatched compute pipelines resident ([`dispatched_compute_before`]).
+            note_dispatched_compute(&p.key);
+        } else {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
         }
@@ -2417,19 +2746,21 @@ fn queue(p: &Arc<Pending>) {
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         let base_essential = is_essential(p);
         if prewarm_mode() == PrewarmMode::Smart {
+            let tier1_reps = smart_tier1_reps_enabled();
             if base_essential {
-                if !p.computes() && p.base.is_none() {
+                if tier1_reps && !p.computes() && p.base.is_none() {
                     note_shader_pair(shader_pair_sig(&p.shaders));
                 }
                 start(p, QUEUED, true);
                 return;
             }
-            let sig = shader_pair_sig(&p.shaders);
             if manifest_blob_on_disk(&p.key) {
-                note_shader_pair(sig);
+                if tier1_reps && !p.computes() {
+                    note_shader_pair(shader_pair_sig(&p.shaders));
+                }
                 return;
             }
-            if claim_shader_pair(sig) {
+            if tier1_reps && !p.computes() && claim_shader_pair(shader_pair_sig(&p.shaders)) {
                 SMART_TIER1_REPS.fetch_add(1, Ordering::Relaxed);
                 start(p, QUEUED, true);
             } else {
@@ -2639,24 +2970,31 @@ fn listed() {
             p
         }));
         if smart && !smart_candidates.is_empty() {
-            // Manifest-deterministic Tier-1 pre-pass: mark every shader pair
-            // whose representative blob is already on disk BEFORE picking any
-            // uncovered representative, so Launch #2+ never compiles a second
-            // permutation for an already-warmed shader pair.
-            let mut on_disk_flags = Vec::with_capacity(smart_candidates.len());
-            {
-                let mut pairs = PREWARMED_SHADER_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
-                for p in &smart_candidates {
-                    let present = manifest_blob_on_disk(&p.key);
-                    if present {
-                        pairs.insert(shader_pair_sig(&p.shaders));
+            if smart_tier1_reps_enabled() {
+                // Legacy opt-in (`LARP_SMART_TIER1_REPS=1`) manifest-deterministic
+                // Tier-1 pre-pass: mark every shader pair whose representative
+                // blob is already on disk BEFORE picking any uncovered representative.
+                let mut on_disk_flags = Vec::with_capacity(smart_candidates.len());
+                {
+                    let mut pairs = PREWARMED_SHADER_PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+                    for p in &smart_candidates {
+                        let present = manifest_blob_on_disk(&p.key);
+                        if present && !p.computes() {
+                            pairs.insert(shader_pair_sig(&p.shaders));
+                        }
+                        on_disk_flags.push(present);
                     }
-                    on_disk_flags.push(present);
                 }
-            }
-            for (p, present) in smart_candidates.into_iter().zip(on_disk_flags) {
-                if !present {
-                    queue(&p);
+                for (p, present) in smart_candidates.into_iter().zip(on_disk_flags) {
+                    if !present {
+                        queue(&p);
+                    }
+                }
+            } else {
+                for p in smart_candidates {
+                    if !manifest_blob_on_disk(&p.key) {
+                        queue(&p);
+                    }
                 }
             }
         }
@@ -3468,11 +3806,14 @@ fn next(worker: usize, hold_role: Option<(usize, usize)>) -> Option<(Arc<Pending
                     return Some(item);
                 }
                 if can_cold_bg && !queue.cold_bg.is_empty() {
+                    let paused_for_3d = bg_prewarm_mode() == BgPrewarmMode::IdleOnly
+                        && ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed);
                     let fast_pause = !bg_cold_live_gameplay_ready(
                         bulk_compiling(),
                         PHASES_HOOKED.load(Ordering::Relaxed),
                         PHASES_DONE.load(Ordering::Relaxed),
-                    ) || IN_WAIT.load(Ordering::Relaxed) > 0
+                    ) || paused_for_3d
+                        || IN_WAIT.load(Ordering::Relaxed) > 0
                         || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
                         || super::blobs::queued_writes() >= BG_COLD_MAX_QUEUED_BLOBS;
                     if fast_pause {
@@ -3566,17 +3907,34 @@ fn worker_count() -> (usize, usize) {
         None => (default, hold_workers_for(logical, ram_gib)),
     };
     if asked.is_none() && amd_host() {
+        let guard_active = super::host::compiler_guard::active();
+        let hold_cap = amd_hold_worker_cap(logical, ram_gib, guard_active);
         workers = workers.min(8);
-        while_held = while_held.min(8);
+        while_held = while_held.min(hold_cap);
         tracing::info!(
             workers,
             while_held,
+            hold_cap,
+            guard_active,
             logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+            ram_gib = ?ram_gib,
+            "host pipeline workers: AMD steady capped at 8, blocking-hold capped at {hold_cap} (amdxc64 safety; LARP_PRELOAD_THREADS wins)"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Safe blocking-hold worker cap on AMD: `8` by default, scaling up to
+/// `(logical * 3 / 4).clamp(8, 12)` (still capped at `12` to keep `amdxc64`
+/// memory safe) when the narrow C SEH `compiler_guard` is active on systems
+/// with `>= 24 GiB` RAM and `>= 12` logical cores.
+fn amd_hold_worker_cap(logical: usize, ram_gib: Option<u64>, compiler_guard_active: bool) -> usize {
+    if compiler_guard_active && ram_gib.is_some_and(|gb| gb >= 24) && logical >= 12 {
+        (logical * 3 / 4).clamp(8, 12)
+    } else {
+        8
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -6170,6 +6528,25 @@ mod tests {
         assert!(parse_bg_prewarm(None));
         assert!(!parse_bg_prewarm(Some("0")));
         assert!(!parse_bg_prewarm(Some("off")));
+        assert_eq!(parse_bg_prewarm_mode(None), BgPrewarmMode::IdleOnly);
+        assert_eq!(parse_bg_prewarm_mode(Some("1")), BgPrewarmMode::IdleOnly);
+        assert_eq!(parse_bg_prewarm_mode(Some("idle")), BgPrewarmMode::IdleOnly);
+        assert_eq!(parse_bg_prewarm_mode(Some("always")), BgPrewarmMode::Always);
+        assert_eq!(parse_bg_prewarm_mode(Some("gameplay")), BgPrewarmMode::Always);
+        assert_eq!(parse_bg_prewarm_mode(Some("0")), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("off")), BgPrewarmMode::Off);
+        // Active-3D-gameplay hysteresis: pauses >= 400 draws/frame, holds in [250, 400), resumes < 250.
+        ACTIVE_3D_GAMEPLAY.store(false, Ordering::Relaxed);
+        note_frame_draws(12.0);
+        assert!(!ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
+        note_frame_draws(320.0);
+        assert!(!ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
+        note_frame_draws(450.0);
+        assert!(ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
+        note_frame_draws(320.0);
+        assert!(ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
+        note_frame_draws(100.0);
+        assert!(!ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
         assert!(!bg_cold_live_gameplay_ready(true, true, false));
         assert!(!bg_cold_live_gameplay_ready(false, true, false));
         assert!(bg_cold_live_gameplay_ready(false, true, true));
@@ -6539,5 +6916,131 @@ mod leave_out_tests {
         assert_eq!(pc.last_used_frame.load(Ordering::SeqCst), 200);
         assert!(pc.finish_made(Some(mock_host_pipeline("C", &drops_c)), 180, true));
         assert_eq!(pc.last_used_frame.load(Ordering::SeqCst), 200);
+    }
+
+    #[test]
+    fn tightened_smart_prewarm_demotes_tier1_reps_depth_only_and_unvisited_warm_compute() {
+        use super::{
+            DISPATCHED_COMPUTE_FILE, DeferComputePolicy, DispatchedComputeNoted, amd_hold_worker_cap,
+            is_compute_essential, is_essential_for, note_dispatched_compute_in,
+            parse_defer_compute_policy, parse_dispatched_compute, parse_smart_tier1_reps,
+            save_dispatched_compute_to, should_defer_compute,
+        };
+        use std::sync::Mutex;
+
+        // 1. Legacy SMART_TIER1_REPS defaults OFF, opt-in via LARP_SMART_TIER1_REPS=1.
+        assert!(!parse_smart_tier1_reps(None));
+        assert!(!parse_smart_tier1_reps(Some("")));
+        assert!(!parse_smart_tier1_reps(Some("0")));
+        assert!(!parse_smart_tier1_reps(Some("off")));
+        assert!(parse_smart_tier1_reps(Some("1")));
+        assert!(parse_smart_tier1_reps(Some(" ON ")));
+        assert!(parse_smart_tier1_reps(Some("true")));
+        assert!(parse_smart_tier1_reps(Some("yes")));
+
+        // 2. Unvisited graphics (including NumRenderTargets == 0 depth-only) are NOT essential;
+        //    early, drawn, quad, asked, world, and cull pipelines remain essential.
+        assert!(!is_essential_for(false, false, false, false, false, false, false, false, false));
+        assert!(is_essential_for(false, false, true, false, false, false, false, false, false));
+        assert!(is_essential_for(false, false, false, true, false, false, false, false, false));
+        assert!(is_essential_for(false, false, false, false, true, false, false, false, false));
+        assert!(is_essential_for(false, false, false, false, false, true, false, false, false));
+        assert!(is_essential_for(false, false, false, false, false, false, true, false, false));
+        assert!(is_essential_for(false, false, false, false, false, false, false, true, false));
+        assert!(is_essential_for(false, false, false, false, false, false, false, false, true));
+
+        // Unvisited depth-only graphics Pending (NumRenderTargets == 0) is demoted to non-essential.
+        let mut depth_only = super::GraphicsState::default();
+        depth_only.targets.NumRenderTargets = 0;
+        let depth_pending = super::Pending::new(
+            vec![std::sync::Arc::new(super::Shader {
+                stage: "vertex",
+                hash: "deadbeef00000001".to_owned(),
+                cull: false,
+                container: Default::default(),
+                translated: std::sync::OnceLock::new(),
+                unreplaced: std::sync::OnceLock::new(),
+                quad: std::sync::OnceLock::new(),
+                mesh_depth: std::sync::OnceLock::new(),
+            })],
+            Some(std::sync::Arc::new(depth_only)),
+        );
+        assert!(
+            !super::is_essential(&depth_pending),
+            "unvisited NumRenderTargets == 0 depth-only pipeline must not block startup hold"
+        );
+
+        // 3. Cached compute deferral policy (`Auto` / `Always` / `Never`).
+        assert_eq!(parse_defer_compute_policy(None), DeferComputePolicy::Auto);
+        assert_eq!(parse_defer_compute_policy(Some("")), DeferComputePolicy::Auto);
+        assert_eq!(parse_defer_compute_policy(Some("auto")), DeferComputePolicy::Auto);
+        assert_eq!(parse_defer_compute_policy(Some("1")), DeferComputePolicy::Always);
+        assert_eq!(parse_defer_compute_policy(Some("true")), DeferComputePolicy::Always);
+        assert_eq!(parse_defer_compute_policy(Some("0")), DeferComputePolicy::Never);
+        assert_eq!(parse_defer_compute_policy(Some("off")), DeferComputePolicy::Never);
+
+        // Without watchdog + waits_for_all, compute is NEVER deferred.
+        for policy in [DeferComputePolicy::Auto, DeferComputePolicy::Always, DeferComputePolicy::Never] {
+            for has_hist in [false, true] {
+                for was_disp in [false, true] {
+                    assert!(!should_defer_compute(policy, has_hist, was_disp, false));
+                    assert!(is_compute_essential(policy, has_hist, was_disp, false));
+                }
+            }
+        }
+        // Cold run (no dispatched-compute.txt history): Auto keeps all compute essential & resident.
+        assert!(!should_defer_compute(DeferComputePolicy::Auto, false, false, true));
+        assert!(is_compute_essential(DeferComputePolicy::Auto, false, false, true));
+        // Warm run (history exists): Auto keeps dispatched compute resident, defers unvisited.
+        assert!(!should_defer_compute(DeferComputePolicy::Auto, true, true, true));
+        assert!(is_compute_essential(DeferComputePolicy::Auto, true, true, true));
+        assert!(should_defer_compute(DeferComputePolicy::Auto, true, false, true));
+        assert!(!is_compute_essential(DeferComputePolicy::Auto, true, false, true));
+        // Explicit Always / Never overrides.
+        assert!(should_defer_compute(DeferComputePolicy::Always, false, false, true));
+        assert!(!should_defer_compute(DeferComputePolicy::Never, true, false, true));
+
+        // 4. `dispatched-compute.txt` persistence, dedup, and torn-tail recovery.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-dispatched-cs-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let k1 = "11111111111111111111111111111111";
+        let k2 = "22222222222222222222222222222222";
+        let k3 = "33333333333333333333333333333333";
+        // Seed a file with one valid key and one torn partial key tail.
+        std::fs::write(dir.join(DISPATCHED_COMPUTE_FILE), format!("{k1}\nabcd1234")).unwrap();
+        let noted: Mutex<Option<DispatchedComputeNoted>> = Mutex::new(None);
+        let mut disk = None;
+        note_dispatched_compute_in(&noted, k1);
+        note_dispatched_compute_in(&noted, k2);
+        note_dispatched_compute_in(&noted, k2); // deduped
+        let written = save_dispatched_compute_to(&dir, &mut disk, &noted).unwrap().unwrap();
+        assert_eq!(written, 1, "k1 was already on disk, only k2 should be appended");
+        // No pending keys left.
+        assert!(save_dispatched_compute_to(&dir, &mut disk, &noted).is_none());
+        // Append k3 and verify torn tail was repaired and all 3 keys parse cleanly.
+        note_dispatched_compute_in(&noted, k3);
+        let written2 = save_dispatched_compute_to(&dir, &mut disk, &noted).unwrap().unwrap();
+        assert_eq!(written2, 1);
+        let raw = std::fs::read(dir.join(DISPATCHED_COMPUTE_FILE)).unwrap();
+        let (parsed, whole) = parse_dispatched_compute(&raw);
+        assert_eq!(whole, raw.len());
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains(k1) && parsed.contains(k2) && parsed.contains(k3));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // 5. Safe AMD blocking-hold worker cap scaling.
+        assert_eq!(amd_hold_worker_cap(16, Some(31), false), 8, "guard off stays at 8");
+        assert_eq!(amd_hold_worker_cap(16, Some(15), true), 8, "< 24 GiB RAM stays at 8");
+        assert_eq!(amd_hold_worker_cap(16, Some(23), true), 8, "23 GiB reported stays at 8");
+        assert_eq!(amd_hold_worker_cap(16, None, true), 8, "unknown RAM stays at 8");
+        assert_eq!(amd_hold_worker_cap(8, Some(31), true), 8, "< 12 logical cores stays at 8");
+        assert_eq!(amd_hold_worker_cap(12, Some(24), true), 9, "12T + >=24 GiB -> 9");
+        assert_eq!(amd_hold_worker_cap(12, Some(31), true), 9, "12T + 32 GiB -> 9");
+        assert_eq!(amd_hold_worker_cap(16, Some(31), true), 12, "16T + 32 GiB -> 12");
+        assert_eq!(amd_hold_worker_cap(32, Some(63), true), 12, "32T + 64 GiB capped safely at 12");
     }
 }

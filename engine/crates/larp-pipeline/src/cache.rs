@@ -13,11 +13,21 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter.id(), converter.version(), input)
+    }
+
+    pub fn from_parts(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::from_parts_slices(id, version, &[input])
+    }
+
+    pub fn from_parts_slices(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        h.update(&version.to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -60,6 +70,29 @@ impl Cache {
         Ok(self.convert_miss(converter, input, &path)?.0)
     }
 
+    /// Reads a cached entry in a single syscall, returning `None` if absent,
+    /// unreadable, or zero-length (torn).
+    pub fn read_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(path).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    }
+
+    /// Atomically writes `output` to `path` via a unique temporary file and
+    /// rename. When `replace` is `false`, returns `Ok(())` immediately if a
+    /// non-empty file already exists at `path` (or was published concurrently).
+    pub fn write_atomic(&self, path: &Path, output: &[u8], replace: bool) -> Result<()> {
+        let flight = Flight::new(path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if !replace && is_usable(path) {
+            return Ok(());
+        }
+        if is_empty_file(path) {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = write_atomic_unlocked(path, output, replace)?;
+        Ok(())
+    }
+
     /// Returns the cached output path and bytes for `input`, converting it
     /// first if needed without re-reading the newly written file on a miss.
     pub fn get_or_convert_bytes(
@@ -70,12 +103,9 @@ impl Cache {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        let found = is_usable(&path);
+        let hit = self.read_bytes(&path);
         drop(looking);
-        if found
-            && let Ok(bytes) = std::fs::read(&path)
-            && !bytes.is_empty()
-        {
+        if let Some(bytes) = hit {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok((path, bytes));
         }
@@ -112,55 +142,69 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        let _zone = larp_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        ensure_dir(dir)?;
-        // Write-then-rename so readers never see partial output. A stale
-        // `.tmp-*` leftover from a previously crashed process must not
-        // poison the conversion: retry with a fresh name on AlreadyExists.
-        // If a cached parent directory was removed externally, recreate it
-        // once before failing.
-        let mut recreated = false;
-        let tmp;
-        let mut file = loop {
-            let candidate = tempfile_in(dir);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    tmp = candidate;
-                    break file;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !recreated => {
-                    recreated = true;
-                    forget_dir(dir);
-                    ensure_dir(dir)?;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
-        // Avoid per-file FlushFileBuffers (`sync_all`): on a cold start writing
-        // ~19,000 shaders that serializes NVMe queues for tens of seconds.
-        // Atomic write-then-rename prevents partial reads, and corrupted or
-        // empty entries on a sudden power loss are self-healed on next read.
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            // A concurrent process may have published the same key while we
-            // converted. If the destination now exists, treat it as a hit.
-            if is_usable(path) {
-                return Ok((path.to_path_buf(), None));
-            }
+        let published_by_us = write_atomic_unlocked(path, &output, false)?;
+        if published_by_us {
+            Ok((path.to_path_buf(), Some(output)))
+        } else {
+            Ok((path.to_path_buf(), None))
         }
-        published?;
-        Ok((path.to_path_buf(), Some(output)))
     }
+}
+
+/// Writes `output` to a unique temporary file beside `path` and atomically
+/// renames it into place. Returns `Ok(true)` if this call published `output`,
+/// or `Ok(false)` if a concurrent process published a usable file when
+/// `replace` is `false`.
+fn write_atomic_unlocked(path: &Path, output: &[u8], replace: bool) -> Result<bool> {
+    let _zone = larp_tracy::zone!("cache: write");
+    let dir = path.parent().expect("hashed path has a parent");
+    ensure_dir(dir)?;
+    // Write-then-rename so readers never see partial output. A stale
+    // `.tmp-*` leftover from a previously crashed process must not
+    // poison the conversion: retry with a fresh name on AlreadyExists.
+    // If a cached parent directory was removed externally, recreate it
+    // once before failing.
+    let mut recreated = false;
+    let tmp;
+    let mut file = loop {
+        let candidate = tempfile_in(dir);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp = candidate;
+                break file;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !recreated => {
+                recreated = true;
+                forget_dir(dir);
+                ensure_dir(dir)?;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    // Avoid per-file FlushFileBuffers (`sync_all`): on a cold start writing
+    // ~19,000 shaders that serializes NVMe queues for tens of seconds.
+    // Atomic write-then-rename prevents partial reads, and corrupted or
+    // empty entries on a sudden power loss are self-healed on next read.
+    let written = file.write_all(output);
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(&tmp, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        // A concurrent process may have published the same key while we
+        // converted. If the destination now exists and we are not replacing a
+        // corrupt entry, treat it as a hit.
+        if !replace && is_usable(path) {
+            return Ok(false);
+        }
+    }
+    published?;
+    Ok(true)
 }
 
 /// Whether `path` holds usable cache output: an existing non-empty file.
@@ -475,5 +519,31 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(bytes, b"dir-recovery");
         assert_eq!(std::fs::read(&second).unwrap(), b"dir-recovery");
+    }
+
+    #[test]
+    fn key_from_parts_slices_matches_converter_key_and_write_atomic_replaces() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let combined = b"hello-world-slices";
+        let k1 = CacheKey::new(&converter, combined);
+        let k2 = CacheKey::from_parts("test.cache", 1, combined);
+        let k3 = CacheKey::from_parts_slices("test.cache", 1, &[b"hello-", b"world-", b"slices"]);
+        assert_eq!(k1, k2);
+        assert_eq!(k1, k3);
+
+        let path = cache.path_for(&k3);
+        assert_eq!(cache.read_bytes(&path), None);
+        cache.write_atomic(&path, b"first-payload", false).unwrap();
+        assert_eq!(cache.read_bytes(&path).as_deref(), Some(b"first-payload".as_slice()));
+
+        // Without `replace`, existing usable entry is preserved.
+        cache.write_atomic(&path, b"ignored-payload", false).unwrap();
+        assert_eq!(cache.read_bytes(&path).as_deref(), Some(b"first-payload".as_slice()));
+
+        // With `replace = true`, corrupt/stale entry is atomically overwritten.
+        cache.write_atomic(&path, b"repaired-payload", true).unwrap();
+        assert_eq!(cache.read_bytes(&path).as_deref(), Some(b"repaired-payload".as_slice()));
     }
 }

@@ -3034,11 +3034,14 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 enum FastTraceMode {
     Off,
     /// `PREFER_FAST_TRACE` on TLAS (`top`) only (default, per VODKA v0.5.0 `#66`
-    /// to avoid static BLAS size inflation, copy refusals, and indoor RT shadow holes).
+    /// to avoid static BLAS size inflation, `C_LARGER` / `C_SCRATCH_SHORT`
+    /// refusals, and indoor RT shadow holes).
     TlasOnly,
-    /// `PREFER_FAST_TRACE` on static BLAS only (leave TLAS flags untouched).
+    /// `PREFER_FAST_TRACE` on static BLAS only (`LARP_RT_FAST_TRACE=blas`).
     BlasOnly,
-    /// `PREFER_FAST_TRACE` on both TLAS and static BLAS.
+    /// `PREFER_FAST_TRACE` on both TLAS and static non-`ALLOW_UPDATE` BLASes
+    /// (opt-in via `LARP_RT_FAST_TRACE=all`; dynamic `ALLOW_UPDATE` BLASes stay
+    /// on `PREFER_FAST_BUILD`).
     All,
 }
 
@@ -3047,15 +3050,15 @@ fn parse_fast_trace_mode(value: Option<&str>) -> FastTraceMode {
         Some("0" | "off" | "false" | "no") => FastTraceMode::Off,
         Some("all") => FastTraceMode::All,
         Some("blas") => FastTraceMode::BlasOnly,
-        Some("" | "1" | "tlas" | "on") | None => FastTraceMode::TlasOnly,
+        Some("" | "1" | "on" | "tlas") | None => FastTraceMode::TlasOnly,
         _ => FastTraceMode::TlasOnly,
     }
 }
 
 /// Keep the traversal preference consistent between sizing, builds and updates.
-/// Default promotes TLAS (`top`) only (`LARP_RT_FAST_TRACE`: `""`/`1`/`tlas`/`on`
-/// -> `TlasOnly`, `all` -> TLAS and static BLAS, `blas` -> static BLAS only,
-/// `0`/`off`/`false`/`no` -> disabled).
+/// Default promotes TLAS (`top`) only (`LARP_RT_FAST_TRACE`: `""`/`1`/`on`/`tlas`
+/// -> `TlasOnly`, `all` -> TLAS + static non-`ALLOW_UPDATE` BLASes, `blas` ->
+/// static BLAS only, `0`/`off`/`false`/`no` -> disabled).
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     static MODE: OnceLock<FastTraceMode> = OnceLock::new();
     let mode = *MODE.get_or_init(|| {
@@ -3093,6 +3096,36 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
     flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
 }
 
+/// Pre-build UAV barrier plan for `record_jobs` before executing
+/// `BuildRaytracingAccelerationStructure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreBuildUavBarrier {
+    /// A preparation pass (`passes`) already ordered prior title work.
+    None,
+    /// Emit targeted UAV barriers on `dest_resources` only (empty TLAS-only
+    /// batch using layer scratch: orders destination TLAS WAR/WAW without a
+    /// full-pipeline global UAV barrier).
+    DestOnly,
+    /// Emit a global UAV barrier (BLAS reads untracked title geometry buffers
+    /// and/or a build binds the title's transient scratch buffer).
+    Global,
+}
+
+#[inline]
+fn pre_build_uav_barrier_plan(
+    passes: bool,
+    has_blas: bool,
+    has_title_scratch: bool,
+) -> PreBuildUavBarrier {
+    if passes {
+        PreBuildUavBarrier::None
+    } else if has_blas || has_title_scratch {
+        PreBuildUavBarrier::Global
+    } else {
+        PreBuildUavBarrier::DestOnly
+    }
+}
+
 #[cfg(test)]
 mod fast_trace_and_compaction_tests {
     use super::{
@@ -3100,7 +3133,8 @@ mod fast_trace_and_compaction_tests {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, FastTraceMode,
-        apply_fast_trace_flags, compactable_after_build, parse_fast_trace_mode,
+        PreBuildUavBarrier, apply_fast_trace_flags, compactable_after_build, parse_fast_trace_mode,
+        pre_build_uav_barrier_plan,
     };
 
     #[test]
@@ -3110,8 +3144,8 @@ mod fast_trace_and_compaction_tests {
         let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
         let allow_compact = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
-        // Default / TLAS-only parsing.
-        for v in [None, Some(""), Some("1"), Some("tlas"), Some(" TLAS "), Some("on"), Some("unknown")] {
+        // Default (`TlasOnly`) promotes TLAS only, avoiding `#66` static BLAS inflation/refusals.
+        for v in [None, Some(""), Some("1"), Some("on"), Some("tlas"), Some(" TLAS "), Some("unknown")] {
             assert_eq!(parse_fast_trace_mode(v), FastTraceMode::TlasOnly, "{v:?}");
         }
         assert_eq!(parse_fast_trace_mode(Some("all")), FastTraceMode::All);
@@ -3127,7 +3161,7 @@ mod fast_trace_and_compaction_tests {
         assert_eq!(apply_fast_trace_flags(FastTraceMode::TlasOnly, false, fast_build | allow_compact), fast_build | allow_compact);
         assert_eq!(apply_fast_trace_flags(FastTraceMode::TlasOnly, false, fast_build | allow_update), fast_build | allow_update);
 
-        // All: promotes TLAS and static BLAS, leaves dynamic BLAS unchanged.
+        // All: promotes TLAS and static BLAS, leaves dynamic ALLOW_UPDATE BLAS on PREFER_FAST_BUILD.
         assert_eq!(apply_fast_trace_flags(FastTraceMode::All, true, fast_build | allow_update), fast_trace | allow_update);
         assert_eq!(apply_fast_trace_flags(FastTraceMode::All, false, fast_build | allow_compact), fast_trace | allow_compact);
         assert_eq!(apply_fast_trace_flags(FastTraceMode::All, false, fast_build | allow_update), fast_build | allow_update);
@@ -3140,6 +3174,19 @@ mod fast_trace_and_compaction_tests {
         // Off: untouched.
         assert_eq!(apply_fast_trace_flags(FastTraceMode::Off, true, fast_build), fast_build);
         assert_eq!(apply_fast_trace_flags(FastTraceMode::Off, false, fast_build), fast_build);
+    }
+
+    #[test]
+    fn pre_build_uav_barrier_scopes_empty_tlas_and_preserves_title_scratch_and_blas() {
+        // Prior decode/instance pass already emitted a global UAV barrier.
+        assert_eq!(pre_build_uav_barrier_plan(true, true, true), PreBuildUavBarrier::None);
+        assert_eq!(pre_build_uav_barrier_plan(true, false, false), PreBuildUavBarrier::None);
+        // Empty TLAS-only batch on layer scratch: targeted dest TLAS UAV barriers only.
+        assert_eq!(pre_build_uav_barrier_plan(false, false, false), PreBuildUavBarrier::DestOnly);
+        // Title scratch or BLAS present without prior pass: must emit global UAV barrier.
+        assert_eq!(pre_build_uav_barrier_plan(false, false, true), PreBuildUavBarrier::Global);
+        assert_eq!(pre_build_uav_barrier_plan(false, true, false), PreBuildUavBarrier::Global);
+        assert_eq!(pre_build_uav_barrier_plan(false, true, true), PreBuildUavBarrier::Global);
     }
 
     #[test]
@@ -4060,13 +4107,22 @@ fn record_jobs(
     // Whether any build's scratch is the title's (its resource is not known
     // here, so barriers that must order scratch reuse stay global).
     let has_title_scratch = scratch_at.iter().any(|(at, _, _)| at.is_ok());
+    // Whether any BLAS build actually runs in `descs` (reads title geometry
+    // buffers whose prior skinning/compute UAV writes are untracked here).
+    let has_blas = descs.iter().any(|(_, k, _)| !jobs[*k].top);
     // If a preparation pass started this batch, it already ordered prior
-    // title work via a global UAV barrier. Otherwise we need a global UAV
-    // barrier here because builds read title geometry buffers and may use the
-    // title's scratch buffer, neither of whose resources are known here.
+    // title work via a global UAV barrier. Otherwise:
+    // - If any BLAS builds run (reading untracked title geometry buffers) or
+    //   any build uses the title's transient scratch, emit a global UAV barrier.
+    // - For an empty TLAS-only batch on layer scratch, emit targeted UAV
+    //   barriers on `dest_resources` to order destination TLAS WAR/WAW safely.
     let mut before = Vec::new();
-    if !passes {
-        before.push(uav_barrier());
+    match pre_build_uav_barrier_plan(passes, has_blas, has_title_scratch) {
+        PreBuildUavBarrier::None => {}
+        PreBuildUavBarrier::Global => before.push(uav_barrier()),
+        PreBuildUavBarrier::DestOnly => {
+            before.extend(dest_resources.iter().map(uav_barrier_for));
+        }
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));

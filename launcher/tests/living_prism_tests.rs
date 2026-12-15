@@ -5969,7 +5969,8 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
     let rx9070_bal = recommend(&rx9070xt, Preset::Balanced, &absent);
     assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "upscaler"), Some("fsr"));
     assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "upscaler_mode"), Some("ultra quality"));
-    assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "antilag2"), Some("on"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "antilag2"), Some("off"));
     assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "global_illumination_quality"), Some("high"));
     assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "lighting_quality"), Some("high"));
     assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "reflection_quality"), Some("high"));
@@ -5991,7 +5992,8 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
         let rec = recommend(&rx7900xtx, preset, &absent);
         assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"));
         assert_eq!(find_ini(&rec.settings_ini, "picture", "upscaler"), Some("fsr"));
-        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("on"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "frame_generation"), Some("off"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
@@ -6013,7 +6015,8 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
         assert_eq!(rec.console_profile, ConsoleProfile::SeriesX);
         assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"));
         assert_eq!(find_ini(&rec.settings_ini, "picture", "upscaler"), Some("fsr"));
-        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("on"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "frame_generation"), Some("off"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
@@ -6038,7 +6041,8 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
         assert_eq!(rec.console_profile, ConsoleProfile::SeriesS, "{name} must stay Series S");
         assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"), "{name} sync_interval=1");
         assert_eq!(find_ini(&rec.settings_ini, "picture", "upscaler"), Some("fsr"));
-        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("on"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "frame_generation"), Some("off"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));

@@ -9319,10 +9319,17 @@ impl Module {
     /// Rewrites linear 176-byte interval scan loops (`[start, start + len)`
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
-        // Dual-wave AMD RDNA GPUs can enter `host_uses_wave32()` (via `with_forced_wave32`
-        // retry or `LARP_HOST_WAVE=32`) even when `self.wave_size` is `None` or `Some(64)`,
-        // allowing `amdxc64.dll` to execute an untagged 32-lane ballot scan at Wave64.
-        if !crate::emit::lower::host_uses_wave32() || crate::emit::lower::host_is_amd() {
+        // Cooperative 32-lane ballot scan assumes 32 active lanes per wave (`iter_k += 32`,
+        // `extract(ballot, 0)`). Active strictly on NVIDIA Wave32 hosts (`host_nvidia() &&
+        // host_uses_wave32() && self.wave_size != Some(64)`) with full 32-lane thread
+        // groups (`!self.partial_wave32_group`). Dual-wave AMD (including RDNA 4) and
+        // Intel Arc / WARP stay skipped to prevent `amdxc64` 0x887A0006 hangs and SIMD16
+        // record skipping.
+        let guaranteed_wave32 = !self.partial_wave32_group
+            && crate::emit::lower::host_nvidia()
+            && crate::emit::lower::host_uses_wave32()
+            && self.wave_size != Some(64);
+        if !guaranteed_wave32 {
             return false;
         }
         if self.blocks.len() < 5
@@ -13984,13 +13991,15 @@ mod pr3145_tests {
     fn wave32_cooperative_interval_scan_rewrites_176b_lookup() {
         let prev_wave32 = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
         let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(false));
+        let prev_nv = crate::emit::lower::TEST_HOST_NVIDIA.replace(Some(true));
         let mut m = build_176b_interval_scan_module();
         m.optimise(ALL);
+        crate::emit::lower::TEST_HOST_NVIDIA.set(prev_nv);
         crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
         crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave32);
         assert!(
             m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
-            "expected cooperative interval scan rewrite to introduce waveActiveBallot"
+            "expected cooperative interval scan rewrite to introduce waveActiveBallot on NVIDIA Wave32"
         );
     }
 
@@ -14013,21 +14022,63 @@ mod pr3145_tests {
     }
 
     #[test]
-    fn interval_scan_rewrite_is_skipped_on_amd_even_when_wave32() {
+    fn interval_scan_rewrite_is_skipped_on_amd_without_explicit_wave32_and_unlocked_with_wave32() {
         let prev_wave32 = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
         let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
         assert!(crate::emit::lower::host_uses_wave32());
         assert!(crate::emit::lower::host_is_amd());
+
+        // Untagged (`wave_size == None`) on AMD must stay skipped even if host_uses_wave32() is true.
         let mut m = build_176b_interval_scan_module();
         let rewrote = m.rewrite_interval_scan_loops();
         m.optimise(ALL);
-        crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
-        crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave32);
         assert!(!rewrote, "rewrite_interval_scan_loops must skip AMD hosts without guaranteed WaveSize(32)");
         assert!(
             !m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
             "AMD host must not receive untagged wave32 cooperative ballot scan rewrite"
         );
+
+        // Explicit WaveSize(64) on AMD must also stay skipped.
+        crate::emit::lower::TEST_HOST_WAVE32.set(Some(false));
+        let mut m64 = build_176b_interval_scan_module();
+        m64.set_wave_size(Some(64));
+        assert!(!m64.rewrite_interval_scan_loops());
+
+        // Explicit WaveSize(32) on AMD stays skipped to keep amdxc64 free of 0x887A0006 hangs.
+        let mut m32 = build_176b_interval_scan_module();
+        m32.set_wave_size(Some(32));
+        assert!(
+            !m32.rewrite_interval_scan_loops(),
+            "rewrite_interval_scan_loops must stay NVIDIA-only and skip AMD even with WaveSize(32)"
+        );
+
+        // Partial thread group (< 32 or non-multiple of 32) must stay skipped even on NVIDIA Wave32.
+        let prev_nv_partial = crate::emit::lower::TEST_HOST_NVIDIA.replace(Some(true));
+        crate::emit::lower::TEST_HOST_AMD.set(Some(false));
+        crate::emit::lower::TEST_HOST_WAVE32.set(Some(true));
+        let mut m_partial = build_176b_interval_scan_module();
+        m_partial.set_wave_size(Some(32));
+        m_partial.set_partial_wave32_group(true);
+        assert!(
+            !m_partial.rewrite_interval_scan_loops(),
+            "partial thread groups must not use 32-lane stride cooperative scan"
+        );
+        crate::emit::lower::TEST_HOST_NVIDIA.set(prev_nv_partial);
+
+        // Intel Arc / WARP (`host_uses_wave32=true`, `host_amd=false`, `host_nvidia=false`):
+        // untagged shaders may run at SIMD16/SIMD8/SIMD4 and MUST stay skipped.
+        let prev_nv = crate::emit::lower::TEST_HOST_NVIDIA.replace(Some(false));
+        crate::emit::lower::TEST_HOST_AMD.set(Some(false));
+        crate::emit::lower::TEST_HOST_WAVE32.set(Some(true));
+        let mut m_intel = build_176b_interval_scan_module();
+        assert!(
+            !m_intel.rewrite_interval_scan_loops(),
+            "untagged shaders on Intel Arc / WARP must not assume 32-lane wave stride"
+        );
+        crate::emit::lower::TEST_HOST_NVIDIA.set(prev_nv);
+
+        crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
+        crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave32);
     }
 
     #[test]

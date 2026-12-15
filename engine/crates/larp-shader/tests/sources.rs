@@ -62,6 +62,7 @@ const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
+    "emit/user_zero_verify.rs",
     "emit/validator.rs",
     "ir/tests.rs",
 ];

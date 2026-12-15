@@ -96,23 +96,24 @@ fn parse_true_async_compute(value: Option<&str>, default: bool) -> bool {
 
 /// Resolves whether host queue [`COMPUTE`] uses `D3D12_COMMAND_LIST_TYPE_COMPUTE`
 /// from `LARP_ONE_QUEUE`, `LARP_ASYNC_COMPUTE`, legacy `LARP_TRUE_ASYNC_COMPUTE`,
-/// and adapter vendor flags (`is_nvidia`, `is_amd`).
+/// and adapter capability flags (`is_nvidia`, `is_discrete_amd`).
 ///
-/// Defaults ON on NVIDIA (hardware async compute queue alongside full 6-8
-/// `subrender` recording threads) and OFF on AMD (preserving RDNA `DIRECT`
-/// compute queue performance) and unknown adapters. `LARP_ONE_QUEUE=1` always
-/// forces `false`.
+/// Defaults ON on NVIDIA and on discrete AMD GPUs (non-UMA with `>= 6 GiB`
+/// dedicated VRAM — RDNA 2/3/4 discrete cards, decoupled from `subrender`'s 6–8
+/// recording workers), and OFF on handheld/laptop UMA APUs (e.g. 780M/890M/8060S),
+/// `< 6 GiB` AMD cards, and Intel/unknown adapters unless opted in via
+/// `LARP_ASYNC_COMPUTE=1`. `LARP_ONE_QUEUE=1` always forces `false`.
 fn resolve_true_async_compute(
     one_queue: bool,
     async_compute_env: Option<&str>,
     legacy_env: Option<&str>,
     is_nvidia: bool,
-    is_amd: bool,
+    is_discrete_amd: bool,
 ) -> bool {
     if one_queue {
         return false;
     }
-    let default = is_nvidia && !is_amd;
+    let default = is_nvidia || is_discrete_amd;
     let selected = async_compute_env
         .filter(|v| !v.trim().is_empty())
         .or_else(|| legacy_env.filter(|v| !v.trim().is_empty()));
@@ -124,10 +125,12 @@ fn resolve_true_async_compute(
 /// separated `IDLE` pools, and compute-sanitized barriers) instead of a second
 /// `DIRECT` queue.
 ///
-/// Defaults ON on NVIDIA and OFF on AMD (and unknown adapters), decoupled from
-/// `subrender` recording worker count so both vendors keep 6-8 recording
-/// threads. Overridden on any adapter by `LARP_ASYNC_COMPUTE=0|1` (or legacy
-/// `LARP_TRUE_ASYNC_COMPUTE=0|1`); `LARP_ONE_QUEUE=1` always forces `false`.
+/// Defaults ON on NVIDIA and on discrete AMD GPUs (non-UMA with `>= 6 GiB`
+/// dedicated VRAM), decoupled from `subrender` recording worker count so both
+/// vendors keep 6–8 recording threads. Leaves AMD UMA/handheld APUs and
+/// unknown adapters conservative (`DIRECT`) unless opted in. Overridden on any
+/// adapter by `LARP_ASYNC_COMPUTE=0|1` (or legacy `LARP_TRUE_ASYNC_COMPUTE=0|1`);
+/// `LARP_ONE_QUEUE=1` always forces `false`.
 pub fn true_async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -138,6 +141,7 @@ pub fn true_async_compute() -> bool {
             return false;
         }
         let is_amd = crate::host::probe_primary_adapter_is_amd();
+        let is_discrete_amd = is_amd && crate::host::probe_primary_adapter_is_discrete_amd();
         let is_nvidia = !is_amd && crate::host::probe_primary_adapter_is_nvidia();
         let amd_native = !crate::host::on_wine() && is_amd;
         let rx6000 = crate::amdgen::host_is_rx6000();
@@ -148,16 +152,17 @@ pub fn true_async_compute() -> bool {
             raw_async.as_deref(),
             raw_legacy.as_deref(),
             is_nvidia,
-            is_amd,
+            is_discrete_amd,
         );
-        if !on && rx6000 && raw_async.is_none() && raw_legacy.is_none() {
+        if !on && is_amd && !is_discrete_amd && raw_async.is_none() && raw_legacy.is_none() {
             tracing::info!(
-                "host queues: keeping DIRECT compute queue on RX 6000 (RDNA 2); LARP_ASYNC_COMPUTE=1 overrides"
+                "host queues: keeping DIRECT compute queue on AMD UMA / <6 GiB adapter; LARP_ASYNC_COMPUTE=1 overrides"
             );
         }
         tracing::info!(
             enabled = on,
             is_nvidia,
+            is_discrete_amd,
             amd_native,
             rx6000,
             queue_type = if on {
@@ -569,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn true_async_compute_defaults_on_for_nvidia_off_for_amd_and_honors_overrides() {
+    fn true_async_compute_defaults_on_for_nvidia_and_discrete_amd_and_honors_overrides() {
         assert!(!parse_true_async_compute(None, false));
         assert!(!parse_true_async_compute(Some(""), false));
         assert!(!parse_true_async_compute(Some("  "), false));
@@ -584,19 +589,24 @@ mod tests {
             assert!(parse_true_async_compute(Some(on), false), "{on:?}");
         }
 
-        // Vendor defaults: NVIDIA ON, AMD OFF, Intel/unknown OFF, spoofed AMD (is_amd=true) OFF.
+        // Vendor/hardware defaults:
+        // - NVIDIA: ON
+        // - Discrete AMD (non-UMA, >= 6 GiB VRAM): ON
+        // - AMD UMA / handheld APU / < 6 GiB / Intel / unknown: OFF
         assert!(resolve_true_async_compute(false, None, None, true, false));
-        assert!(!resolve_true_async_compute(false, None, None, false, true));
-        assert!(!resolve_true_async_compute(false, None, None, true, true));
+        assert!(resolve_true_async_compute(false, None, None, false, true));
         assert!(!resolve_true_async_compute(false, None, None, false, false));
 
-        // LARP_ASYNC_COMPUTE overrides both vendors and takes precedence over legacy env.
+        // LARP_ASYNC_COMPUTE overrides every adapter and takes precedence over legacy env.
         assert!(!resolve_true_async_compute(false, Some("0"), Some("1"), true, false));
-        assert!(resolve_true_async_compute(false, Some("1"), Some("0"), false, true));
+        assert!(!resolve_true_async_compute(false, Some("0"), Some("1"), false, true));
+        assert!(resolve_true_async_compute(false, Some("1"), Some("0"), false, false));
         // Legacy LARP_TRUE_ASYNC_COMPUTE still works when LARP_ASYNC_COMPUTE is unset/blank.
-        assert!(resolve_true_async_compute(false, None, Some("1"), false, true));
+        assert!(resolve_true_async_compute(false, None, Some("1"), false, false));
+        assert!(!resolve_true_async_compute(false, None, Some("0"), false, true));
         assert!(!resolve_true_async_compute(false, Some("  "), Some("0"), true, false));
         // LARP_ONE_QUEUE=1 always forces false.
         assert!(!resolve_true_async_compute(true, Some("1"), Some("1"), true, false));
+        assert!(!resolve_true_async_compute(true, Some("1"), Some("1"), false, true));
     }
 }

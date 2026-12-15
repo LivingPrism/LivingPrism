@@ -1161,6 +1161,15 @@ fn merge_access(a: u32, b: u32) -> Option<u32> {
     Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
 }
 
+/// Union of two sync masks for a merged barrier, or `None` when either is
+/// `SYNC_NONE` or carries `SYNC_SPLIT`. `SYNC_ALL` absorbs specific sync bits.
+fn merge_sync(a: u32, b: u32) -> Option<u32> {
+    if a == SYNC_NONE || b == SYNC_NONE || (a | b) & SYNC_SPLIT != 0 {
+        return None;
+    }
+    Some(if (a | b) & SYNC_ALL != 0 { SYNC_ALL } else { a | b })
+}
+
 /// `LARP_BARRIER_MERGE=0` kill-switch parser (default ON; only `"0"` disables).
 fn barrier_merge_setting(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some("0"))
@@ -1173,9 +1182,33 @@ fn barrier_merge_enabled() -> bool {
     *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
 }
 
-/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers in
-/// place within a single `Barrier()` call, collapsing to `[FULL]` when `FULL`
-/// is present (preserving split barrier halves).
+/// `LARP_COALESCE_LIST_BARRIERS` parser (default ON; `"0"`/`"off"`/`"false"`/`"no"` disables).
+fn coalesce_list_barriers_setting(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether cross-call enhanced barrier batching/coalescing is active on
+/// [`HostList`] and `PreludeWork::TitleBarriers` (`LARP_COALESCE_LIST_BARRIERS`,
+/// default ON; set `0` to disable cleanly).
+pub(crate) fn coalesce_list_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = coalesce_list_barriers_setting(std::env::var("LARP_COALESCE_LIST_BARRIERS").ok().as_deref());
+        tracing::info!(
+            enabled = on,
+            "barriers: cross-call enhanced barrier coalescing (LARP_COALESCE_LIST_BARRIERS={})",
+            if on { "1" } else { "0" }
+        );
+        on
+    })
+}
+
+/// Deduplicates, merges compatible sync/access pairs, and subsumption-prunes
+/// `Global` barriers in place within a single `Barrier()` call, collapsing to
+/// `[FULL]` when `FULL` is present (preserving split barrier halves).
 fn dedup_globals(kept: &mut Vec<Global>) {
     dedup_globals_with(kept, barrier_merge_enabled());
 }
@@ -1189,8 +1222,10 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
             kept.extend(splits);
             return;
         }
-        // 1. Merge entries with identical sync masks when neither uses
-        //    `NO_ACCESS` and the combined pair still satisfies `global_takes()`.
+        // 1. Merge non-split entries that introduce zero false stage dependencies:
+        //    - identical sync masks: union access masks if `global_takes()` holds;
+        //    - identical before-sync & access pair: union after-sync masks;
+        //    - identical after-sync & access pair: union before-sync masks.
         let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
         for &g in kept.iter() {
             if has_split(g) {
@@ -1212,6 +1247,20 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                         combined = true;
                         break;
                     }
+                } else if prev.sync[0] == g.sync[0]
+                    && prev.access == g.access
+                    && let Some(s1) = merge_sync(prev.sync[1], g.sync[1])
+                {
+                    prev.sync[1] = s1;
+                    combined = true;
+                    break;
+                } else if prev.sync[1] == g.sync[1]
+                    && prev.access == g.access
+                    && let Some(s0) = merge_sync(prev.sync[0], g.sync[0])
+                {
+                    prev.sync[0] = s0;
+                    combined = true;
+                    break;
                 }
             }
             if !combined {
@@ -1583,10 +1632,10 @@ impl Wait {
     }
 }
 
-/// Records the wait `wait` of the layer's own into `list`: its global
-/// barrier ([`Wait::global`]).
+/// Records the wait `wait` of the layer's own into `list`: coalesces with any
+/// pending buffered barriers on `list` and flushes immediately onto `list7` so
+/// back-to-back copies (e.g. `Wait::CopyBetween`) are strictly ordered.
 pub(crate) fn wait(list: &HostList, wait: Wait) {
-    list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1603,7 +1652,8 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     if wait != Wait::ClampAfter {
         list.bump_indirect_epoch();
     }
-    record(&list.list7, &[wait.global()], &[]);
+    list.flush_barriers_with_extra(&[wait.global()], &[]);
+    list.noted_barrier();
 }
 
 /// Masks a legacy `D3D12_RESOURCE_STATES` bitmask down to states strictly legal
@@ -1822,7 +1872,7 @@ fn record_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: 
 /// barriers `textures` (not both empty), a group of each kind there is.
 /// On a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list, every sync, access, and
 /// layout is sanitized to compute-legal D3D12 values in thread-local scratch.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+pub(crate) fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     // SAFETY: `GetType()` is a plain read-only query on a live command list.
     if crate::queues::true_async_compute() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
         thread_local! {
@@ -1839,6 +1889,157 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         return;
     }
     record_raw(list7, globals, textures);
+}
+
+#[inline]
+fn axis_overlap(a_start: u32, a_count: u32, b_start: u32, b_count: u32) -> bool {
+    if a_count == 0 || b_count == 0 {
+        return true;
+    }
+    let a_end = a_start.saturating_add(a_count);
+    let b_end = b_start.saturating_add(b_count);
+    a_start < b_end && b_start < a_end
+}
+
+/// Whether two `D3D12_BARRIER_SUBRESOURCE_RANGE` descriptors may refer to any
+/// overlapping subresource on the same texture. Conservatively returns `true`
+/// whenever either range covers all subresources or mixes single-index vs range
+/// encoding (avoiding any D3D12 duplicate-subresource barrier error or lost
+/// `A -> B -> C` layout transition edge).
+fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
+    if is_whole(a) || is_whole(b) {
+        return true;
+    }
+    if a[1] == 0 && b[1] == 0 {
+        return a[0] == b[0];
+    }
+    if a[1] == 0 || b[1] == 0 {
+        return true;
+    }
+    axis_overlap(a[0], a[1], b[0], b[1])
+        && axis_overlap(a[2], a[3], b[2], b[3])
+        && axis_overlap(a[4], a[5], b[4], b[5])
+}
+
+#[inline]
+fn texture_has_split(t: Texture) -> bool {
+    t.sync[0] & SYNC_SPLIT != 0 || t.sync[1] & SYNC_SPLIT != 0
+}
+
+fn textures_conflict(existing: &[Texture], incoming: &[Texture]) -> bool {
+    if existing.is_empty() || incoming.is_empty() {
+        return false;
+    }
+    incoming.iter().any(|inc| {
+        existing
+            .iter()
+            .any(|ex| ex.resource == inc.resource && subresources_overlap(ex.sub, inc.sub))
+    })
+}
+
+/// Cross-call enhanced barrier coalescer buffered on [`HostList`] (and used to
+/// coalesce folded `PreludeWork::TitleBarriers` batches) when
+/// `LARP_COALESCE_LIST_BARRIERS` is enabled.
+///
+/// Soundness invariants:
+/// - Must be flushed immediately before ANY non-barrier GPU command, query,
+///   marker, or `Close()` so barriers never reorder across GPU work.
+/// - Any incoming texture barrier whose `(resource, subresource)` overlaps a
+///   buffered texture barrier flushes the pending batch first so exact layout
+///   transition chains `A -> B -> C` are preserved across ordered `Barrier()`
+///   calls without duplicate-subresource violations.
+/// - Split barriers (`SYNC_SPLIT`) flush prior pending barriers and emit
+///   immediately without coalescing across split boundaries.
+#[derive(Default)]
+pub(crate) struct PendingBarriers {
+    globals: Vec<Global>,
+    textures: Vec<Texture>,
+}
+
+// SAFETY: `Texture::resource` raw pointers refer to free-threaded D3D12
+// `ID3D12Resource` COM interfaces held alive by `HostList::named` / `twins`
+// (or prelude layout entries) until the list resets.
+unsafe impl Send for PendingBarriers {}
+
+impl PendingBarriers {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.globals.is_empty() && self.textures.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.globals.clear();
+        self.textures.clear();
+    }
+
+    /// Buffers `(globals, textures)`, flushing prior buffered barriers via
+    /// `emit` first if any texture subresource conflicts or a split barrier is
+    /// encountered.
+    pub(crate) fn push(
+        &mut self,
+        globals: &[Global],
+        textures: &[Texture],
+        mut emit: impl FnMut(&[Global], &[Texture]),
+    ) {
+        if globals.is_empty() && textures.is_empty() {
+            return;
+        }
+        let split = globals.iter().any(|&g| has_split(g)) || textures.iter().any(|&t| texture_has_split(t));
+        if split {
+            self.flush(&mut emit);
+            emit(globals, textures);
+            return;
+        }
+        if textures_conflict(&self.textures, textures) {
+            self.flush(&mut emit);
+        }
+        self.globals.extend_from_slice(globals);
+        self.textures.extend_from_slice(textures);
+    }
+
+    /// Deduplicates/merges buffered global barriers and emits a single
+    /// `Barrier()` call via `emit`, then clears the buffer.
+    pub(crate) fn flush(&mut self, mut emit: impl FnMut(&[Global], &[Texture])) {
+        if self.is_empty() {
+            return;
+        }
+        dedup_globals(&mut self.globals);
+        emit(&self.globals, &self.textures);
+        self.globals.clear();
+        self.textures.clear();
+    }
+
+    /// Coalesces `(globals, textures)` with any pending barriers and flushes
+    /// immediately via `emit`.
+    pub(crate) fn flush_with_extra(
+        &mut self,
+        globals: &[Global],
+        textures: &[Texture],
+        mut emit: impl FnMut(&[Global], &[Texture]),
+    ) {
+        self.push(globals, textures, &mut emit);
+        self.flush(&mut emit);
+    }
+}
+
+/// Records folded `PreludeWork::TitleBarriers` batches onto `list7`, coalescing
+/// consecutive batches via [`PendingBarriers`] when `LARP_COALESCE_LIST_BARRIERS`
+/// is enabled.
+pub(crate) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
+    if batches.is_empty() {
+        return;
+    }
+    if !coalesce_list_barriers() || batches.len() == 1 {
+        for batch in batches {
+            batch.record(list7);
+        }
+        return;
+    }
+    let mut pending = PendingBarriers::default();
+    for batch in batches {
+        pending.push(&batch.globals, &batch.textures, |g, t| record(list7, g, t));
+    }
+    pending.flush(|g, t| record(list7, g, t));
 }
 
 /// One title `Barrier` / `sync_wait` call captured for optional folding of
@@ -1950,15 +2151,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.bump_indirect_epoch();
             if read.zeroed.is_empty() && read.copied.is_empty() {
                 list.note_title_barriers(&read.kept, &read.textures);
-                record(&list.list7, &read.kept, &read.textures);
-            } else if zero_textures(list, read) {
-                // `zero_textures` actually recorded ClearRenderTargetView /
-                // CopyTextureRegion onto `list`; mark GPU work ONLY on lists
-                // that emitted zero-fill commands so barrier-only lists keep
-                // folding cleanly via `HostList::fold_barriers`.
-                list.noted_barrier();
+                list.queue_barriers(&read.kept, &read.textures);
             } else {
-                list.note_title_barriers(&read.kept, &read.textures);
+                list.flush_pending_barriers();
+                if zero_textures(list, read) {
+                    // `zero_textures` actually recorded ClearRenderTargetView /
+                    // CopyTextureRegion onto `list`; mark GPU work ONLY on lists
+                    // that emitted zero-fill commands so barrier-only lists keep
+                    // folding cleanly via `HostList::fold_barriers`.
+                    list.noted_barrier();
+                } else {
+                    list.note_title_barriers(&read.kept, &read.textures);
+                }
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -2789,7 +2993,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.bump_indirect_epoch();
-    record(&list.list7, &[FULL], &[]);
+    list.queue_barriers(&[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -3597,6 +3801,164 @@ mod tests {
         let mut off = vec![g1, g2, g1];
         dedup_globals_with(&mut off, false);
         assert_eq!(off, vec![g1, g2]);
+    }
+
+    #[test]
+    fn pending_barriers_coalesces_consecutive_globals_flushes_before_work_and_preserves_texture_chains() {
+        use super::{
+            ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_RENDER_TARGET, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+            LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, PendingBarriers, SYNC_PIXEL_SHADING, SYNC_RAYTRACING,
+            SYNC_RENDER_TARGET, Texture, WHOLE, coalesce_list_barriers_setting,
+        };
+
+        // Env flag parser: default ON, 0/off/false/no disables cleanly.
+        assert!(coalesce_list_barriers_setting(None));
+        assert!(coalesce_list_barriers_setting(Some("1")));
+        assert!(coalesce_list_barriers_setting(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!coalesce_list_barriers_setting(Some(off)), "{off:?}");
+        }
+
+        // (a) Consecutive global UAV barriers with compatible sync/access masks coalesce into 1 Barrier() call.
+        let mut pending = PendingBarriers::default();
+        let mut emitted: Vec<(Vec<Global>, Vec<Texture>)> = Vec::new();
+        let g_uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let g_uav_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let g_uav_rt = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_RAYTRACING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE],
+        };
+        pending.push(&[g_uav], &[], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        pending.push(&[g_uav_srv], &[], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        pending.push(&[g_uav_rt], &[], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert!(emitted.is_empty(), "back-to-back globals stay buffered until flush");
+        pending.flush(|g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert_eq!(emitted.len(), 1, "3 consecutive global UAV barriers collapse to 1 Barrier() call");
+        assert_eq!(
+            emitted[0].0,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE],
+            }]
+        );
+        assert!(emitted[0].1.is_empty());
+
+        // (b) Intervening GPU work (draw/dispatch) flushes immediately so barriers NEVER cross GPU work.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Barrier(usize),
+            Draw(u32),
+        }
+        let mut trace = Vec::new();
+        pending.push(&[g_uav], &[], |g, _| trace.push(Event::Barrier(g.len())));
+        pending.push(&[g_uav], &[], |g, _| trace.push(Event::Barrier(g.len())));
+        // Simulate Draw 1 calling `HostList::mark_gpu_work()` -> `flush_pending_barriers()`.
+        pending.flush(|g, _| trace.push(Event::Barrier(g.len())));
+        trace.push(Event::Draw(1));
+        pending.push(&[g_uav_srv], &[], |g, _| trace.push(Event::Barrier(g.len())));
+        // Simulate Draw 2 calling `HostList::mark_gpu_work()` -> `flush_pending_barriers()`.
+        pending.flush(|g, _| trace.push(Event::Barrier(g.len())));
+        trace.push(Event::Draw(2));
+        assert_eq!(
+            trace,
+            vec![Event::Barrier(1), Event::Draw(1), Event::Barrier(1), Event::Draw(2)]
+        );
+
+        // (c) Texture layout transitions on the same texture preserve exact order A -> B -> C
+        //     across separate Barrier() calls, while disjoint textures coalesce into 1 call.
+        let tex = |res: usize, sub: [u32; 6], sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| Texture {
+            sync,
+            access,
+            layout,
+            resource: res as *mut core::ffi::c_void,
+            sub,
+            flags: 0,
+        };
+        let t1_ab = tex(
+            0x1000,
+            WHOLE,
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+        );
+        let t2_xy = tex(
+            0x2000,
+            WHOLE,
+            [SYNC_COPY, SYNC_PIXEL_SHADING],
+            [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+        );
+        let t1_bc = tex(
+            0x1000,
+            WHOLE,
+            [SYNC_PIXEL_SHADING, SYNC_COPY],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE],
+        );
+        emitted.clear();
+        // T1: A->B followed by disjoint T2: X->Y coalesce into 1 Barrier() call.
+        pending.push(&[], &[t1_ab], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        pending.push(&[], &[t2_xy], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert!(emitted.is_empty(), "disjoint textures coalesce without flushing");
+        // T1: B->C conflicts with buffered T1: A->B -> MUST flush [T1: A->B, T2: X->Y] first!
+        pending.push(&[], &[t1_bc], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert_eq!(emitted.len(), 1, "conflict on T1 flushes A->B before queueing B->C");
+        assert_eq!(emitted[0].1.len(), 2);
+        assert_eq!(emitted[0].1[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(emitted[0].1[1].layout, [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE]);
+        pending.flush(|g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert_eq!(emitted.len(), 2, "B->C flushes cleanly as second ordered Barrier() call");
+        assert_eq!(emitted[1].1.len(), 1);
+        assert_eq!(emitted[1].1[0].resource, 0x1000 as *mut core::ffi::c_void);
+        assert_eq!(emitted[1].1[0].layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE]);
+
+        // Disjoint single subresources on the same texture coalesce; same subresource flushes.
+        let t1_sub0 = tex(
+            0x1000,
+            [0, 0, 0, 0, 0, 0],
+            [SYNC_COPY, SYNC_PIXEL_SHADING],
+            [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+        );
+        let t1_sub1 = tex(
+            0x1000,
+            [1, 0, 0, 0, 0, 0],
+            [SYNC_COPY, SYNC_PIXEL_SHADING],
+            [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+        );
+        emitted.clear();
+        pending.push(&[], &[t1_sub0], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        pending.push(&[], &[t1_sub1], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert!(emitted.is_empty(), "disjoint subresources 0 and 1 coalesce");
+        pending.flush(|g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].1.len(), 2);
+
+        // Split barriers flush prior buffered barriers and emit immediately without merging.
+        let split_begin = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let split_end = Global {
+            sync: [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        emitted.clear();
+        pending.push(&[g_uav], &[], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        pending.push(&[split_begin], &[], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        pending.push(&[split_end], &[], |g, t| emitted.push((g.to_vec(), t.to_vec())));
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted[0].0, vec![g_uav]);
+        assert_eq!(emitted[1].0, vec![split_begin]);
+        assert_eq!(emitted[2].0, vec![split_end]);
+        assert!(pending.is_empty());
     }
 
     #[test]

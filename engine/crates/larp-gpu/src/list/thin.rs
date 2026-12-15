@@ -2416,16 +2416,29 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                const STACK_GROUPS: usize = 8;
                 let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
+                if n <= STACK_GROUPS {
+                    let mut groups = [Group { kind: 0, count: 0, records: std::ptr::null() }; STACK_GROUPS];
+                    for k in 0..n {
+                        let head = w[2 + k];
+                        let (kind, count) = (head as u32, (head >> 32) as u32);
+                        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                        groups[k] = Group { kind, count, records: at(w, from, bytes) };
+                        from += bytes.div_ceil(8);
+                    }
+                    super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+                } else {
+                    let mut groups: Vec<Group> = Vec::with_capacity(n);
+                    for k in 0..n {
+                        let head = w[2 + k];
+                        let (kind, count) = (head as u32, (head >> 32) as u32);
+                        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                        groups.push(Group { kind, count, records: at(w, from, bytes) });
+                        from += bytes.div_ceil(8);
+                    }
+                    super::barrier_groups(list, n as u32, groups.as_ptr().cast());
                 }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),

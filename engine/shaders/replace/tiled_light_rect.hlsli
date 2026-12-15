@@ -67,10 +67,11 @@ static const float2 TILE_CORNERS[6] = {
 
 float4 main(uint vid : SV_VertexID) : SV_Position
 {
-    const uint tabA     = ud[2].x;
-    const uint tabB     = ud[2].y;
-    const uint matClass = ud[2].z;
-    const uint mode     = ud[2].w;
+    UD_INIT;
+    const uint tabA     = UD(2).x;
+    const uint tabB     = UD(2).y;
+    const uint matClass = UD(2).z;
+    const uint mode     = UD(2).w;
 
     // Constant buffer b5 at table A + 0x1640 (dword 1424).
     uint cb5Base;

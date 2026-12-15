@@ -239,9 +239,10 @@ void main(
     out vertices VertexOut verts[128],
     out indices uint3 tris[128])
 {
-    const uint tab0         = ud[2].x;
-    const uint tab1         = ud[2].y;
-    const uint meshletParam = ud[3].y;
+    UD_INIT;
+    const uint tab0         = UD(2).x;
+    const uint tab1         = UD(2).y;
+    const uint meshletParam = UD(3).y;
     const uint gid          = groupId.x;
 
     uint meshletBase;

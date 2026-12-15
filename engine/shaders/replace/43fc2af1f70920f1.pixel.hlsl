@@ -88,10 +88,11 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    UD_INIT;
+    const uint tabA   = UD(2).x;
+    const uint tabB   = UD(2).y;
+    const uint tabC   = UD(2).z;
+    const uint matOff = UD(3).z;
 
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;

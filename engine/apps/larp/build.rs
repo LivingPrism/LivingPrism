@@ -307,6 +307,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     rt_counts: bool,
+    nvidia_user_zero: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -330,6 +331,9 @@ fn compile(
     }
     if rt_counts {
         command.arg("-DLARP_RT_COUNTS=1");
+    }
+    if nvidia_user_zero {
+        command.arg("-DLARP_NVIDIA_USER_ZERO=1");
     }
     let run = command
         .arg(from)
@@ -412,7 +416,7 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -460,26 +464,36 @@ fn replacements() {
             std::fs::read_to_string(include).ok()
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let is_graphics = !name.ends_with(".compute");
+        let uses_nvidia_uz = is_graphics
+            && shader_sources::mentions(&source, &sources, "LARP_NVIDIA_USER_ZERO", &mut |include| {
+                std::fs::read_to_string(include).ok()
+            });
         let counted = out.join("rt-counts");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        let uz = out.join("nvidia-uz");
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, false)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, false)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(uses_nvidia_uz.then(|| (uz.clone(), uses_layout.then_some(1_000_000), "-O3", false, true)))
+        .chain((uses_nvidia_uz && uses_layout).then(|| {
+            (uz.join("heap-2097152"), Some(2_097_152), "-O3", false, true)
+        }))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true, false)))
+        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true, false)))
         .collect();
-        for (dir, heap_size, opt_flag, rt_counts) in variants {
+        for (dir, heap_size, opt_flag, rt_counts, nvidia_user_zero) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts, nvidia_user_zero));
         }
     }
     if !jobs.is_empty() {
@@ -494,10 +508,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts, nvidia_user_zero)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts, nvidia_user_zero) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

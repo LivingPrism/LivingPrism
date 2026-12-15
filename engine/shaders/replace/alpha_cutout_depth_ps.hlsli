@@ -53,9 +53,10 @@ struct PSInput
 
 void main(PSInput input)
 {
-    uint tableA  = ud[2].x;
-    uint tableB  = ud[2].y;
-    uint raw_idx = ud[3].z;
+    UD_INIT;
+    uint tableA  = UD(2).x;
+    uint tableB  = UD(2).y;
+    uint raw_idx = UD(3).z;
 
     // A +0x740 (1856 B): bindless texture slot at byte offset raw_idx
     uint tex_word = load_raw_dword(tableA, 1856u, raw_idx);

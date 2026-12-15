@@ -214,3 +214,93 @@ fn consolidated_rayquery_shaders_have_no_static_globals_and_validate_with_dxil_d
     }
     assert_eq!(validated, 16);
 }
+
+#[test]
+fn nvidia_user_zero_graphics_dxils_validate_and_use_dynamic_b0_indexing() {
+    use larp_shader::dxbc::{Container, FourCC};
+    use larp_shader::emit::validator::Validator;
+    use larp_shader::emit::verify_nvidia_user_zero_dxil;
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let src_dir = repo.join("shaders").join("replace");
+    let out_dir = shader_replace_out_dir(&repo);
+    if !out_dir.is_dir() {
+        return;
+    }
+
+    let mut graphics_stems: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&src_dir).expect("read shaders/replace") {
+        let path = entry.expect("dir entry").path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".hlsl") else {
+            continue;
+        };
+        if !stem.ends_with(".compute") {
+            graphics_stems.push(stem.to_owned());
+        }
+    }
+    graphics_stems.sort();
+    assert!(
+        graphics_stems.len() >= 24,
+        "expected at least 24 graphics replacement shaders, found {}",
+        graphics_stems.len()
+    );
+
+    let uz_dir = out_dir.join("nvidia-uz");
+    assert!(
+        uz_dir.is_dir(),
+        "missing {} directory alongside compiled shader replacements",
+        uz_dir.display()
+    );
+    let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+    let mut verified_uz = 0usize;
+    let mut rejected_base = 0usize;
+
+    for stem in &graphics_stems {
+        for sub in ["", "heap-2097152"] {
+            let uz_path = if sub.is_empty() {
+                uz_dir.join(format!("{stem}.dxil"))
+            } else {
+                uz_dir.join(sub).join(format!("{stem}.dxil"))
+            };
+            assert!(uz_path.is_file(), "missing nvidia-uz DXIL {}", uz_path.display());
+            let mut uz_bytes = std::fs::read(&uz_path).expect("read nvidia-uz DXIL");
+            let parsed = Container::parse(&uz_bytes)
+                .unwrap_or_else(|e| panic!("invalid DXBC container {}: {e}", uz_path.display()));
+            assert!(parsed.part(FourCC::DXIL).is_some(), "missing DXIL part in {}", uz_path.display());
+            assert!(parsed.part(FourCC::RTS0).is_none(), "RTS0 forbidden in {}", uz_path.display());
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut uz_bytes)
+                    .unwrap_or_else(|e| panic!("dxil.dll validation failed for {}: {e}", uz_path.display()));
+            }
+            let report = verify_nvidia_user_zero_dxil(&uz_bytes)
+                .unwrap_or_else(|e| panic!("USER_ZERO verification failed for {}: {e}", uz_path.display()));
+            assert!(
+                report.b0_bound && report.user_zero_loads >= 1 && report.dynamic_b0_loads >= 1,
+                "expected dynamic USER_ZERO b0 loads in {}, got {report:?}",
+                uz_path.display()
+            );
+            verified_uz += 1;
+
+            // Negative proof: the base (AMD/Intel) graphics DXIL must be rejected by the
+            // USER_ZERO verifier (zero false positives).
+            let base_path = if sub.is_empty() {
+                out_dir.join(format!("{stem}.dxil"))
+            } else {
+                out_dir.join(sub).join(format!("{stem}.dxil"))
+            };
+            assert!(base_path.is_file(), "missing base DXIL {}", base_path.display());
+            let base_bytes = std::fs::read(&base_path).expect("read base DXIL");
+            assert!(
+                verify_nvidia_user_zero_dxil(&base_bytes).is_err(),
+                "base non-USER_ZERO DXIL {} must be rejected by USER_ZERO verifier",
+                base_path.display()
+            );
+            rejected_base += 1;
+        }
+    }
+    assert_eq!(verified_uz, graphics_stems.len() * 2);
+    assert_eq!(rejected_base, graphics_stems.len() * 2);
+}

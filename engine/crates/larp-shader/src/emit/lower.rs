@@ -7297,7 +7297,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet, super::w32_barrier_opt());
+                                lds_left = lds_left_out(p, x.st, blocks, meet, super::w32_barrier_opt_for(Some(32)));
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -16919,7 +16919,7 @@ impl<'a> Lower<'a> {
                 };
                 if alike
                     && (self.alike.is_some()
-                        || (super::w32_barrier_opt()
+                        || (super::w32_barrier_opt_for(self.s.wave_size)
                             && guard.is_none()
                             && self.all_lanes(self.cur_ir)
                             && matches!(v.src.first(), Some(Operand::Vector { .. }))))

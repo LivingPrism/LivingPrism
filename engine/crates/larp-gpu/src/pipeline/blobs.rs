@@ -44,6 +44,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
@@ -103,16 +106,52 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+/// Fast non-cryptographic hasher for 32-byte BLAKE3-derived keys in [`PakStore`].
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            let w = u64::from_le_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
+
+/// On-disk storage backend for a scoped [`Store`].
+#[derive(Clone)]
+enum Backend {
+    /// Native Windows v3 16-shard append-only `.pak` store (`shard-0.pak`..`shard-f.pak`):
+    /// zero `.tmp` files, zero `rename`, zero Windows Defender per-file scan storm.
+    Pak(Arc<OnceLock<PakStore>>),
+    /// Legacy per-file `00..ff` store preserved for Wine / vkd3d-proton caches.
+    Legacy(Arc<OnceLock<DiskIndex>>),
+}
+
 struct Store {
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
-    /// Parallel-scanned index of 32-hex entries already on disk in `entries`,
-    /// built lazily on first `on_disk` lookup so warm starts avoid tens of
-    /// thousands of serial `fs::metadata` syscalls while staying isolated per
-    /// scoped store.
-    disk_index: Arc<OnceLock<DiskIndex>>,
+    /// Lazily initialized on-disk backend (`Pak` for NativeWindows v3,
+    /// `Legacy` for Wine).
+    backend: Backend,
     /// What `pending` retains for this process, with no `entries`
     /// ([`retain`]): untouched while there is a writer. Always locked after
     /// `pending`.
@@ -178,24 +217,36 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
-        let entries = match scope {
+        let (entries, backend) = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!(
-                    "blobs-windows-v2-{adapter}-{:016x}-{:016x}-{mode}",
-                    identity.driver, identity.d3d12core
-                )))
+                (
+                    Some(root.join(format!(
+                        "blobs-windows-v3-{adapter}-{:016x}-{:016x}-{mode}",
+                        identity.driver, identity.d3d12core
+                    ))),
+                    Backend::Pak(Arc::new(OnceLock::new())),
+                )
             }
-            Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+            Scope::NativeWindows(None) => (None, Backend::Pak(Arc::new(OnceLock::new()))),
+            Scope::Wine { pix: true, .. } => (
+                Some(root.join("blobs-pix")),
+                Backend::Legacy(Arc::new(OnceLock::new())),
+            ),
+            Scope::Wine { pix: false, vkd3d: Some(host) } => (
+                Some(root.join(format!("blobs-{host}"))),
+                Backend::Legacy(Arc::new(OnceLock::new())),
+            ),
+            Scope::Wine { pix: false, vkd3d: None } => (
+                Some(root.join("blobs")),
+                Backend::Legacy(Arc::new(OnceLock::new())),
+            ),
         };
         Self {
             entries,
             pending: Arc::default(),
-            disk_index: Arc::new(OnceLock::new()),
+            backend,
             retained: Mutex::default(),
             retained_cap,
         }
@@ -208,16 +259,530 @@ impl Store {
         let Some(dir) = &self.entries else {
             return false;
         };
-        if let Some(key) = parse_hex::<16>(name) {
-            return self.disk_index.get_or_init(|| DiskIndex::scan(dir)).contains(&key);
+        match &self.backend {
+            Backend::Pak(cell) => {
+                let key = pak_key(name);
+                cell.get_or_init(|| PakStore::open(dir)).contains(&key)
+            }
+            Backend::Legacy(disk_index) => {
+                if let Some(key) = parse_hex::<16>(name) {
+                    return disk_index.get_or_init(|| DiskIndex::scan(dir)).contains(&key);
+                }
+                std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            }
         }
-        std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
     }
 
     fn invalidate_indexed(&self, name: &str) {
-        if let (Some(index), Some(key)) = (self.disk_index.get(), parse_hex::<16>(name)) {
-            index.remove(&key);
+        match &self.backend {
+            Backend::Pak(cell) => {
+                if let Some(pak) = cell.get() {
+                    pak.invalidate(&pak_key(name));
+                }
+            }
+            Backend::Legacy(disk_index) => {
+                if let (Some(index), Some(key)) = (disk_index.get(), parse_hex::<16>(name)) {
+                    index.remove(&key);
+                }
+            }
         }
+    }
+}
+
+/// Number of append-only `.pak` shards (`shard-0.pak`..`shard-f.pak`).
+const PAK_SHARDS: usize = 16;
+/// On-disk record magic for v3 append-only `.pak` blob records.
+const PAK_MAGIC: &[u8; 4] = b"LPB3";
+/// Record header: `[magic: 4B][key: 32B][len: u32 LE][checksum: u32 LE]`.
+const PAK_RECORD_HEADER: usize = 4 + 32 + 4 + 4;
+/// Upper sanity bound on a single blob record during startup scan (256 MiB).
+const PAK_MAX_RECORD_LEN: u32 = 256 << 20;
+
+/// Converts a pipeline blob name into its 32-byte `.pak` key.
+/// Standard 32-hex pipeline names place their 16 decoded bytes in `key[..16]`
+/// (64-hex in `key[..32]`), and arbitrary strings use their 32-byte BLAKE3
+/// digest; in every case `key[0] & 0x0F` distributes uniformly over `0..16`.
+fn pak_key(name: &str) -> [u8; 32] {
+    if let Some(raw) = parse_hex::<32>(name) {
+        return raw;
+    }
+    if let Some(half) = parse_hex::<16>(name) {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(&half);
+        return key;
+    }
+    *blake3::hash(name.as_bytes()).as_bytes()
+}
+
+#[inline]
+fn pak_shard_index(key: &[u8; 32]) -> usize {
+    usize::from(key[0] & 0x0F)
+}
+
+fn pak_shard_path(dir: &Path, shard_idx: usize) -> PathBuf {
+    dir.join(format!("shard-{shard_idx:x}.pak"))
+}
+
+/// Truncated 32-bit BLAKE3 checksum covering `key`, `len`, and `payload`.
+fn pak_checksum(key: &[u8; 32], payload: &[u8]) -> u32 {
+    let mut h = blake3::Hasher::new();
+    h.update(key);
+    h.update(&(payload.len() as u32).to_le_bytes());
+    h.update(payload);
+    u32::from_le_bytes(h.finalize().as_bytes()[..4].try_into().unwrap())
+}
+
+#[cfg(windows)]
+fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short seek_read from pipeline blob shard",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read_at from pipeline blob shard",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+struct PakWriter {
+    file: Option<File>,
+    write_offset: u64,
+}
+
+struct PakShard {
+    path: PathBuf,
+    writer: Mutex<PakWriter>,
+    reader: RwLock<Option<Arc<File>>>,
+    index: RwLock<FastMap<[u8; 32], (u64, u32)>>,
+}
+
+impl PakShard {
+    /// Scans an existing `.pak` shard file from byte 0, populating its index
+    /// and truncating any torn or corrupt trailing record cleanly back to
+    /// `last_good_offset`. Transient OS read errors stop scanning without
+    /// truncating valid data.
+    fn scan_file(path: &Path, file: File) -> (File, u64, FastMap<[u8; 32], (u64, u32)>) {
+        let mut index: FastMap<[u8; 32], (u64, u32)> = FastMap::default();
+        let file_len = file.metadata().map_or(0, |m| m.len());
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut pos = 0u64;
+        let mut last_good_offset = 0u64;
+        let mut needs_truncate = false;
+        let mut transient_io_err = false;
+        let mut hdr = [0u8; PAK_RECORD_HEADER];
+        let mut scratch = vec![0u8; 64 * 1024];
+
+        loop {
+            if pos >= file_len {
+                break;
+            }
+            let mut got = 0usize;
+            while got < PAK_RECORD_HEADER {
+                match reader.read(&mut hdr[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            offset = pos,
+                            ?error,
+                            "pipeline blobs: transient read error scanning .pak shard; leaving shard untruncated"
+                        );
+                        transient_io_err = true;
+                        break;
+                    }
+                }
+            }
+            if transient_io_err {
+                break;
+            }
+            if got == 0 {
+                break;
+            }
+            if got < PAK_RECORD_HEADER {
+                needs_truncate = true;
+                break;
+            }
+            if &hdr[..4] != PAK_MAGIC {
+                needs_truncate = true;
+                break;
+            }
+            let key: [u8; 32] = hdr[4..36].try_into().unwrap();
+            let len = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
+            let stored_crc = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+            let record_end = pos
+                .checked_add(PAK_RECORD_HEADER as u64)
+                .and_then(|o| o.checked_add(u64::from(len)));
+            let Some(record_end) = record_end else {
+                needs_truncate = true;
+                break;
+            };
+            if len == 0 || len > PAK_MAX_RECORD_LEN || record_end > file_len {
+                needs_truncate = true;
+                break;
+            }
+
+            // Stream payload through blake3 without per-record allocation.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&key);
+            hasher.update(&len.to_le_bytes());
+            let mut left = len as usize;
+            let mut truncated_payload = false;
+            while left > 0 {
+                let want = left.min(scratch.len());
+                match reader.read(&mut scratch[..want]) {
+                    Ok(0) => {
+                        truncated_payload = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        hasher.update(&scratch[..n]);
+                        left -= n;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            offset = pos,
+                            ?error,
+                            "pipeline blobs: transient payload read error scanning .pak shard; leaving shard untruncated"
+                        );
+                        transient_io_err = true;
+                        break;
+                    }
+                }
+            }
+            if transient_io_err {
+                break;
+            }
+            if truncated_payload {
+                needs_truncate = true;
+                break;
+            }
+
+            let computed = u32::from_le_bytes(hasher.finalize().as_bytes()[..4].try_into().unwrap());
+            if computed == stored_crc {
+                index.insert(key, (pos, len));
+                pos = record_end;
+                last_good_offset = pos;
+            } else if record_end == file_len {
+                // Corrupt final record: truncate tail cleanly back to `last_good_offset`.
+                needs_truncate = true;
+                break;
+            } else {
+                // Corrupt middle record: drop any prior mapping for `key` and keep scanning
+                // intact subsequent records if `record_end` begins with `PAK_MAGIC`;
+                // otherwise treat everything from `last_good_offset` onward as corrupt tail.
+                index.remove(&key);
+                let mut peek = [0u8; 4];
+                let next_is_magic = reader.read_exact(&mut peek).is_ok() && &peek == PAK_MAGIC;
+                if next_is_magic && reader.seek(SeekFrom::Start(record_end)).is_ok() {
+                    pos = record_end;
+                    last_good_offset = pos;
+                } else {
+                    needs_truncate = true;
+                    break;
+                }
+            }
+        }
+
+        let mut file = reader.into_inner();
+        let write_offset = if transient_io_err {
+            file_len
+        } else {
+            if needs_truncate && last_good_offset < file_len {
+                tracing::warn!(
+                    path = %path.display(),
+                    from_bytes = file_len,
+                    to_bytes = last_good_offset,
+                    "pipeline blobs: truncated torn or corrupt trailing record in .pak shard"
+                );
+                let _ = file.set_len(last_good_offset);
+            }
+            last_good_offset
+        };
+        let _ = file.seek(SeekFrom::Start(write_offset));
+        (file, write_offset, index)
+    }
+
+    fn open(path: PathBuf) -> Self {
+        let mut opened = None;
+        for attempt in 0..3 {
+            match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(f) => {
+                    opened = Some(f);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    if attempt == 2 {
+                        tracing::warn!(
+                            path = %path.display(),
+                            ?error,
+                            "pipeline blobs: could not open existing .pak shard at startup; will scan on lazy open"
+                        );
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        let Some(file) = opened else {
+            return Self {
+                path,
+                writer: Mutex::new(PakWriter {
+                    file: None,
+                    write_offset: 0,
+                }),
+                reader: RwLock::new(None),
+                index: RwLock::new(FastMap::default()),
+            };
+        };
+
+        let (file, write_offset, index) = Self::scan_file(&path, file);
+        let read_handle = File::open(&path).ok().map(Arc::new);
+
+        Self {
+            path,
+            writer: Mutex::new(PakWriter {
+                file: Some(file),
+                write_offset,
+            }),
+            reader: RwLock::new(read_handle),
+            index: RwLock::new(index),
+        }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    fn invalidate(&self, key: &[u8; 32]) {
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    fn read(&self, key: &[u8; 32]) -> Found {
+        let Some((offset, len)) = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+        else {
+            return Found::Absent;
+        };
+        let Some(reader) = self
+            .reader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Found::Absent;
+        };
+        let total = PAK_RECORD_HEADER.saturating_add(len as usize);
+        let mut buf = vec![0u8; total];
+        if read_at_exact(&reader, offset, &mut buf).is_err() {
+            return Found::Damaged;
+        }
+        if &buf[..4] != PAK_MAGIC {
+            return Found::Damaged;
+        }
+        let stored_key = &buf[4..36];
+        let stored_len = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+        let payload = &buf[PAK_RECORD_HEADER..];
+        if stored_key != key || stored_len != len || pak_checksum(key, payload) != stored_crc {
+            return Found::Damaged;
+        }
+        Found::Blob(Arc::from(payload))
+    }
+
+    /// Appends a record to this shard. Returns `Ok(Some(record_bytes))` when
+    /// written, or `Ok(None)` when skipped because `key` is already indexed and
+    /// `replace == false`.
+    fn append(&self, dir: &Path, key: [u8; 32], blob: &[u8], replace: bool) -> std::io::Result<Option<u64>> {
+        if !replace && self.contains(&key) {
+            return Ok(None);
+        }
+        let len = u32::try_from(blob.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "pipeline blob exceeds u32 length")
+        })?;
+        if len == 0 || len > PAK_MAX_RECORD_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pipeline blob length out of bounds",
+            ));
+        }
+
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !replace && self.contains(&key) {
+            return Ok(None);
+        }
+        if w.file.is_none() {
+            ensure_parent_dir(dir)?;
+            let file = match OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&self.path)
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    created_dirs()
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(dir);
+                    ensure_parent_dir(dir)?;
+                    OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .open(&self.path)?
+                }
+                result => result?,
+            };
+            let existing_len = file.metadata().map_or(0, |m| m.len());
+            let (file, write_offset) = if existing_len > 0 {
+                // Existing shard was unavailable at startup (e.g. transient AV lock):
+                // scan & truncate any torn tail before appending so we never write
+                // behind an unverified tail or lose prior indexed entries.
+                let (file, offset, recovered_index) = Self::scan_file(&self.path, file);
+                if !recovered_index.is_empty() {
+                    let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+                    for (k, v) in recovered_index {
+                        idx.entry(k).or_insert(v);
+                    }
+                }
+                (file, offset)
+            } else {
+                (file, 0)
+            };
+            let read_handle = File::open(&self.path)?;
+            *self.reader.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(read_handle));
+            w.write_offset = write_offset;
+            w.file = Some(file);
+            if !replace && self.contains(&key) {
+                return Ok(None);
+            }
+        }
+
+        let checksum = pak_checksum(&key, blob);
+        let record_offset = w.write_offset;
+        let record_bytes = (PAK_RECORD_HEADER + blob.len()) as u64;
+        let file = w.file.as_mut().expect("opened shard file");
+
+        thread_local! {
+            static PAK_WRITE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+        let written = PAK_WRITE_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            buf.reserve(PAK_RECORD_HEADER + blob.len());
+            buf.extend_from_slice(PAK_MAGIC);
+            buf.extend_from_slice(&key);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(&checksum.to_le_bytes());
+            buf.extend_from_slice(blob);
+            let res = file.seek(SeekFrom::Start(record_offset)).and_then(|_| file.write_all(&buf));
+            buf.clear();
+            if buf.capacity() > (4 << 20) {
+                buf.shrink_to(1 << 20);
+            }
+            res
+        });
+        if let Err(e) = written {
+            let _ = file.set_len(record_offset);
+            let _ = file.seek(SeekFrom::Start(record_offset));
+            return Err(e);
+        }
+        w.write_offset = record_offset + record_bytes;
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (record_offset, len));
+        Ok(Some(record_bytes))
+    }
+}
+
+/// 16-shard append-only `.pak` store for Native Windows v3 pipeline blobs.
+struct PakStore {
+    shards: [PakShard; PAK_SHARDS],
+}
+
+impl PakStore {
+    fn open(dir: &Path) -> Self {
+        let paths: Vec<PathBuf> = (0..PAK_SHARDS).map(|i| pak_shard_path(dir, i)).collect();
+        let slots: [Mutex<Option<PakShard>>; PAK_SHARDS] = std::array::from_fn(|_| Mutex::new(None));
+        let next = AtomicUsize::new(0);
+        let worker = || {
+            while let Some(i) = {
+                let idx = next.fetch_add(1, Relaxed);
+                (idx < PAK_SHARDS).then_some(idx)
+            } {
+                let shard = PakShard::open(paths[i].clone());
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(shard);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..8 {
+                let _ = std::thread::Builder::new()
+                    .name("larp-pak-scan".into())
+                    .spawn_scoped(scope, &worker);
+            }
+            worker();
+        });
+        let shards = std::array::from_fn(|i| {
+            slots[i]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("scanned shard")
+        });
+        Self { shards }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.shards[pak_shard_index(key)].contains(key)
+    }
+
+    fn invalidate(&self, key: &[u8; 32]) {
+        self.shards[pak_shard_index(key)].invalidate(key);
+    }
+
+    fn read(&self, key: &[u8; 32]) -> Found {
+        self.shards[pak_shard_index(key)].read(key)
+    }
+
+    fn append(&self, dir: &Path, key: [u8; 32], blob: &[u8], replace: bool) -> std::io::Result<Option<u64>> {
+        self.shards[pak_shard_index(&key)].append(dir, key, blob, replace)
     }
 }
 
@@ -436,6 +1001,13 @@ fn save_created_lists() {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        _ => {}
+    }
+    match super::make::save_dispatched_compute() {
+        Some(Ok(new)) if new > 0 => {
+            tracing::debug!(new, "pipeline dispatched compute: listed for the next start")
+        }
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline dispatched compute: list not saved"),
         _ => {}
     }
 }
@@ -720,16 +1292,25 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+    let found = match &store.backend {
+        Backend::Pak(cell) => {
+            let key = pak_key(name);
+            cell.get_or_init(|| PakStore::open(dir)).read(&key)
+        }
+        Backend::Legacy(_) => {
+            let bytes = std::fs::read(path_of(dir, name));
+            match bytes {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+                Err(_) => Found::Damaged,
+                Ok(bytes) => {
+                    let whole = bytes.len() > HEADER
+                        && &bytes[..8] == TAG
+                        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default())
+                            == (bytes.len() - HEADER) as u64
+                        && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+                    if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+                }
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -890,7 +1471,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -1015,7 +1596,7 @@ enum Job {
     Entry {
         dir: PathBuf,
         pending: Arc<Pending>,
-        disk_index: Arc<OnceLock<DiskIndex>>,
+        backend: Backend,
         name: String,
         blob: Arc<[u8]>,
         replace: bool,
@@ -1040,10 +1621,7 @@ fn writer_count(logical: usize) -> usize {
 }
 
 fn shard(name: &str, count: usize) -> usize {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hash = DefaultHasher::new();
-    name.hash(&mut hash);
-    hash.finish() as usize % count
+    pak_shard_index(&pak_key(name)) % count
 }
 
 fn created_dirs() -> &'static RwLock<HashSet<PathBuf>> {
@@ -1081,7 +1659,7 @@ fn run_writer(
     jobs: Receiver<Job>,
     created: &AtomicBool,
     mut before_job: impl FnMut(),
-    mut entry: impl FnMut(PathBuf, Arc<Pending>, Arc<OnceLock<DiskIndex>>, String, Arc<[u8]>, bool),
+    mut entry: impl FnMut(PathBuf, Arc<Pending>, Backend, String, Arc<[u8]>, bool),
     mut save: impl FnMut(),
 ) {
     for job in jobs {
@@ -1092,13 +1670,13 @@ fn run_writer(
         if let Job::Entry {
             dir,
             pending,
-            disk_index,
+            backend,
             name,
             blob,
             replace,
         } = job
         {
-            entry(dir, pending, disk_index, name, blob, replace);
+            entry(dir, pending, backend, name, blob, replace);
         }
     }
 }
@@ -1223,7 +1801,7 @@ fn keep_with(
     let sent = enqueue(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
-        disk_index: store.disk_index.clone(),
+        backend: store.backend.clone(),
         name: name.to_owned(),
         blob: blob.clone(),
         replace,
@@ -1305,8 +1883,12 @@ fn send(job: Job) -> bool {
                                 normal = want;
                             }
                         },
-                        |dir, pending, disk_index, name, blob, replace| {
-                            write_indexed(&dir, Some(&disk_index), &name, &blob, replace);
+                        |dir, pending, backend, name, blob, replace| {
+                            write_backend(&dir, &backend, &name, &blob, replace);
+                            // Drop `backend` before removing from `pending` so any
+                            // waiter (e.g. test cleanup) sees zero open shard handles
+                            // once `pending` drains.
+                            drop(backend);
                             forget(&pending, &name, &blob);
                         },
                         || {
@@ -1348,8 +1930,40 @@ fn send(job: Job) -> bool {
         .is_ok()
 }
 
+fn write_backend(dir: &Path, backend: &Backend, name: &str, blob: &[u8], replace: bool) {
+    match backend {
+        Backend::Pak(cell) => write_pak(dir, cell, name, blob, replace),
+        Backend::Legacy(disk_index) => write_indexed(dir, Some(disk_index), name, blob, replace),
+    }
+}
+
+fn write_pak(dir: &Path, cell: &OnceLock<PakStore>, name: &str, blob: &[u8], replace: bool) {
+    let _zone = larp_tracy::zone!("pipeline blob: write");
+    let began = Instant::now();
+    let pak = cell.get_or_init(|| PakStore::open(dir));
+    let key = pak_key(name);
+    let result = pak.append(dir, key, blob, replace);
+    COUNTS.write.add(began.elapsed());
+    match result {
+        Ok(Some(bytes)) => {
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add(bytes, Relaxed);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    error = %e,
+                    path = %pak_shard_path(dir, pak_shard_index(&key)).display(),
+                    "pipeline blobs: an entry was not written to .pak shard"
+                );
+            }
+        }
+    }
+}
+
 /// Writes the entry named `name` to a unique temporary path beside it, then
-/// renames it over the target when whole.
+/// renames it over the target when whole (legacy per-file layout for Wine).
 #[cfg(test)]
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     write_indexed(dir, None, name, blob, replace);
@@ -1469,7 +2083,7 @@ pub(crate) fn save_soon() {
     static LAST_LIGHT: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    let lightweight = super::created::waiting_lightweight();
+    let lightweight = super::created::waiting_lightweight() || super::make::waiting_dispatched_compute();
     let written = COUNTS.written.load(Relaxed);
     let plan = plan_save_soon(
         now,
@@ -1508,6 +2122,7 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    let _ = crate::shader_cache::flush_pending(Duration::from_secs(2));
     say("the end");
 }
 

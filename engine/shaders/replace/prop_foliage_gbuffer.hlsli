@@ -120,10 +120,11 @@ struct PSOutput
 
 PSOutput main(PSInput inp)
 {
-    const uint tabA       = ud[2].x;
-    const uint tabB       = ud[2].y;
-    const uint tabC       = ud[2].z;
-    const uint matByteOff = ud[3].z;
+    UD_INIT;
+    const uint tabA       = UD(2).x;
+    const uint tabB       = UD(2).y;
+    const uint tabC       = UD(2).z;
+    const uint matByteOff = UD(3).z;
 
     const float2 uv = inp.tc0.xy;
     const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;

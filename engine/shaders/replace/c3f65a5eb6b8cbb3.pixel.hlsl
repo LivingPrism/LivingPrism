@@ -128,7 +128,8 @@ float2 spvUnpackHalf2x16(uint value)
 
 void frag_main()
 {
-    uint4 _54 = ud[2];
+    UD_INIT;
+    uint4 _54 = UD(2);
     uint _55 = _54.y;
     uint _57 = uint(gl_FragCoord.y);
     uint _58 = uint(gl_FragCoord.x);

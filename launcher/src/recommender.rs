@@ -329,6 +329,18 @@ pub fn guard_frame_rate_for_fg<'a>(frame_rate: &'a str, frame_generation: &str) 
     }
 }
 
+/// Default AMD Anti-Lag 2 policy: `off` when Frame Generation is `off`
+/// (live RX 9070 XT A/B proved Anti-Lag 2's pre-input CPU sleep costs ~1.5 FPS
+/// on non-FG gameplay when the translation layer already has ~4.5 ms prep),
+/// and `on` whenever Frame Generation is active (`frame_generation != "off"`).
+pub fn default_amd_antilag2(frame_generation: &str) -> &'static str {
+    if frame_generation.trim().eq_ignore_ascii_case("off") {
+        "off"
+    } else {
+        "on"
+    }
+}
+
 /// Compute tailored settings and bilingual explanations for the detected hardware & preset.
 pub fn recommend(
     specs: &SystemSpecs,
@@ -484,7 +496,7 @@ pub fn recommend(
             opti.push(s("Spoofing", "Dxgi", "false"));
 
             settings.push(s("picture", "reflex", "off"));
-            settings.push(s("picture", "antilag2", "on"));
+            settings.push(s("picture", "antilag2", "off"));
 
             let is_high_tier =
                 matches!(specs.gpu.arch, GpuArch::Rdna4 | GpuArch::Rdna3) && vram_mb >= 14_000;
@@ -548,11 +560,11 @@ pub fn recommend(
                     amdnr_mode = Some(AmdnrMode::StandardFsrMochi);
 
                     reasons_en.push(format!(
-                        "{} ({vram_gb} GB): Native FSR {mode} + Anti-Lag 2 for crisp image & flat frametimes.",
+                        "{} ({vram_gb} GB): Native FSR {mode} (Anti-Lag 2 off for peak non-FG FPS & flat frametimes).",
                         specs.gpu.arch.badge_label()
                     ));
                     reasons_ar.push(format!(
-                        "بطاقة {} ({vram_gb} GB): وضع FSR {mode} الأصلي مع Anti-Lag 2 لحدة ممتازة وثبات الفريم تايم.",
+                        "بطاقة {} ({vram_gb} GB): وضع FSR {mode} الأصلي (إيقاف Anti-Lag 2 بدون FG لأعلى إطارات وثبات الفريم تايم).",
                         specs.gpu.arch.badge_label()
                     ));
                 }
@@ -856,6 +868,10 @@ pub fn recommend(
     let guarded_fps = guard_frame_rate_for_fg(&eff_fps, &eff_fg);
     if guarded_fps != eff_fps {
         upsert_setting(&mut settings, "picture", "frame_rate", guarded_fps);
+    }
+    // Enforce AMD Anti-Lag 2 default policy: off when FG is off, on whenever FG is active.
+    if specs.gpu.vendor == GpuVendor::Amd {
+        upsert_setting(&mut settings, "picture", "antilag2", default_amd_antilag2(&eff_fg));
     }
 
     Recommendation {
@@ -1212,6 +1228,25 @@ mod tests {
             assert_eq!(ps1_val(&rec, "LARP_ALIAS_SHARE"), Some("0"));
             assert_eq!(ini_val(&rec, "untested", "vrs_enabled"), Some("off"));
             assert_eq!(ini_val(&rec, "picture", "sync_interval"), Some("1"));
+            assert_eq!(ini_val(&rec, "picture", "frame_generation"), Some("off"));
+            assert_eq!(ini_val(&rec, "picture", "antilag2"), Some("off"));
+        }
+    }
+
+    #[test]
+    fn amd_antilag2_defaults_off_without_fg_and_on_with_fg() {
+        assert_eq!(default_amd_antilag2("off"), "off");
+        assert_eq!(default_amd_antilag2(" OFF "), "off");
+        assert_eq!(default_amd_antilag2("on"), "on");
+        assert_eq!(default_amd_antilag2("2x"), "on");
+        assert_eq!(default_amd_antilag2("3x"), "on");
+
+        let amdnr = absent_amdnr();
+        let rx9070xt = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 16_384);
+        for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+            let rec = recommend(&rx9070xt, preset, &amdnr);
+            assert_eq!(ini_val(&rec, "picture", "frame_generation"), Some("off"));
+            assert_eq!(ini_val(&rec, "picture", "antilag2"), Some("off"));
         }
     }
 

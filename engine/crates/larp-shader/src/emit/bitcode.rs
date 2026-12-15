@@ -318,6 +318,11 @@ pub(crate) struct Module {
     /// Used on Windows AMD RDNA 2/3 (`larp-amd` #1077..#1092); left off on RDNA 4 so RX 9000
     /// keeps full uniform-handle scalarization performance.
     keep_non_uniform: bool,
+    /// Explicit DXIL `[WaveSize(N)]` metadata declared for this shader (`None` if untagged).
+    wave_size: Option<u32>,
+    /// True when a compute shader's thread-group size is `< 32` or not a multiple of 32,
+    /// so cooperative 32-lane wave scans (`iter_k += 32`) cannot assume all 32 lanes are active.
+    partial_wave32_group: bool,
 }
 
 /// How many instructions deep the f32 value-range analyses look
@@ -1442,6 +1447,14 @@ impl Module {
     /// Enabled on Windows AMD RDNA 2/3 (`larp-amd` #1077..#1092); off on RDNA 4 / NVIDIA / Intel.
     pub fn set_keep_non_uniform(&mut self, on: bool) {
         self.keep_non_uniform = on;
+    }
+
+    pub(crate) fn set_wave_size(&mut self, wave_size: Option<u32>) {
+        self.wave_size = wave_size;
+    }
+
+    pub(crate) fn set_partial_wave32_group(&mut self, partial: bool) {
+        self.partial_wave32_group = partial;
     }
 
     /// For tests: returns the post-optimisation `nonUniform` boolean argument of

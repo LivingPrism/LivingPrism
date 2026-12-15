@@ -91,12 +91,13 @@ void decode_layer_sample(
 
 PSOutput main(PSInput input) {
     PSOutput output = (PSOutput)0;
+    UD_INIT;
 
     uint obj_idx = uint(input.tc9.x);
     uint obj_base = obj_idx * 64u;
     uint mat_idx = uint(int(5.0f * input.tc9.x));
 
-    RawView rv_x480 = make_raw(table_entry(ud[2].x, 480u));
+    RawView rv_x480 = make_raw(table_entry(UD(2).x, 480u));
 
     uint3 slots = rv_x480.buf.Load3(rv_x480.base + mat_idx * 4u);
     Texture2D<float4> tex0 = ResourceDescriptorHeap[NonUniformResourceIndex(min(slots.x, TITLE_LIMIT))];
@@ -145,7 +146,7 @@ PSOutput main(PSInput input) {
     float2 cuv0 = (saturate(mad(blend_t, input.tc3.zw - input.tc3.xy, input.tc3.xy)) + tile0) * 0.125f;
     float4 c0_t0 = tex0.Sample(s0, cuv0);
 
-    RawView rv_y0 = make_raw(table_entry(ud[2].y, 0u));
+    RawView rv_y0 = make_raw(table_entry(UD(2).y, 0u));
     float y0_0 = quant_f16(asfloat(rv_y0.buf.Load(rv_y0.base)));
 
     float c0_ao = saturate(c0_t0.y * y0_0);
@@ -169,10 +170,10 @@ PSOutput main(PSInput input) {
         acc_ao = mad(w2, c2_ao, acc_ao);
     }
 
-    RawView rv_x1760 = make_raw(table_entry(ud[2].x, 1760u));
+    RawView rv_x1760 = make_raw(table_entry(UD(2).x, 1760u));
     uint x1760_1520 = rv_x1760.buf.Load(rv_x1760.base + 1520u);
 
-    RawView rv_x0 = make_raw(table_entry(ud[2].x, 0u));
+    RawView rv_x0 = make_raw(table_entry(UD(2).x, 0u));
     float3 obj_w36_44 = asfloat(rv_x0.buf.Load3(rv_x0.base + obj_base + 36u));
 
     float op_ao = 2.0f * saturate(acc_ao - obj_w36_44.x);
@@ -196,7 +197,7 @@ PSOutput main(PSInput input) {
 
     float3 c0_t1 = tex1.Sample(s0, cuv0).xyz;
     float4 c0_t2 = tex2.Sample(s0, cuv0);
-    RawView rv_y224 = make_raw(table_entry(ud[2].y, 224u));
+    RawView rv_y224 = make_raw(table_entry(UD(2).y, 224u));
 
     float3 acc_n, acc_rgb;
     float c0_ao_unused, c0_rough, acc_spec;
@@ -236,7 +237,7 @@ PSOutput main(PSInput input) {
 
     float inv_ao = 1.0f / (f16tof32(1678u) + acc_ao);
 
-    RawView rv_x6080 = make_raw(table_entry(ud[2].x, 6080u));
+    RawView rv_x6080 = make_raw(table_entry(UD(2).x, 6080u));
     float4 x6080_32 = asfloat(rv_x6080.buf.Load4(rv_x6080.base + 32u));
     float2 x6080_48 = asfloat(rv_x6080.buf.Load2(rv_x6080.base + 48u));
 
@@ -256,7 +257,7 @@ PSOutput main(PSInput input) {
     float3 n_final = float3(rot_n.x, rot_n.y, acc_n.z);
     float spec_final = spec_norm;
     if (0.0f < obj_w36_44.z) {
-        Texture2D<float4> tex_y192 = ResourceDescriptorHeap[min(table_entry(ud[2].y, 192u), TITLE_LIMIT)];
+        Texture2D<float4> tex_y192 = ResourceDescriptorHeap[min(table_entry(UD(2).y, 192u), TITLE_LIMIT)];
         float2 s_det = tex_y192.SampleLevel(s1, input.tc2.zw, 0.0f).xy;
         float2 w48 = asfloat(rv_x0.buf.Load2(rv_x0.base + obj_base + 48u));
 
@@ -303,7 +304,7 @@ PSOutput main(PSInput input) {
         );
     }
 
-    RawView rv_y128 = make_raw(table_entry(ud[2].y, 128u));
+    RawView rv_y128 = make_raw(table_entry(UD(2).y, 128u));
     float2 y128_8 = asfloat(rv_y128.buf.Load2(rv_y128.base + 8u));
     float2 y128_68 = asfloat(rv_y128.buf.Load2(rv_y128.base + 68u));
     float x1760_1324 = asfloat(rv_x1760.buf.Load(rv_x1760.base + 1324u));

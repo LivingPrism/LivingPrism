@@ -1094,9 +1094,15 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
+        self.m.set_wave_size(self.wave_size);
+        let partial_w32 = self.threads.is_some_and(|t| {
+            let group = t.iter().copied().fold(1u32, u32::saturating_mul);
+            group < 32 || group % 32 != 0
+        });
+        self.m.set_partial_wave32_group(partial_w32);
         let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            if super::w32_barrier_opt() {
+            if super::w32_barrier_opt_for(self.wave_size) {
                 passes |= super::bitcode::opt::W34_BARRIERS;
             }
             self.m.optimise(passes);
@@ -1830,27 +1836,31 @@ mod tests {
     }
 
     #[test]
-    fn w32_barrier_opt_finish_is_nvidia_wave32_only() {
-        struct Reset(Option<bool>, Option<bool>, Option<bool>);
+    fn w32_barrier_opt_finish_unlocks_explicit_amd_wave32_and_keeps_wave64_untouched() {
+        struct Reset(Option<bool>, Option<bool>, Option<bool>, Option<bool>);
         impl Drop for Reset {
             fn drop(&mut self) {
                 super::super::TEST_W32_BARRIER_OPT.set(self.0);
                 super::super::lower::TEST_HOST_WAVE32.set(self.1);
                 super::super::lower::TEST_HOST_NVIDIA.set(self.2);
+                super::super::lower::TEST_HOST_AMD.set(self.3);
             }
         }
         let _guard = Reset(
             super::super::TEST_W32_BARRIER_OPT.get(),
             super::super::lower::TEST_HOST_WAVE32.get(),
             super::super::lower::TEST_HOST_NVIDIA.get(),
+            super::super::lower::TEST_HOST_AMD.get(),
         );
 
-        let build = |nvidia: bool, wave32: bool, opt_on: bool| {
+        let build = |nvidia: bool, amd: bool, wave32: bool, shader_wave: Option<u32>, opt_on: bool| {
             super::super::lower::TEST_HOST_NVIDIA.set(Some(nvidia));
+            super::super::lower::TEST_HOST_AMD.set(Some(amd));
             super::super::lower::TEST_HOST_WAVE32.set(Some(wave32));
             super::super::TEST_W32_BARRIER_OPT.set(Some(opt_on));
             let mut s = Shader::new(false);
             s.threads = Some([64, 1, 1]);
+            s.wave_size = shader_wave;
             let b = s.entry;
             let mode9 = s.m.i32(9);
             let voidt = s.t.void;
@@ -1860,20 +1870,31 @@ mod tests {
             s.finish()
         };
 
-        let amd_w64_off = build(false, false, false);
-        let amd_w64_on = build(false, false, true);
-        let non_nv_w32_on = build(false, true, true);
-        let nv_w32_off = build(true, true, false);
-        let nv_w32_on = build(true, true, true);
-
+        // AMD Wave64 / untagged compute shaders stay bit-exact untouched.
+        let amd_w64_off = build(false, true, false, None, false);
+        let amd_w64_on = build(false, true, false, None, true);
+        let amd_explicit_w64_off = build(false, true, false, Some(64), false);
+        let amd_explicit_w64_on = build(false, true, false, Some(64), true);
         assert_eq!(
             amd_w64_on, amd_w64_off,
-            "LARP_W32_BARRIER_OPT must be a bit-exact no-op on AMD Wave64 hosts"
+            "LARP_W32_BARRIER_OPT must be a bit-exact no-op on untagged AMD Wave64 shaders"
         );
         assert_eq!(
-            non_nv_w32_on, amd_w64_off,
-            "LARP_W32_BARRIER_OPT must be a bit-exact no-op on non-NVIDIA Wave32 hosts"
+            amd_explicit_w64_on, amd_explicit_w64_off,
+            "LARP_W32_BARRIER_OPT must be a bit-exact no-op on explicit AMD WaveSize(64) shaders"
         );
+
+        // AMD explicit `[WaveSize(32)]` stays bit-exact untouched to avoid amdxc64 hangs.
+        let amd_explicit_w32_off = build(false, true, false, Some(32), false);
+        let amd_explicit_w32_on = build(false, true, false, Some(32), true);
+        assert_eq!(
+            amd_explicit_w32_on, amd_explicit_w32_off,
+            "LARP_W32_BARRIER_OPT must stay a bit-exact no-op on AMD even with explicit WaveSize(32)"
+        );
+
+        // NVIDIA Wave32 continues to run W34_BARRIERS as before.
+        let nv_w32_off = build(true, false, true, None, false);
+        let nv_w32_on = build(true, false, true, None, true);
         assert_eq!(nv_w32_off, amd_w64_off);
         assert!(
             nv_w32_on.len() < nv_w32_off.len(),

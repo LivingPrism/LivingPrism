@@ -375,32 +375,61 @@ pub(crate) fn line(frames: f64) {
         drain(Drain::Release),
         drain(Drain::Other),
     );
-    tracing::debug!(
-        "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
-         and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
-         at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
-         {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
-        per(s[CALLS]),
-        per(s[LISTS]),
-        per(s[OTHER]),
-        ms(s[TAKE_US]),
-        present.1,
-        present.0,
-        fence.1,
-        fence.0,
-        release.1,
-        release.0,
-        other.1,
-        other.0,
-        ms(s[FULL_US]),
-        per(s[FULL]),
-        ms(s[RUN_US]),
-        s[DELAY_US] as f64 / 1e3 / runs as f64,
-        s[DELAY_MOST_US] as f64 / 1e3,
-        s[LATE],
-        s[QUEUED_MOST],
-    );
+    if crate::cardzones::times() {
+        tracing::info!(
+            "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
+             and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
+             at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
+             {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
+             enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+            per(s[CALLS]),
+            per(s[LISTS]),
+            per(s[OTHER]),
+            ms(s[TAKE_US]),
+            present.1,
+            present.0,
+            fence.1,
+            fence.0,
+            release.1,
+            release.0,
+            other.1,
+            other.0,
+            ms(s[FULL_US]),
+            per(s[FULL]),
+            ms(s[RUN_US]),
+            s[DELAY_US] as f64 / 1e3 / runs as f64,
+            s[DELAY_MOST_US] as f64 / 1e3,
+            s[LATE],
+            s[QUEUED_MOST],
+        );
+    } else {
+        tracing::debug!(
+            "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
+             and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
+             at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
+             {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
+             enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+            per(s[CALLS]),
+            per(s[LISTS]),
+            per(s[OTHER]),
+            ms(s[TAKE_US]),
+            present.1,
+            present.0,
+            fence.1,
+            fence.0,
+            release.1,
+            release.0,
+            other.1,
+            other.0,
+            ms(s[FULL_US]),
+            per(s[FULL]),
+            ms(s[RUN_US]),
+            s[DELAY_US] as f64 / 1e3 / runs as f64,
+            s[DELAY_MOST_US] as f64 / 1e3,
+            s[LATE],
+            s[QUEUED_MOST],
+        );
+    }
 }
 
 #[cfg(test)]

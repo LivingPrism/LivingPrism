@@ -57,9 +57,10 @@ struct PSIn
 
 uint2 main(PSIn inp) : SV_Target0
 {
-    const uint tab0        = ud[2].x;
-    const uint flagBits    = ud[2].z;
-    const uint hairInstIdx = ud[3].y;
+    UD_INIT;
+    const uint tab0        = UD(2).x;
+    const uint flagBits    = UD(2).z;
+    const uint hairInstIdx = UD(3).y;
 
     uint px = uint(inp.pos.x);
     uint py = uint(inp.pos.y);

@@ -139,8 +139,9 @@ fn disk(root: &Path, identity: WindowsIdentity) -> Store {
     Store::new(root, Scope::NativeWindows(Some(identity)), CAP)
 }
 
-fn entry(store: &Store) -> PathBuf {
-    path_of(store.entries.as_deref().unwrap(), PSO)
+fn shard_file(store: &Store, name: &str) -> PathBuf {
+    let dir = store.entries.as_deref().unwrap();
+    pak_shard_path(dir, pak_shard_index(&pak_key(name)))
 }
 
 /// How long the writer may take to finish a store's entries before the
@@ -154,20 +155,21 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 /// (it takes each off `store.pending` once written, or once its write
 /// failed), then asserts that the entry on disk is `blob`.
 fn await_persistence(store: &Store, blob: &[u8]) {
-    let path = entry(store);
+    let shard = shard_file(store, PSO);
     let began = Instant::now();
     while !store.pending.lock().unwrap().is_empty() {
         assert!(
             began.elapsed() < HANG_GUARD,
-            "the writer still had {path:?} after {HANG_GUARD:?}"
+            "the writer still had {shard:?} after {HANG_GUARD:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let bytes = [header(blob).as_slice(), blob].concat();
-    assert!(
-        fs::read(&path).is_ok_and(|actual| actual == bytes),
-        "entry did not reach disk: {path:?}"
-    );
+    assert!(shard.is_file(), "shard file did not reach disk: {shard:?}");
+    match read(store, PSO) {
+        Found::Blob(actual) => assert_eq!(&*actual, blob, "persisted blob mismatch in {shard:?}"),
+        Found::Absent => panic!("entry absent after writer drained: {shard:?}"),
+        Found::Damaged => panic!("entry damaged after writer drained: {shard:?}"),
+    }
 }
 
 #[test]
@@ -314,13 +316,17 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     }
 
     let a = disk(&scratch.0, A);
-    let path = entry(&a);
+    assert!(
+        a.on_disk(PSO),
+        "prewarm index sees the persisted entry before runtime corruption"
+    );
+    let path = shard_file(&a, PSO);
     let mut broken = fs::read(&path).unwrap();
-    broken[HEADER] ^= 1;
+    broken[PAK_RECORD_HEADER] ^= 1;
     fs::write(&path, broken).unwrap();
     assert!(
         a.on_disk(PSO),
-        "prewarm stat still sees a file of the expected size"
+        "cached index still sees entry until seek_read verifies checksum"
     );
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Compiled]); // The failed checksum stopped the driver call.
@@ -332,7 +338,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true);
+    write_backend(a.entries.as_deref().unwrap(), &a.backend, PSO, incompatible, true);
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -546,8 +552,11 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
 #[test]
 fn disk_index_parallel_scan_indexes_buckets_ignores_short_files_and_supports_invalidation() {
     let scratch = Scratch::new();
-    let store = disk(&scratch.0, A);
+    let store = Store::new(&scratch.0, Scope::Wine { pix: false, vkd3d: None }, CAP);
     let dir = store.entries.as_deref().unwrap();
+    let Backend::Legacy(disk_index) = &store.backend else {
+        panic!("Wine store must use Legacy DiskIndex backend");
+    };
 
     // Populate 24 valid 32-hex entries across 12 distinct buckets (exercises the 8-thread scan).
     let keys: Vec<String> = (0u8..24)
@@ -568,16 +577,16 @@ fn disk_index_parallel_scan_indexes_buckets_ignores_short_files_and_supports_inv
     fs::write(dir.join("nothex").join("ignored"), vec![0u8; HEADER + 32]).unwrap();
 
     // Lazy init: not scanned before the first `on_disk` lookup.
-    assert!(store.disk_index.get().is_none());
+    assert!(disk_index.get().is_none());
     for key in &keys {
         assert!(store.on_disk(key), "indexed key {key} must report on_disk");
     }
-    assert!(store.disk_index.get().is_some());
+    assert!(disk_index.get().is_some());
     assert!(!store.on_disk(truncated_key), "header-only file must not be indexed");
     assert!(!store.on_disk("ff000000000000000000000000000099"));
 
-    // Per-store isolation: a different Windows identity does not see store A's DiskIndex.
-    let other = disk(&scratch.0, WindowsIdentity { driver: 99, ..A });
+    // Per-store isolation: a different scope does not see store's DiskIndex.
+    let other = Store::new(&scratch.0, Scope::Wine { pix: true, vkd3d: None }, CAP);
     assert!(!other.on_disk(&keys[0]));
 
     // If a file vanishes or becomes corrupt after scanning, `invalidate_indexed` evicts it.
@@ -589,7 +598,7 @@ fn disk_index_parallel_scan_indexes_buckets_ignores_short_files_and_supports_inv
     // Writing a new entry after initialization updates the live DiskIndex immediately.
     let fresh_key = "ab000000000000000000000000000042";
     assert!(!store.on_disk(fresh_key));
-    write_indexed(dir, Some(&store.disk_index), fresh_key, b"fresh-payload", false);
+    write_indexed(dir, Some(disk_index), fresh_key, b"fresh-payload", false);
     assert!(store.on_disk(fresh_key));
     assert_eq!(parse_hex::<1>("nothex"), None);
     assert_eq!(parse_hex::<1>("a"), None);
@@ -633,7 +642,7 @@ fn sharded_writer_count_queue_cap_and_save_priority() {
     tx.send(Job::Entry {
         dir: store.entries.clone().unwrap(),
         pending: store.pending.clone(),
-        disk_index: store.disk_index.clone(),
+        backend: store.backend.clone(),
         name: PSO.to_owned(),
         blob: Arc::from(BLOB_A),
         replace: false,
@@ -657,4 +666,247 @@ fn sharded_writer_count_queue_cap_and_save_priority() {
     let failed = keep_with(&store, PSO, Arc::from(BLOB_B), false, |_| false);
     assert!(!failed);
     assert!(!store.pending.lock().unwrap().contains_key(PSO));
+}
+
+#[test]
+fn pak_v3_directory_includes_d3d12core_and_uses_shard_files_without_tmp_or_buckets() {
+    let scratch = Scratch::new();
+    let id1 = WindowsIdentity { d3d12core: 0xaaaa_bbbb_cccc_dddd, ..A };
+    let id2 = WindowsIdentity { d3d12core: 0x1111_2222_3333_4444, ..A };
+    let s1 = disk(&scratch.0, id1);
+    let s2 = disk(&scratch.0, id2);
+    let dir1 = s1.entries.as_deref().unwrap();
+    let dir2 = s2.entries.as_deref().unwrap();
+    let name1 = dir1.file_name().unwrap().to_str().unwrap();
+    let name2 = dir2.file_name().unwrap().to_str().unwrap();
+    assert!(name1.starts_with("blobs-windows-v3-"));
+    assert!(name1.contains("aaaabbbbccccdddd"));
+    assert!(name2.contains("1111222233334444"));
+    assert_ne!(dir1, dir2);
+
+    let driver = Driver::default();
+    driver.request(&s1, BLOB_A, false);
+    await_persistence(&s1, BLOB_A);
+    assert!(!s2.on_disk(PSO), "distinct d3d12core hash must isolate .pak store");
+
+    // Verify ONLY `shard-{x}.pak` exists in `dir1` (zero `.tmp` files, zero `00..ff` subdirs).
+    let entries: Vec<_> = fs::read_dir(dir1).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(entries.len(), 1);
+    let file_name = entries[0].file_name();
+    let file_name = file_name.to_str().unwrap();
+    assert!(entries[0].file_type().unwrap().is_file());
+    assert!(
+        file_name.starts_with("shard-") && file_name.ends_with(".pak"),
+        "expected shard-*.pak, got {file_name}"
+    );
+}
+
+#[test]
+fn pak_crash_truncation_recovers_torn_header_and_torn_payload_tails() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("pak-crash-trunc");
+    let pak = PakStore::open(&dir);
+
+    // 3 keys landing in the exact same shard (low nibble 0x5).
+    let k1 = pak_key("05000000000000000000000000000001");
+    let k2 = pak_key("15000000000000000000000000000002");
+    let k3 = pak_key("25000000000000000000000000000003");
+    let k4 = pak_key("35000000000000000000000000000004");
+    assert_eq!(pak_shard_index(&k1), 5);
+    assert_eq!(pak_shard_index(&k2), 5);
+    assert_eq!(pak_shard_index(&k3), 5);
+    assert_eq!(pak_shard_index(&k4), 5);
+
+    pak.append(&dir, k1, b"blob-one", false).unwrap();
+    pak.append(&dir, k2, b"blob-two-longer", false).unwrap();
+    pak.append(&dir, k3, b"blob-three", false).unwrap();
+    drop(pak);
+
+    let shard_path = pak_shard_path(&dir, 5);
+    let good_len = fs::metadata(&shard_path).unwrap().len();
+
+    // Case 1: Append a truncated 12-byte partial header (simulating hard kill mid-header).
+    {
+        let mut f = OpenOptions::new().append(true).open(&shard_path).unwrap();
+        f.write_all(&[b'L', b'P', b'B', b'3', 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    }
+    assert!(fs::metadata(&shard_path).unwrap().len() > good_len);
+    let reopened = PakStore::open(&dir);
+    assert_eq!(
+        fs::metadata(&shard_path).unwrap().len(),
+        good_len,
+        "startup scan must truncate partial header tail cleanly"
+    );
+    assert!(matches!(reopened.read(&k1), Found::Blob(b) if &*b == b"blob-one"));
+    assert!(matches!(reopened.read(&k2), Found::Blob(b) if &*b == b"blob-two-longer"));
+    assert!(matches!(reopened.read(&k3), Found::Blob(b) if &*b == b"blob-three"));
+    drop(reopened);
+
+    // Case 2: Append a full valid header claiming 100 payload bytes, but only 20 payload bytes written.
+    {
+        let mut f = OpenOptions::new().append(true).open(&shard_path).unwrap();
+        let fake_payload = vec![0xCDu8; 100];
+        let crc = pak_checksum(&k4, &fake_payload);
+        f.write_all(PAK_MAGIC).unwrap();
+        f.write_all(&k4).unwrap();
+        f.write_all(&100u32.to_le_bytes()).unwrap();
+        f.write_all(&crc.to_le_bytes()).unwrap();
+        f.write_all(&fake_payload[..20]).unwrap();
+    }
+    let reopened = PakStore::open(&dir);
+    assert_eq!(
+        fs::metadata(&shard_path).unwrap().len(),
+        good_len,
+        "startup scan must truncate partial payload tail cleanly"
+    );
+    assert!(!reopened.contains(&k4));
+    assert!(matches!(reopened.read(&k3), Found::Blob(b) if &*b == b"blob-three"));
+
+    // Subsequent append after truncation lands cleanly at `good_len` and persists.
+    reopened.append(&dir, k4, b"blob-four-after-recovery", false).unwrap();
+    drop(reopened);
+    let final_open = PakStore::open(&dir);
+    assert!(matches!(final_open.read(&k4), Found::Blob(b) if &*b == b"blob-four-after-recovery"));
+}
+
+#[test]
+fn pak_corrupt_record_recovery_handles_tail_and_middle_corruption() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("pak-corrupt");
+    let pak = PakStore::open(&dir);
+
+    let k1 = pak_key("0a000000000000000000000000000001");
+    let k2 = pak_key("1a000000000000000000000000000002");
+    let k3 = pak_key("2a000000000000000000000000000003");
+    pak.append(&dir, k1, b"first-valid-blob", false).unwrap();
+    pak.append(&dir, k2, b"second-valid-blob", false).unwrap();
+    let len_after_two = fs::metadata(pak_shard_path(&dir, 0xA)).unwrap().len();
+    pak.append(&dir, k3, b"third-will-corrupt", false).unwrap();
+    drop(pak);
+
+    let shard_path = pak_shard_path(&dir, 0xA);
+
+    // 1. Corrupt a byte in the trailing record's payload -> truncated cleanly on startup scan.
+    let mut bytes = fs::read(&shard_path).unwrap();
+    let last_idx = bytes.len() - 1;
+    bytes[last_idx] ^= 0xFF;
+    fs::write(&shard_path, &bytes).unwrap();
+
+    let reopened = PakStore::open(&dir);
+    assert_eq!(
+        fs::metadata(&shard_path).unwrap().len(),
+        len_after_two,
+        "corrupt trailing record must be truncated back to last_good_offset"
+    );
+    assert!(matches!(reopened.read(&k1), Found::Blob(b) if &*b == b"first-valid-blob"));
+    assert!(matches!(reopened.read(&k2), Found::Blob(b) if &*b == b"second-valid-blob"));
+    assert!(matches!(reopened.read(&k3), Found::Absent));
+    drop(reopened);
+
+    // 2. Corrupt a byte in the FIRST (middle) record while record 2 remains intact.
+    let mut bytes = fs::read(&shard_path).unwrap();
+    bytes[PAK_RECORD_HEADER] ^= 0xFF;
+    fs::write(&shard_path, &bytes).unwrap();
+
+    let reopened = PakStore::open(&dir);
+    assert!(matches!(reopened.read(&k1), Found::Absent), "corrupt middle record must not be indexed");
+    assert!(
+        matches!(reopened.read(&k2), Found::Blob(b) if &*b == b"second-valid-blob"),
+        "intact record following corrupt middle record must survive"
+    );
+    // Re-appending `k1` repairs it permanently across restarts.
+    reopened.append(&dir, k1, b"first-repaired-blob", true).unwrap();
+    drop(reopened);
+
+    let final_open = PakStore::open(&dir);
+    assert!(matches!(final_open.read(&k1), Found::Blob(b) if &*b == b"first-repaired-blob"));
+    assert!(matches!(final_open.read(&k2), Found::Blob(b) if &*b == b"second-valid-blob"));
+}
+
+#[test]
+fn pak_concurrent_reads_and_writes_across_all_16_shards() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("pak-concurrent");
+    let pak = Arc::new(PakStore::open(&dir));
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 32;
+
+    std::thread::scope(|scope| {
+        for t in 0..THREADS {
+            let pak = Arc::clone(&pak);
+            let dir = &dir;
+            scope.spawn(move || {
+                for i in 0..PER_THREAD {
+                    let shard_nibble = (t * PER_THREAD + i) % PAK_SHARDS;
+                    let name = format!("{:02x}{:014x}{:016x}", shard_nibble, t, i);
+                    let key = pak_key(&name);
+                    let payload = format!("thread-{t}-entry-{i}-payload").into_bytes();
+                    pak.append(dir, key, &payload, false).unwrap();
+                    // Immediate concurrent lock-free seek_read must match byte-for-byte.
+                    match pak.read(&key) {
+                        Found::Blob(got) => assert_eq!(&*got, payload.as_slice()),
+                        other => panic!("unexpected read result for {name}: {}", matches!(other, Found::Damaged)),
+                    }
+                }
+            });
+        }
+    });
+    drop(pak);
+
+    // Every single one of the 16 shard files must exist on disk.
+    for s in 0..PAK_SHARDS {
+        assert!(pak_shard_path(&dir, s).is_file(), "shard-{s:x}.pak missing");
+    }
+
+    // Reopen from scratch and verify all 256 entries survive startup scan + seek_read.
+    let reopened = PakStore::open(&dir);
+    for t in 0..THREADS {
+        for i in 0..PER_THREAD {
+            let shard_nibble = (t * PER_THREAD + i) % PAK_SHARDS;
+            let name = format!("{:02x}{:014x}{:016x}", shard_nibble, t, i);
+            let key = pak_key(&name);
+            let expected = format!("thread-{t}-entry-{i}-payload");
+            assert!(reopened.contains(&key));
+            assert!(matches!(reopened.read(&key), Found::Blob(got) if &*got == expected.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn compute_warming_skips_when_blob_is_already_on_disk() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let calls = RefCell::new(Vec::new());
+    let run = |warmup: bool| {
+        unless_on_disk(warmup, || {
+            pipeline_in(
+                Some(&store),
+                PSO,
+                "compute",
+                |cached| {
+                    calls.borrow_mut().push(cached.is_some());
+                    Ok(Arc::<[u8]>::from(BLOB_A))
+                },
+                |pso| Ok(pso.clone()),
+            )
+        })
+    };
+    // Cold warmup compiles compute PSO and persists its blob.
+    let (res, skipped) = run(true);
+    assert!(!skipped);
+    assert_eq!(&*res.unwrap(), BLOB_A);
+    assert_eq!(calls.take(), [false]);
+    await_persistence(&store, BLOB_A);
+
+    // Warm deferred compute (`warming = true`) passes over cleanly once blob is on disk.
+    let (res, skipped) = run(true);
+    assert!(skipped);
+    assert_eq!(res.unwrap_err().code(), E_ABORT);
+    assert!(calls.take().is_empty());
+
+    // First actual dispatch (`warming = false`) loads synchronously from the `.pak` blob.
+    let (res, skipped) = run(false);
+    assert!(!skipped);
+    assert_eq!(&*res.unwrap(), BLOB_A);
+    assert_eq!(calls.take(), [true]);
 }
