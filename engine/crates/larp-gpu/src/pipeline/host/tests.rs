@@ -140,9 +140,11 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
 }
 
 #[test]
-fn amd_root_optimizations_stay_off_for_non_amd() {
+fn amd_root_optimizations_and_cross_vendor_deny_unused_stages() {
     assert!(!super::constants_first(false));
-    assert!(!super::deny_unused_stages(false));
+    assert!(super::constants_first(true));
+    assert!(super::deny_unused_stages(false));
+    assert!(super::deny_unused_stages(true));
 }
 
 #[test]

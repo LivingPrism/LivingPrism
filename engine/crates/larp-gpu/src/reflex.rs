@@ -360,25 +360,55 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
-fn parse_sleep_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// Policy for `LARP_REFLEX_SLEEP`:
+/// - `Auto` (default / unset / empty / `auto`): calls the driver's pre-tick
+///   sleep normally and under Streamline, but skips `NvAPI_D3D_Sleep` while
+///   direct NGX `dlssfg` is active so Reflex PCL markers stay live without the
+///   24-FPS VRR feedback sleep trap.
+/// - `ForceOn` (`1` / `on` / `true` / `yes`): always calls driver sleep.
+/// - `ForceOff` (`0` / `off` / `false` / `no`): never calls driver sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepPolicy {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+fn parse_sleep_policy(value: Option<&str>) -> SleepPolicy {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => SleepPolicy::ForceOff,
+        Some("1" | "on" | "true" | "yes") => SleepPolicy::ForceOn,
+        _ => SleepPolicy::Auto,
+    }
+}
+
+#[inline]
+fn should_sleep(policy: SleepPolicy, streamline: bool, direct_dlssfg_active: bool) -> bool {
+    match policy {
+        SleepPolicy::ForceOff => false,
+        SleepPolicy::ForceOn => true,
+        SleepPolicy::Auto => streamline || !direct_dlssfg_active,
+    }
 }
 
 /// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
-fn sleep_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
-        if !on {
+/// default `auto`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
+/// PCL frame markers active without pre-tick sleep; `LARP_REFLEX_SLEEP=1` forces
+/// pre-tick sleep even while direct NGX `dlssfg` is active.
+fn sleep_policy() -> SleepPolicy {
+    static POLICY: OnceLock<SleepPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let policy = parse_sleep_policy(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        if policy == SleepPolicy::ForceOff {
             tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Reflex & PCL markers remain active"
+            );
+        } else if policy == SleepPolicy::ForceOn {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep forced on (LARP_REFLEX_SLEEP=1)"
             );
         }
-        on
+        policy
     })
 }
 
@@ -387,7 +417,9 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    let policy = sleep_policy();
+    let direct_dlssfg = !api.streamline && crate::dlssfg::direct_ngx_active();
+    if should_sleep(policy, api.streamline, direct_dlssfg) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -400,6 +432,14 @@ pub fn tick_begin() {
             REFUSED.fetch_add(1, Relaxed);
         }
         slept(before.elapsed().as_micros() as u64);
+    } else if direct_dlssfg && policy == SleepPolicy::Auto {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "Reflex: skipping NvAPI_D3D_Sleep while direct NGX DLSS frame generation is active \
+                 (PCL markers remain active; set LARP_REFLEX_SLEEP=1 to override)"
+            );
+        }
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -566,17 +606,30 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{SleepPolicy, parse_sleep_policy, should_sleep};
 
     #[test]
-    fn reflex_sleep_defaults_on_and_honors_disable_values() {
-        assert!(parse_sleep_enabled(None));
-        assert!(parse_sleep_enabled(Some("")));
-        assert!(parse_sleep_enabled(Some("1")));
-        assert!(parse_sleep_enabled(Some("true")));
-        assert!(!parse_sleep_enabled(Some("0")));
-        assert!(!parse_sleep_enabled(Some("off")));
-        assert!(!parse_sleep_enabled(Some("FALSE")));
-        assert!(!parse_sleep_enabled(Some(" no ")));
+    fn reflex_sleep_policy_skips_direct_dlssfg_by_default_and_honors_overrides() {
+        assert_eq!(parse_sleep_policy(None), SleepPolicy::Auto);
+        assert_eq!(parse_sleep_policy(Some("")), SleepPolicy::Auto);
+        assert_eq!(parse_sleep_policy(Some("auto")), SleepPolicy::Auto);
+        assert_eq!(parse_sleep_policy(Some("1")), SleepPolicy::ForceOn);
+        assert_eq!(parse_sleep_policy(Some("true")), SleepPolicy::ForceOn);
+        assert_eq!(parse_sleep_policy(Some("0")), SleepPolicy::ForceOff);
+        assert_eq!(parse_sleep_policy(Some("off")), SleepPolicy::ForceOff);
+        assert_eq!(parse_sleep_policy(Some("FALSE")), SleepPolicy::ForceOff);
+        assert_eq!(parse_sleep_policy(Some(" no ")), SleepPolicy::ForceOff);
+
+        // Auto: sleeps when FG is off or Streamline owns FG; skips under direct NGX dlssfg.
+        assert!(should_sleep(SleepPolicy::Auto, false, false));
+        assert!(should_sleep(SleepPolicy::Auto, true, false));
+        assert!(should_sleep(SleepPolicy::Auto, true, true));
+        assert!(!should_sleep(SleepPolicy::Auto, false, true));
+
+        // Explicit LARP_REFLEX_SLEEP=1 overrides direct NGX dlssfg skip.
+        assert!(should_sleep(SleepPolicy::ForceOn, false, true));
+        // Explicit LARP_REFLEX_SLEEP=0 disables sleep everywhere.
+        assert!(!should_sleep(SleepPolicy::ForceOff, false, false));
+        assert!(!should_sleep(SleepPolicy::ForceOff, true, false));
     }
 }

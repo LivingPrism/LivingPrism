@@ -82,6 +82,7 @@ impl Hasher for FxHasher {
 }
 
 pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -303,7 +304,7 @@ pub(crate) struct Module {
     /// Individual instructions pinned strictly IEEE-exact (skipping `FMad`
     /// contraction and LLVM `fast` flags without pulling their backward cone
     /// into strict mode), used by `LARP_FMA_SPLIT`.
-    pinned_strict: Vec<u32>,
+    pinned_strict: FxHashSet<u32>,
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (only when `fast_fp` is on).
     allow_fmad_contract: bool,
@@ -1420,7 +1421,7 @@ impl Module {
     /// into strict mode.
     pub fn pin_strict(&mut self, v: V) {
         if let V::Inst(idx) = v {
-            self.pinned_strict.push(idx);
+            self.pinned_strict.insert(idx);
         }
     }
 

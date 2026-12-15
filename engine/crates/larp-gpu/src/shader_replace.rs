@@ -312,11 +312,12 @@ const RETIRED: &[(&str, &str)] = &[
 
 /// Non-`USER_ZERO` hand-written graphics-stage replacement shaders retired ONLY
 /// on NVIDIA GPUs (their constant-row cbuffer reads bypass the `#2811` NVIDIA
-/// `USER_ZERO` fix, causing black objects, red foliage flicker, and tree model
-/// swapping on NVIDIA). Kept 100% active on AMD RDNA 2/3/3.5/4 (preserving fast
-/// `43e24028`, `7c649c42`, `456f02b5`, and Zero-GS Tiled Lighting) and Intel;
-/// compute replacements stay active on all vendors.
-const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[
+/// `USER_ZERO` fix, causing black objects, black tiles, red foliage flicker,
+/// and swapped textures/models on NVIDIA drivers 566–621). Kept 100% active on
+/// AMD RDNA 2/3/3.5/4 (preserving fast `43e24028`, `7c649c42`, `456f02b5`, and
+/// Zero-GS Tiled Lighting) and Intel; compute replacements stay active on all
+/// vendors.
+pub const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[
     ("456f02b52910aabc", "pixel"),
     ("7c649c422f6208e4", "pixel"),
     ("64ea0f3428db6a24", "pixel"),
@@ -324,6 +325,13 @@ const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[
     ("43e24028d4a1faef", "pixel"),
     ("43fc2af1f70920f1", "pixel"),
     ("2d0cace65bc05bb2", "pixel"),
+    ("1cd9bc634417a981", "pixel"),
+    ("78a7a69c077ecfdc", "pixel"),
+    ("3084ebdc38f9b9ec", "pixel"),
+    ("41a3abc010f0e04d", "pixel"),
+    ("59b1ba494f18c894", "pixel"),
+    ("d9fcb8a4425fc59b", "pixel"),
+    ("c3f65a5eb6b8cbb3", "pixel"),
     ("e732a8b4bea4c0dd", "vertex"),
     ("1d7b30217b395cd8", "vertex"),
     ("23f70fe3863757dc", "vertex"),
@@ -331,6 +339,9 @@ const NVIDIA_RETIRED_GRAPHICS: &[(&str, &str)] = &[
     ("72c739b61097456d", "vertex"),
     ("f841ad74ec6e7367", "mesh"),
     ("5bd95fdec765c0d6", "mesh"),
+    ("89a622617919c92a", "mesh"),
+    ("a6a6702e5c2a8ba9", "mesh"),
+    ("adc5c689b0552cc2", "mesh"),
 ];
 
 fn retired_globally(hash: &str, stage: &str) -> bool {
@@ -1072,6 +1083,14 @@ enum NvidiaShadowPolicy {
 // - 40,636 bytes: DXC 1.8.2502.11 / Windows SDK 10.0.26100.0 (upstream #5603 / VODKA #939)
 // - 40,632 bytes (1M heap) / 40,488 bytes (2M heap): LivingPrism dual-heap `-O3 -HV 2021 -enable-16bit-types -Qstrip_reflect -Qstrip_debug`
 // These do not trigger the #249 NVIDIA Blackwell 616-620 compiler OOM (#939).
+//
+// Structural ceiling for DXC-version-independent detection:
+// - Structured `-O3` builds are ~40 KiB across DXC versions (~39 KiB bitcode).
+// - Structured `-Od` builds are ~114 KiB; legacy flat OOM `-O3` builds (the
+//   6,548-line pre-#5603 shader that OOMs Blackwell `ptxas`) are ~173 KiB.
+const STRUCTURED_SHADOW_MAX_CONTAINER_BYTES: usize = 96 * 1024;
+const STRUCTURED_SHADOW_MAX_BITCODE_BYTES: usize = 80 * 1024;
+
 const STRUCTURED_SHADOW_DXC18: [u8; 16] = [
     0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
 ];
@@ -1086,12 +1105,31 @@ const STRUCTURED_SHADOW_LP_2M: [u8; 16] = [
 ];
 
 fn structured_shadow(bytes: &[u8]) -> bool {
-    match bytes.len() {
+    let known_digest = match bytes.len() {
         40_636 => bytes[4..20] == STRUCTURED_SHADOW_DXC18 || bytes[4..20] == STRUCTURED_SHADOW_WINSDK,
         40_632 => bytes[4..20] == STRUCTURED_SHADOW_LP_1M,
         40_488 => bytes[4..20] == STRUCTURED_SHADOW_LP_2M,
         _ => false,
+    };
+    if known_digest {
+        return true;
     }
+    if bytes.len() > STRUCTURED_SHADOW_MAX_CONTAINER_BYTES {
+        return false;
+    }
+    let Ok(container) = Container::parse(bytes) else {
+        return false;
+    };
+    if container.size != bytes.len() {
+        return false;
+    }
+    let Some(part) = container.part(FourCC::DXIL) else {
+        return false;
+    };
+    let Ok(program) = DxilProgram::parse(part.data) else {
+        return false;
+    };
+    program.kind == ShaderKind::Compute && program.bitcode.len() <= STRUCTURED_SHADOW_MAX_BITCODE_BYTES
 }
 
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
@@ -1762,7 +1800,24 @@ mod env_tests {
         }
         assert!(NVIDIA_RETIRED_GRAPHICS.contains(&("456f02b52910aabc", "pixel")));
         assert!(NVIDIA_RETIRED_GRAPHICS.contains(&("7c649c422f6208e4", "pixel")));
-        assert_eq!(NVIDIA_RETIRED_GRAPHICS.len(), 14);
+        for &(hash, stage) in &[
+            ("1cd9bc634417a981", "pixel"),
+            ("78a7a69c077ecfdc", "pixel"),
+            ("3084ebdc38f9b9ec", "pixel"),
+            ("41a3abc010f0e04d", "pixel"),
+            ("59b1ba494f18c894", "pixel"),
+            ("d9fcb8a4425fc59b", "pixel"),
+            ("89a622617919c92a", "mesh"),
+            ("a6a6702e5c2a8ba9", "mesh"),
+            ("adc5c689b0552cc2", "mesh"),
+            ("c3f65a5eb6b8cbb3", "pixel"),
+        ] {
+            assert!(
+                NVIDIA_RETIRED_GRAPHICS.contains(&(hash, stage)),
+                "{hash}.{stage} must be retired on NVIDIA"
+            );
+        }
+        assert_eq!(NVIDIA_RETIRED_GRAPHICS.len(), 24);
         for &(hash, stage) in NVIDIA_RETIRED_GRAPHICS {
             assert!(
                 retired_for_vendor(hash, stage, true),
@@ -1776,6 +1831,32 @@ mod env_tests {
         // Compute replacements remain active on NVIDIA too.
         assert!(!retired_for_vendor("43ce3255529b200a", "compute", true));
         assert!(!retired_for_vendor("43e24028d4a1faef", "compute", true));
+    }
+
+    fn synthetic_dxil_container(kind_raw: u16, bitcode_len: usize) -> Vec<u8> {
+        let bitcode_padded = (bitcode_len + 3) & !3;
+        let part_len = 24 + bitcode_padded;
+        let total_len = 36 + 8 + part_len;
+        let mut bytes = Vec::with_capacity(total_len);
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0x55u8; 16]); // arbitrary unknown DXC digest
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(total_len as u32).to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"DXIL");
+        bytes.extend_from_slice(&(part_len as u32).to_le_bytes());
+        let version = ((kind_raw as u32) << 16) | (6 << 4) | 6;
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&((part_len / 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"DXIL");
+        bytes.extend_from_slice(&0x106u32.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&(bitcode_len as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
+        bytes.resize(total_len, 0);
+        bytes
     }
 
     #[test]
@@ -1804,6 +1885,20 @@ mod env_tests {
         let mut legacy = vec![0u8; 40_636];
         legacy[4] = 0xAA;
         assert!(!structured_shadow(&legacy));
+
+        // Any DXC version compiling the structured compute shader to a compact
+        // DXIL container (~40 KiB) passes without needing a hardcoded digest.
+        let compact_compute = synthetic_dxil_container(5, 40_000);
+        assert!(structured_shadow(&compact_compute));
+
+        // Legacy flat OOM (-O3, ~173 KiB) or -Od (~114 KiB) exceeds the compact
+        // structured ceiling and is still rejected on Blackwell 616-620.
+        let oversized_compute = synthetic_dxil_container(5, 110_000);
+        assert!(!structured_shadow(&oversized_compute));
+
+        // Non-compute DXIL containers are never accepted as the structured shadow compute shader.
+        let compact_pixel = synthetic_dxil_container(0, 40_000);
+        assert!(!structured_shadow(&compact_pixel));
 
         assert_eq!(
             nvidia_shadow_policy_with_structured("191ecaed66eea3b1", "compute", None, Some(61742), true, true, true),

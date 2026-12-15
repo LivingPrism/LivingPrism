@@ -72,6 +72,7 @@ struct HostEmitFlags {
     compute_wave32: bool,
     w32_barrier_opt: bool,
     plain_ints: bool,
+    share_rayquery: bool,
 }
 
 impl HostEmitFlags {
@@ -84,6 +85,7 @@ impl HostEmitFlags {
             compute_wave32: larp_shader::emit::compute_wave32_enabled(),
             w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
             plain_ints: larp_shader::emit::plain_ints_enabled(),
+            share_rayquery: larp_shader::emit::share_rayquery_enabled(),
         }
     }
 
@@ -96,6 +98,7 @@ impl HostEmitFlags {
             u8::from(self.compute_wave32),
             u8::from(self.w32_barrier_opt),
             u8::from(self.plain_ints),
+            u8::from(self.share_rayquery),
         ]);
     }
 }
@@ -152,6 +155,8 @@ fn build() -> &'static [u8; 32] {
         hash.update(larp_shader::emit::coherent_views_cache_tag().as_bytes());
         hash.update(&[0]);
         hash.update(larp_shader::emit::selective_fast_fp_cache_tag().as_bytes());
+        hash.update(&[0]);
+        hash.update(larp_shader::emit::fma_split_cache_tag().as_bytes());
         hash.update(&[0]);
         hash.update(larp_shader::emit::mesh_exact_setting().0.name().as_bytes());
         hash.update(&[0]);
@@ -674,9 +679,10 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
         compute_wave32: false,
         w32_barrier_opt: false,
         plain_ints: false,
+        share_rayquery: false,
     };
     let base_d = digest(base);
-    let flips: [(&str, fn(&mut HostEmitFlags)); 7] = [
+    let flips: [(&str, fn(&mut HostEmitFlags)); 8] = [
         ("host_is_amd", |f| f.host_is_amd = true),
         ("host_is_amd_rdna4", |f| f.host_is_amd_rdna4 = true),
         ("amd_strict_fp", |f| f.amd_strict_fp = true),
@@ -684,6 +690,7 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
         ("compute_wave32", |f| f.compute_wave32 = true),
         ("w32_barrier_opt", |f| f.w32_barrier_opt = true),
         ("plain_ints", |f| f.plain_ints = true),
+        ("share_rayquery", |f| f.share_rayquery = true),
     ];
     for (name, flip) in flips {
         let mut mutated = base;
@@ -697,6 +704,7 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
         "LARP_COMPUTE_WAVE32",
         "LARP_W32_BARRIER_OPT",
         "LARP_PLAIN_INTS",
+        "LARP_FMA_SPLIT",
     ] {
         assert!(
             larp_shader::SWITCHES.contains(&required),

@@ -880,8 +880,8 @@ enum PtrRoot {
 ///    `(m2 & m1) == m2` drops `B2`.
 /// 2. After a covering group+TGSM anchor, a second group+TGSM sync between
 ///    LDS reads is redundant before another covering sync or return. At return
-///    the second sync may also precede non-LDS output stores: the anchor ordered
-///    all earlier writes and only LDS or fixed reads intervened.
+///    the second sync may also precede pure shader-stage output sinks (never
+///    UAV/buffer/texture stores, which can interact across waves).
 /// 3. Without an anchor, a group sync (mode 1 or 9) is dead only if no
 ///    potentially mutable memory access or output follows it before return.
 #[derive(Default)]
@@ -4941,7 +4941,13 @@ impl Module {
         args.get(1).and_then(|&m| self.int_k(m)).map(|k| k.1)
     }
 
-    /// A non-atomic output or resource store that cannot alias LDS.
+    /// A pure shader-stage output sink (`storeOutput`, `storeVertexOutput`,
+    /// `storePrimitiveOutput`, `emitIndices`, `emitStream`) that cannot alias
+    /// LDS or any cross-wave UAV/buffer/texture resource.
+    ///
+    /// UAV resource stores (`bufferStore`, `rawBufferStore`, `textureStore`) and
+    /// atomics are intentionally excluded so `W34_BARRIERS` never deletes a
+    /// barrier protecting cross-wave UAV writes (e.g. 128x128 tiles on NVIDIA).
     fn is_non_lds_sink_store(&self, f: u32) -> bool {
         let name = self.funcs[f as usize].name.as_str();
         let name = name.strip_prefix("dx.op.").unwrap_or(name);
@@ -4949,9 +4955,7 @@ impl Module {
             || name.starts_with("storeVertexOutput")
             || name.starts_with("storePrimitiveOutput")
             || name == "emitIndices"
-            || name.starts_with("bufferStore")
-            || name.starts_with("rawBufferStore")
-            || name.starts_with("textureStore")
+            || name == "emitStream"
     }
 
     #[cfg(test)]
@@ -5364,10 +5368,8 @@ impl Module {
                                 if !cache.index_kinds.is_empty() {
                                     cache.index_kinds[f as usize] |= cache.index_kinds[i as usize];
                                 }
-                                if self.pinned_strict.contains(&i)
-                                    && !self.pinned_strict.contains(&f)
-                                {
-                                    self.pinned_strict.push(f);
+                                if self.pinned_strict.contains(&i) {
+                                    self.pinned_strict.insert(f);
                                 }
                             }
                             cache.repl[i as usize] = Some(first);
@@ -10184,10 +10186,8 @@ impl Module {
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);
                 for &(_, other) in &occs[1..] {
-                    if self.pinned_strict.contains(&other)
-                        && !self.pinned_strict.contains(&rep)
-                    {
-                        self.pinned_strict.push(rep);
+                    if self.pinned_strict.contains(&other) {
+                        self.pinned_strict.insert(rep);
                     }
                     repl[other as usize] = Some(V::Inst(rep));
                 }
@@ -17299,16 +17299,30 @@ mod barrier_opt_tests {
         let b = s.entry;
         let lds = s.lds();
         let zero = s.m.i32(0);
+        let c0 = s.m.i8(0);
         let p0 = s.m.element(b, lds, zero);
         s.m.store(b, p0, zero);
         emit_barrier(&mut s, b, 9);
         let v = s.m.load(b, p0);
         emit_barrier(&mut s, b, 9);
-        let uav = s.root_uav_handle(0);
-        store_word(&mut s, b, uav, v);
+        s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, c0, v]);
         s.m.terminate(b, Term::Ret);
         s.m.optimise(W34_BARRIERS);
         assert_eq!(s.m.barrier_modes(), vec![9]);
+
+        let mut bare_tail = Shader::new(false);
+        bare_tail.lds_dwords = 4;
+        let b = bare_tail.entry;
+        let lds = bare_tail.lds();
+        let zero = bare_tail.m.i32(0);
+        let p0 = bare_tail.m.element(b, lds, zero);
+        bare_tail.m.store(b, p0, zero);
+        emit_barrier(&mut bare_tail, b, 9);
+        let _v = bare_tail.m.load(b, p0);
+        emit_barrier(&mut bare_tail, b, 9);
+        bare_tail.m.terminate(b, Term::Ret);
+        bare_tail.m.optimise(W34_BARRIERS);
+        assert_eq!(bare_tail.m.barrier_modes(), vec![9]);
 
         let mut uav_b = Shader::new(false);
         let b = uav_b.entry;
@@ -17373,12 +17387,15 @@ mod barrier_opt_tests {
             let word = s.m.extract(b, raw, 0);
             emit_barrier(&mut s, b, 9);
             let y = s.m.load(b, q);
+            emit_barrier(&mut s, b, 9);
             let sum = s.m.bin(b, Bin::Add, x, y);
             let value = s.m.bin(b, Bin::Add, sum, word);
             store_word(&mut s, b, uav, value);
             s.m.terminate(b, Term::Ret);
             s.m.optimise(W34_BARRIERS);
-            let expected = if fixed { vec![9] } else { vec![9, 9] };
+            // Bounded RAR middle barrier drops only for immutable host-table reads;
+            // the final barrier before `rawBufferStore` is always preserved.
+            let expected = if fixed { vec![9, 9] } else { vec![9, 9, 9] };
             assert_eq!(s.m.barrier_modes(), expected, "fixed={fixed}");
         }
     }
@@ -17487,11 +17504,76 @@ mod barrier_opt_tests {
             );
             s.m.terminate(b, Term::Ret);
             s.m.optimise(W34_BARRIERS);
-            let expected = if fixed { vec![9] } else { vec![9, 9] };
             assert_eq!(
                 s.m.barrier_modes(),
-                expected,
-                "fixed={fixed}: heap rawBufferLoad + textureStore MUST NOT drop the barrier"
+                vec![9, 9],
+                "fixed={fixed}: barrier preceding textureStore MUST NEVER be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn w34_barriers_never_deletes_barrier_before_uav_stores() {
+        for kind in ["textureStore", "bufferStore", "rawBufferStore", "atomicBinOp"] {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let b = s.entry;
+            let lds = s.lds();
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let undef_i = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let p0 = s.m.element(b, lds, zero);
+            s.m.store(b, p0, one);
+            emit_barrier(&mut s, b, 9);
+            let v = s.m.load(b, p0);
+            emit_barrier(&mut s, b, 9);
+            match kind {
+                "textureStore" => {
+                    let h = s.heap_handle(b, one, true, false, (2, 1));
+                    s.op(
+                        b,
+                        "textureStore.i32",
+                        Attr::NoUnwind,
+                        s.t.void,
+                        67,
+                        &[h, zero, zero, undef_i, v, undef_i, undef_i, undef_i, mask],
+                    );
+                }
+                "bufferStore" => {
+                    let h = s.heap_handle(b, one, true, false, (10, 0x405));
+                    s.op(
+                        b,
+                        "bufferStore.i32",
+                        Attr::NoUnwind,
+                        s.t.void,
+                        69,
+                        &[h, zero, undef_i, v, undef_i, undef_i, undef_i, mask],
+                    );
+                }
+                "rawBufferStore" => {
+                    let h = s.root_uav_handle(0);
+                    store_word(&mut s, b, h, v);
+                }
+                "atomicBinOp" => {
+                    let h = s.root_uav_handle(0);
+                    let _ = s.op(
+                        b,
+                        "atomicBinOp.i32",
+                        Attr::NoUnwind,
+                        s.t.i32,
+                        78,
+                        &[h, zero, zero, undef_i, undef_i, v],
+                    );
+                }
+                _ => unreachable!(),
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(W34_BARRIERS);
+            assert_eq!(
+                s.m.barrier_modes(),
+                vec![9, 9],
+                "W34_BARRIERS must never delete barrier before {kind}"
             );
         }
     }

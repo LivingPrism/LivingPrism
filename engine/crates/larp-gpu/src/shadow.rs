@@ -134,6 +134,11 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// First submission number in which an `OwnedSend` uploaded bytes into this
+    /// shadow (`0` = never dispatched yet). Distinguishes initial `Upload::First`
+    /// uploads from subsequent-submission in-place overwrites with zero mutex
+    /// and zero side-table leak (auto-freed when `Shadow` drops).
+    first_dispatched: AtomicU64,
     /// Frame stamp (`frame + 1`) when an unwatched copy was last refreshed
     /// whole by `draw::State::heap_buffers`; `0` means never refreshed
     /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
@@ -2651,6 +2656,14 @@ impl Shadow {
         self.id
     }
 
+    /// Records `submission` as this shadow's first `OwnedSend` dispatch if unset,
+    /// returning `true` iff this shadow was already dispatched in a strictly
+    /// earlier submission (in-place overwrite requiring FIFO WAR ordering).
+    #[inline]
+    pub(crate) fn record_dispatch_is_overwrite(&self, submission: u64) -> bool {
+        record_first_dispatch(&self.first_dispatched, submission)
+    }
+
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
@@ -2821,6 +2834,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            first_dispatched: AtomicU64::new(0),
             whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),
@@ -7756,5 +7770,39 @@ mod bufobj_diff_tests {
         assert_eq!(p3.passed, 32);
         assert_eq!(p3.walked, 32);
         assert_eq!(p3.runs, vec![(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
+    }
+
+    #[test]
+    fn shadow_first_dispatched_classifies_initial_vs_overwrite_atomically() {
+        use std::sync::atomic::AtomicU64;
+        use super::record_first_dispatch;
+
+        let slot_a = AtomicU64::new(0);
+        // First dispatch in submission 10 -> initial upload (not an overwrite).
+        assert!(!record_first_dispatch(&slot_a, 10));
+        // Second upload in the same submission 10 -> still not an overwrite.
+        assert!(!record_first_dispatch(&slot_a, 10));
+        // Upload in later submission 11 -> in-place overwrite!
+        assert!(record_first_dispatch(&slot_a, 11));
+        assert!(record_first_dispatch(&slot_a, 15));
+        // Fresh shadow in submission 11 -> initial upload (not an overwrite).
+        let slot_b = AtomicU64::new(0);
+        assert!(!record_first_dispatch(&slot_b, 11));
+        // Guard against submission 0.
+        let slot_zero = AtomicU64::new(0);
+        assert!(!record_first_dispatch(&slot_zero, 0));
+    }
+}
+
+/// Atomically records `submission` as the first dispatch in `slot` (`0` -> unset),
+/// returning `true` iff a strictly earlier submission had already dispatched it.
+#[inline]
+fn record_first_dispatch(slot: &AtomicU64, submission: u64) -> bool {
+    if submission == 0 {
+        return false;
+    }
+    match slot.compare_exchange(0, submission, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => false,
+        Err(first) => first < submission,
     }
 }

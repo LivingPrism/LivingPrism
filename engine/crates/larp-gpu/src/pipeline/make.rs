@@ -34,11 +34,99 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Atomic slot holding `Option<HostPipeline>` with zero-cost lock-free reads
+/// (`Acquire` load) like `OnceLock`, plus optional LRU eviction back to unset
+/// (`MADE_UNSET`) when `LARP_MAX_RESIDENT_MB` is set.
+struct MadeSlot(AtomicUsize);
+
+const MADE_UNSET: usize = 0;
+const MADE_NONE: usize = 1;
+
+impl MadeSlot {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(MADE_UNSET))
+    }
+
+    #[inline]
+    fn get(&self) -> Option<Option<&HostPipeline>> {
+        match self.0.load(Ordering::Acquire) {
+            MADE_UNSET => None,
+            MADE_NONE => Some(None),
+            ptr => {
+                // SAFETY: `ptr` was allocated via `Box::into_raw` and remains
+                // valid for at least the current frame (uncapped: until `Pending`
+                // drops; capped: held as a raw pointer through a 16-frame CPU
+                // quarantine and GPU fence retirement before `Box::from_raw`).
+                Some(Some(unsafe { &*(ptr as *const HostPipeline) }))
+            }
+        }
+    }
+
+    #[inline]
+    fn get_seq_cst(&self) -> Option<Option<&HostPipeline>> {
+        match self.0.load(Ordering::SeqCst) {
+            MADE_UNSET => None,
+            MADE_NONE => Some(None),
+            ptr => {
+                // SAFETY: see [`Self::get`].
+                Some(Some(unsafe { &*(ptr as *const HostPipeline) }))
+            }
+        }
+    }
+
+    fn set(&self, value: Option<HostPipeline>) -> bool {
+        const { assert!(std::mem::align_of::<HostPipeline>() >= 2) };
+        let encoded = match value {
+            None => MADE_NONE,
+            Some(p) => Box::into_raw(Box::new(p)) as usize,
+        };
+        if self
+            .0
+            .compare_exchange(MADE_UNSET, encoded, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            true
+        } else {
+            if encoded > MADE_NONE {
+                // SAFETY: we created `encoded` via `Box::into_raw` and failed to publish it.
+                unsafe { drop(Box::from_raw(encoded as *mut HostPipeline)) };
+            }
+            false
+        }
+    }
+
+    /// Atomically removes a materialized pipeline pointer back to `MADE_UNSET`,
+    /// returning it as a raw `*mut HostPipeline` (never re-boxing while a
+    /// recording thread could still hold a shared `&HostPipeline` borrow).
+    fn take_evictable(&self) -> Option<*mut HostPipeline> {
+        let mut cur = self.0.load(Ordering::SeqCst);
+        loop {
+            if cur <= MADE_NONE {
+                return None;
+            }
+            match self.0.compare_exchange_weak(cur, MADE_UNSET, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(cur as *mut HostPipeline),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for MadeSlot {
+    fn drop(&mut self) {
+        let raw = *self.0.get_mut();
+        if raw > MADE_NONE {
+            // SAFETY: sole owner in Drop; `raw` came from `Box::into_raw`.
+            unsafe { drop(Box::from_raw(raw as *mut HostPipeline)) };
+        }
+    }
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -49,11 +137,14 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    made: MadeSlot,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// Last frame a draw asked for this pipeline (updated only when
+    /// `LARP_MAX_RESIDENT_MB > 0` for LRU eviction ordering).
+    last_used_frame: AtomicU64,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -106,9 +197,10 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: MadeSlot::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            last_used_frame: AtomicU64::new(0),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -129,9 +221,10 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: MadeSlot::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            last_used_frame: AtomicU64::new(0),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -148,6 +241,20 @@ impl Pending {
         &self.key
     }
 
+    /// Publishes `made` into `self.made`, monotonically stamping
+    /// `last_used_frame` BEFORE publication when `touch_frame` is true, and
+    /// transitions `queue_state` from `MAKING` -> `MADE` so resident LRU
+    /// eviction can distinguish completed pipelines from in-flight makers.
+    fn finish_made(&self, made: Option<HostPipeline>, frame: u64, touch_frame: bool) -> bool {
+        if touch_frame {
+            self.last_used_frame.fetch_max(frame, Ordering::SeqCst);
+        }
+        let stored = self.made.set(made);
+        self.queue_state.store(MADE, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        stored
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -155,7 +262,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    fn make(self: &Arc<Self>) {
         if self.made.get().is_some() {
             return;
         }
@@ -165,15 +272,13 @@ impl Pending {
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
-            let _ = self.made.set(None);
-            std::sync::atomic::fence(Ordering::SeqCst);
+            let _ = self.finish_made(None, 0, false);
             notify_done();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            std::sync::atomic::fence(Ordering::SeqCst);
+            let _ = self.finish_made(None, 0, false);
             notify_done();
             return;
         }
@@ -207,7 +312,10 @@ impl Pending {
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
         let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let resident_cap = max_resident_bytes();
+        let resident_prewarm_full =
+            !compute && resident_cap > 0 && RESIDENT_BYTES.load(Ordering::Relaxed) >= resident_cap / 2;
+        let keep_drawn = !compute && !resident_prewarm_full && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit
@@ -216,12 +324,14 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
+        let keep_quad = !compute && !resident_prewarm_full && keeps_quad_variant(self.base.is_some(), commit_low);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
-        let always_keep = (compute && !defer_compute) || keep_graphics_pipelines();
+        let world = !compute
+            && !resident_prewarm_full
+            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        let always_keep = (compute && !defer_compute) || (!resident_prewarm_full && keep_graphics_pipelines());
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
@@ -288,10 +398,21 @@ impl Pending {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
+            let has_pso = made.is_some();
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
-            std::sync::atomic::fence(Ordering::SeqCst);
+            kept.fetch_add(u64::from(has_pso), Ordering::Relaxed);
+            let track_resident = !compute && has_pso && resident_cap > 0;
+            let blob_bytes = if track_resident {
+                let b = super::blobs::take_last_blob_bytes();
+                if b > 0 { b } else { DEFAULT_RESIDENT_PIPELINE_BYTES }
+            } else {
+                0
+            };
+            let frame = if track_resident { crate::frame::current() } else { 0 };
+            let stored = self.finish_made(made, frame, track_resident);
+            if stored && track_resident {
+                register_resident_graphics(self, blob_bytes, frame, resident_cap);
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -578,6 +699,311 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
     }
 }
 
+/// Fallback per-pipeline memory estimate when `GetCachedBlob()` / blob length
+/// is unavailable (e.g. `LARP_PIPELINE_BLOBS=0`).
+const DEFAULT_RESIDENT_PIPELINE_BYTES: u64 = 256 << 10;
+/// Idle grace frames before LRU evicts a resident graphics pipeline under cap.
+const EVICT_IDLE_FRAMES: u64 = 60;
+/// Tighter idle floor used only if the 60-frame pass still exceeds `cap`.
+const EVICT_PRESSURE_IDLE_FRAMES: u64 = 4;
+/// Frames an evicted raw `*mut HostPipeline` waits in CPU quarantine before GPU
+/// fence retirement (`crate::host::retire`), guaranteeing no recording thread
+/// (even if preempted across several frames) still holds a `&HostPipeline`
+/// borrow before `Box::from_raw` runs in [`RetiredPipeline::drop`].
+const EVICT_QUARANTINE_FRAMES: u64 = 16;
+
+/// Parses `LARP_MAX_RESIDENT_MB` into bytes (`0` = disabled: zero eviction and
+/// zero LRU overhead on AMD and on NVIDIA with the 2048 MiB shader-heap profile).
+fn parse_max_resident_bytes(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1 << 20)
+}
+
+fn max_resident_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let bytes = parse_max_resident_bytes(std::env::var("LARP_MAX_RESIDENT_MB").ok().as_deref());
+        if bytes > 0 {
+            tracing::info!(
+                cap_mb = bytes >> 20,
+                "pipelines: resident graphics pipeline LRU cap active (LARP_MAX_RESIDENT_MB)"
+            );
+        }
+        bytes
+    })
+}
+
+struct ResidentEntry {
+    pending: Weak<Pending>,
+    bytes: u64,
+}
+
+/// Evicted [`HostPipeline`] held as a raw pointer in quarantine and then passed
+/// to `crate::host::retire` for post-fence GPU release.
+///
+/// Keeping the allocation as a raw `*mut HostPipeline` (never constructing a
+/// `Box<HostPipeline>` until `Drop`) prevents Stacked Borrows / `noalias` UB if
+/// a recording thread still holds a shared `&HostPipeline` borrow during the
+/// quarantine window.
+struct RetiredPipeline {
+    ptr: *mut HostPipeline,
+}
+// SAFETY: D3D12 PSO and root-signature COM interfaces are free-threaded, and
+// `ptr` is uniquely owned once `MadeSlot::take_evictable` clears the slot.
+unsafe impl Send for RetiredPipeline {}
+
+impl Drop for RetiredPipeline {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` came from `Box::into_raw` in `MadeSlot::set`, was
+        // removed by `take_evictable`, waited out the 16-frame CPU quarantine,
+        // and waited for in-flight GPU fences in `host::retire`.
+        unsafe { drop(Box::from_raw(self.ptr)) };
+    }
+}
+
+struct ResidentLru {
+    entries: Vec<ResidentEntry>,
+    bytes: u64,
+    quarantine: VecDeque<(u64, RetiredPipeline)>,
+}
+
+static RESIDENT_LRU: Mutex<ResidentLru> = Mutex::new(ResidentLru {
+    entries: Vec::new(),
+    bytes: 0,
+    quarantine: VecDeque::new(),
+});
+static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+static EVICTED_PIPELINES: AtomicU64 = AtomicU64::new(0);
+static QUARANTINE_NEXT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Pure LRU eviction selector: picks oldest-used candidate indices until
+/// remaining resident bytes drop to `85%` of `cap_bytes` (first honoring
+/// [`EVICT_IDLE_FRAMES`], then [`EVICT_PRESSURE_IDLE_FRAMES`] if still above
+/// `cap_bytes`). Returns empty when `cap_bytes == 0` or `total_bytes <= cap_bytes`.
+fn select_lru_eviction_indices(
+    candidates: &[(u64, u64)],
+    total_bytes: u64,
+    cap_bytes: u64,
+    current_frame: u64,
+) -> Vec<usize> {
+    if cap_bytes == 0 || total_bytes <= cap_bytes || candidates.is_empty() {
+        return Vec::new();
+    }
+    let target = (cap_bytes.saturating_mul(85)) / 100;
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by_key(|&i| (candidates[i].0, i));
+
+    let mut picked = Vec::new();
+    let mut picked_mask = vec![false; candidates.len()];
+    let mut remaining = total_bytes;
+
+    for &i in &order {
+        if remaining <= target {
+            break;
+        }
+        let (last_used, bytes) = candidates[i];
+        if current_frame.saturating_sub(last_used) >= EVICT_IDLE_FRAMES {
+            picked_mask[i] = true;
+            picked.push(i);
+            remaining = remaining.saturating_sub(bytes);
+        }
+    }
+    if remaining > cap_bytes {
+        for &i in &order {
+            if remaining <= target {
+                break;
+            }
+            if picked_mask[i] {
+                continue;
+            }
+            let (last_used, bytes) = candidates[i];
+            if current_frame.saturating_sub(last_used) >= EVICT_PRESSURE_IDLE_FRAMES {
+                picked_mask[i] = true;
+                picked.push(i);
+                remaining = remaining.saturating_sub(bytes);
+            }
+        }
+    }
+    picked
+}
+
+fn drain_quarantine_locked(lru: &mut ResidentLru, current_frame: u64) -> Vec<RetiredPipeline> {
+    let mut ready = Vec::new();
+    while let Some(&(evicted_at, _)) = lru.quarantine.front() {
+        if current_frame.saturating_sub(evicted_at) < EVICT_QUARANTINE_FRAMES {
+            break;
+        }
+        if let Some((_, boxed)) = lru.quarantine.pop_front() {
+            ready.push(boxed);
+        }
+    }
+    let next = lru
+        .quarantine
+        .front()
+        .map_or(u64::MAX, |&(at, _)| at.saturating_add(EVICT_QUARANTINE_FRAMES));
+    QUARANTINE_NEXT_FRAME.store(next, Ordering::Relaxed);
+    ready
+}
+
+fn drain_evicted_quarantine(current_frame: u64) {
+    let to_retire = {
+        let mut lru = RESIDENT_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        drain_quarantine_locked(&mut lru, current_frame)
+    };
+    for old in to_retire {
+        crate::host::retire(old);
+    }
+}
+
+/// Registers a newly resident graphics pipeline under `LARP_MAX_RESIDENT_MB`
+/// and evicts least-recently-used idle graphics pipelines when over cap.
+/// Never nests `lru_lock` and `queue_lock`.
+fn register_resident_graphics_in(
+    lru_lock: &Mutex<ResidentLru>,
+    queue_lock: &Mutex<Queue>,
+    p: &Arc<Pending>,
+    bytes: u64,
+    current_frame: u64,
+    cap: u64,
+    update_globals: bool,
+) -> Vec<RetiredPipeline> {
+    let (to_retire, victims) = {
+        let mut lru = lru_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let to_retire = drain_quarantine_locked(&mut lru, current_frame);
+        lru.entries.push(ResidentEntry {
+            pending: Arc::downgrade(p),
+            bytes,
+        });
+        lru.bytes = lru.bytes.saturating_add(bytes);
+        let mut victims: Vec<(Arc<Pending>, u64)> = Vec::new();
+        if lru.bytes > cap {
+            // Reclaim dropped weak refs first so `lru.bytes` stays exact.
+            // Keep non-`MADE` (e.g. `MAKING`) entries resident and counted in
+            // `live_bytes`, but offer ONLY `MADE` entries to LRU eviction so a
+            // non-evictable entry can never starve an idle `MADE` victim.
+            let mut evictable: Vec<(ResidentEntry, Arc<Pending>)> = Vec::with_capacity(lru.entries.len());
+            let mut pinned: Vec<ResidentEntry> = Vec::new();
+            let mut live_bytes = 0u64;
+            let mut pinned_bytes = 0u64;
+            for entry in lru.entries.drain(..) {
+                if let Some(arc) = entry.pending.upgrade()
+                    && arc.made.get().is_some_and(|o| o.is_some())
+                {
+                    live_bytes = live_bytes.saturating_add(entry.bytes);
+                    if arc.queue_state.load(Ordering::Acquire) == MADE {
+                        evictable.push((entry, arc));
+                    } else {
+                        pinned_bytes = pinned_bytes.saturating_add(entry.bytes);
+                        pinned.push(entry);
+                    }
+                }
+            }
+            let candidates: Vec<(u64, u64)> = evictable
+                .iter()
+                .map(|(e, arc)| (arc.last_used_frame.load(Ordering::Relaxed), e.bytes))
+                .collect();
+            let chosen = select_lru_eviction_indices(&candidates, live_bytes, cap, current_frame);
+            if chosen.is_empty() {
+                lru.entries = pinned;
+                lru.entries.extend(evictable.into_iter().map(|(e, _)| e));
+                lru.bytes = live_bytes;
+            } else {
+                let mut mask = vec![false; evictable.len()];
+                for idx in chosen {
+                    mask[idx] = true;
+                }
+                let mut kept_bytes = pinned_bytes;
+                lru.entries = pinned;
+                for (i, (entry, arc)) in evictable.into_iter().enumerate() {
+                    if mask[i] {
+                        victims.push((arc, entry.bytes));
+                    } else {
+                        kept_bytes = kept_bytes.saturating_add(entry.bytes);
+                        lru.entries.push(entry);
+                    }
+                }
+                lru.bytes = kept_bytes;
+            }
+        }
+        if update_globals {
+            RESIDENT_BYTES.store(lru.bytes, Ordering::Relaxed);
+        }
+        (to_retire, victims)
+    };
+
+    let mut newly_evicted: Vec<RetiredPipeline> = Vec::new();
+    let mut put_back: Vec<ResidentEntry> = Vec::new();
+    for (victim, victim_bytes) in victims {
+        let evicted = {
+            let _queue = queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = current_frame.saturating_sub(victim.last_used_frame.load(Ordering::SeqCst));
+            if victim.queue_state.load(Ordering::Acquire) == MADE && idle >= EVICT_PRESSURE_IDLE_FRAMES {
+                if let Some(ptr) = victim.made.take_evictable() {
+                    victim.warmed.store(true, Ordering::Relaxed);
+                    victim.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    Some(RetiredPipeline { ptr })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(retired) = evicted {
+            newly_evicted.push(retired);
+        } else if victim.made.get().is_some_and(|o| o.is_some()) {
+            put_back.push(ResidentEntry {
+                pending: Arc::downgrade(&victim),
+                bytes: victim_bytes,
+            });
+        }
+    }
+
+    if !newly_evicted.is_empty() || !put_back.is_empty() {
+        let count = newly_evicted.len() as u64;
+        if update_globals && count > 0 {
+            let total = EVICTED_PIPELINES.fetch_add(count, Ordering::Relaxed) + count;
+            if total == count || total.is_power_of_two() {
+                tracing::debug!(
+                    evicted_now = count,
+                    evicted_total = total,
+                    resident_mb = RESIDENT_BYTES.load(Ordering::Relaxed) >> 20,
+                    cap_mb = cap >> 20,
+                    "pipelines: evicted idle graphics pipelines to honor LARP_MAX_RESIDENT_MB"
+                );
+            }
+        }
+        let mut lru = lru_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in put_back {
+            lru.bytes = lru.bytes.saturating_add(entry.bytes);
+            lru.entries.push(entry);
+        }
+        for retired in newly_evicted {
+            lru.quarantine.push_back((current_frame, retired));
+        }
+        if update_globals {
+            let next = lru
+                .quarantine
+                .front()
+                .map_or(u64::MAX, |&(at, _)| at.saturating_add(EVICT_QUARANTINE_FRAMES));
+            QUARANTINE_NEXT_FRAME.store(next, Ordering::Relaxed);
+            RESIDENT_BYTES.store(lru.bytes, Ordering::Relaxed);
+        }
+    }
+
+    to_retire
+}
+
+fn register_resident_graphics(p: &Arc<Pending>, bytes: u64, current_frame: u64, cap: u64) {
+    let to_retire =
+        register_resident_graphics_in(&RESIDENT_LRU, &QUEUE, p, bytes, current_frame, cap, true);
+    for old in to_retire {
+        crate::host::retire(old);
+    }
+}
+
 /// VRAM-tiered startup pre-retention cap for `drawn-pipelines.txt`.
 /// Keeps 8/12 GB cards safely inside shader-heap and commit limits while
 /// letting 16+ GB cards keep a full open-world route resident without waits.
@@ -595,11 +1021,22 @@ fn drawn_resident_cap(dedicated_vram_bytes: u64) -> usize {
     }
 }
 
+/// Combines VRAM tiering with optional `LARP_MAX_RESIDENT_MB` so startup
+/// pre-retention leaves half the resident budget open for live gameplay.
+fn drawn_resident_cap_for(dedicated_vram_bytes: u64, resident_cap_bytes: u64) -> usize {
+    let base = drawn_resident_cap(dedicated_vram_bytes);
+    if resident_cap_bytes == 0 {
+        return base;
+    }
+    let from_cap = ((resident_cap_bytes / 2) / DEFAULT_RESIDENT_PIPELINE_BYTES).max(64) as usize;
+    base.min(from_cap)
+}
+
 fn drawn_keys() -> &'static HashSet<String> {
     static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
     DRAWN.get_or_init(|| {
         let vram = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
-        let cap = drawn_resident_cap(vram);
+        let cap = drawn_resident_cap_for(vram, max_resident_bytes());
         let (drawn, total) = super::created::drawn_bounded(cap);
         tracing::debug!(count = drawn.len(), total, cap, vram_mb = vram >> 20, "pipelines: bounded drawn-pipelines resident set");
         drawn
@@ -677,6 +1114,7 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 /// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
 fn forget_described() {
     let _ = super::blobs::take_last_name();
+    let _ = super::blobs::take_last_blob_bytes();
     let _ = super::samplers::take_run_own();
 }
 
@@ -1282,6 +1720,13 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    let capped = max_resident_bytes() != 0;
+    if capped {
+        p.last_used_frame.fetch_max(frame, Ordering::SeqCst);
+        if frame >= QUARANTINE_NEXT_FRAME.load(Ordering::Relaxed) {
+            drain_evicted_quarantine(frame);
+        }
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -1293,6 +1738,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
         }
+    }
+    let current = if capped { p.made.get_seq_cst() } else { p.made.get() };
+    if let Some(existing) = current {
+        return existing;
     }
     if p.made.get().is_none() {
         start(p, REQUESTED, true);
@@ -1334,7 +1783,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    if capped {
+        p.made.get_seq_cst()?
+    } else {
+        p.made.get()?
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1803,7 +2256,7 @@ fn claim(p: &Pending) -> Option<bool> {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
-fn make_here(p: &Pending, essential: bool) {
+fn make_here(p: &Arc<Pending>, essential: bool) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -2574,7 +3027,7 @@ fn run_with_frame_budget(
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -2611,6 +3064,9 @@ const QUEUED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
 const REQUESTED: u8 = 3;
 const MAKING: u8 = 4;
+/// Materialized (or permanently refused): eligible for LRU eviction back to
+/// `NOT_QUEUED` when `LARP_MAX_RESIDENT_MB > 0`, and ignored by `push_with_delta`.
+const MADE: u8 = 5;
 
 /// Which counter family owns an active worker job (used on completion and in `lost()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2958,7 +3414,12 @@ fn start(p: &Arc<Pending>, priority: u8, essential: bool) {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) <= COLD_BG {
+        let prev = p.queue_state.load(Ordering::Relaxed);
+        if prev <= COLD_BG
+            && p.queue_state
+                .compare_exchange(prev, MAKING, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             p.make();
         }
         return;
@@ -3686,7 +4147,7 @@ fn run_make_guarded(p: &Pending, id: u32, make_fn: impl FnOnce()) -> bool {
             panic = msg,
             "host pipeline worker caught panic in make(); marking pipeline absent"
         );
-        let _ = p.made.set(None);
+        let _ = p.finish_made(None, 0, false);
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -4313,8 +4774,7 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{line}");
         }
     }
-    let _ = p.made.set(None);
-    std::sync::atomic::fence(Ordering::SeqCst);
+    let _ = p.finish_made(None, 0, false);
     notify_done();
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
@@ -5879,5 +6339,205 @@ mod leave_out_tests {
             InWorldWork::for_worker(worker_ordinal_for(11, recovered_req.hold_role), 2, 3, false),
             InWorldWork::Requested
         );
+    }
+
+    #[test]
+    fn max_resident_mb_parses_caps_startup_retention_and_evicts_oldest_idle_graphics() {
+        use super::{
+            EVICT_IDLE_FRAMES, EVICT_PRESSURE_IDLE_FRAMES, drawn_resident_cap,
+            drawn_resident_cap_for, parse_max_resident_bytes, select_lru_eviction_indices,
+        };
+        const MIB: u64 = 1 << 20;
+
+        // Unset, 0, or invalid disables eviction completely (zero overhead on AMD / 2048 MiB profile).
+        assert_eq!(parse_max_resident_bytes(None), 0);
+        assert_eq!(parse_max_resident_bytes(Some("")), 0);
+        assert_eq!(parse_max_resident_bytes(Some("0")), 0);
+        assert_eq!(parse_max_resident_bytes(Some("bad")), 0);
+        assert_eq!(parse_max_resident_bytes(Some("250")), 250 * MIB);
+        assert_eq!(parse_max_resident_bytes(Some(" 250 \r\n")), 250 * MIB);
+
+        // Startup drawn cap is untouched when LARP_MAX_RESIDENT_MB is unset/0,
+        // and bounded to half the cap when set (e.g. 250 MiB -> 500 entries).
+        assert_eq!(drawn_resident_cap_for(16 << 30, 0), drawn_resident_cap(16 << 30));
+        assert_eq!(drawn_resident_cap_for(16 << 30, 250 * MIB), 500);
+
+        // When cap == 0 or total <= cap, nothing is evicted.
+        let candidates = [(10, 100 * MIB), (50, 100 * MIB), (195, 100 * MIB)];
+        assert!(select_lru_eviction_indices(&candidates, 300 * MIB, 0, 200).is_empty());
+        assert!(select_lru_eviction_indices(&candidates, 250 * MIB, 250 * MIB, 200).is_empty());
+
+        // Over 250 MiB cap at frame 200: target is 212.5 MiB.
+        // Entry 0 (last_used=10, idle=190 >= 60) is evicted first (leaving 200 <= 212.5);
+        // entry 1 (idle=150) and hot entry 2 (idle=5) stay resident.
+        let picked = select_lru_eviction_indices(&candidates, 300 * MIB, 250 * MIB, 200);
+        assert_eq!(picked, vec![0]);
+
+        // Under burst pressure where no entry has >= EVICT_IDLE_FRAMES (60) idle,
+        // falls back to EVICT_PRESSURE_IDLE_FRAMES (4) without touching hot (< 4 frame) pipelines.
+        let burst = [
+            (200 - EVICT_PRESSURE_IDLE_FRAMES, 100 * MIB),
+            (200 - 1, 100 * MIB),
+            (200 - EVICT_IDLE_FRAMES + 1, 100 * MIB),
+        ];
+        let picked_burst = select_lru_eviction_indices(&burst, 300 * MIB, 250 * MIB, 200);
+        // Entry 2 (frame 141, oldest) is evicted first, bringing 300 -> 200 <= 212.5 MiB;
+        // entry 1 (frame 199, hot) is never evicted.
+        assert_eq!(picked_burst, vec![2]);
+    }
+
+    #[test]
+    fn resident_lru_transitions_making_to_made_evicts_idle_victims_and_honors_quarantine() {
+        use std::collections::VecDeque;
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, OnceLock};
+        use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
+        use windows::core::{GUID, HRESULT, Interface};
+        use super::tests::pending;
+        use super::{
+            EVICT_QUARANTINE_FRAMES, HostPipeline, MADE, MAKING, NOT_QUEUED, Queue, REQUESTED,
+            ResidentLru, drain_quarantine_locked, register_resident_graphics_in,
+        };
+        use super::super::host::RectMode;
+
+        #[repr(C)]
+        struct MockVtbl {
+            query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        #[repr(C)]
+        struct MockObj {
+            vtbl: *const MockVtbl,
+            refs: AtomicU32,
+            drops: Arc<AtomicUsize>,
+        }
+        unsafe extern "system" fn query(_: *mut c_void, _: *const GUID, out: *mut *mut c_void) -> HRESULT {
+            if !out.is_null() {
+                unsafe { *out = std::ptr::null_mut() };
+            }
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<MockObj>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let prev = unsafe { &*this.cast::<MockObj>() }.refs.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                let obj = unsafe { Box::from_raw(this.cast::<MockObj>()) };
+                obj.drops.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            }
+            prev - 1
+        }
+        static VTBL: MockVtbl = MockVtbl { query, add_ref, release };
+
+        fn mock_host_pipeline(name: &str, drops: &Arc<AtomicUsize>) -> HostPipeline {
+            let mk = || {
+                Box::into_raw(Box::new(MockObj {
+                    vtbl: &VTBL,
+                    refs: AtomicU32::new(1),
+                    drops: Arc::clone(drops),
+                }))
+                .cast::<c_void>()
+            };
+            // SAFETY: `MockObj` begins with a valid `IUnknown`-compatible vtable.
+            let pso = unsafe { ID3D12PipelineState::from_raw(mk()) };
+            let root = unsafe { ID3D12RootSignature::from_raw(mk()) };
+            HostPipeline {
+                compute: false,
+                mesh: false,
+                pso,
+                root,
+                pso_unk: None,
+                root_unk: None,
+                stages: Vec::new(),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: RectMode::None,
+                name: name.to_owned(),
+                state: String::new(),
+                samples: 1,
+                sample_mask: u32::MAX,
+                quad_stage: false,
+                card_name: OnceLock::new(),
+            }
+        }
+
+        const MIB: u64 = 1 << 20;
+        assert_eq!(EVICT_QUARANTINE_FRAMES, 16);
+
+        let lru = Mutex::new(ResidentLru {
+            entries: Vec::new(),
+            bytes: 0,
+            quarantine: VecDeque::new(),
+        });
+        let queue = Mutex::new(Queue::new());
+        let drops_a = Arc::new(AtomicUsize::new(0));
+        let drops_b = Arc::new(AtomicUsize::new(0));
+        let drops_c = Arc::new(AtomicUsize::new(0));
+        let drops_making = Arc::new(AtomicUsize::new(0));
+
+        // 1. Pipeline A: NOT_QUEUED -> REQUESTED -> pop (MAKING) -> finish_made (MADE) at frame 10.
+        let pa = pending("pixel", "evict_victim_a");
+        assert!(queue.lock().unwrap().push_with_delta(&pa, REQUESTED, true).enqueued);
+        let (popped_a, _) = queue.lock().unwrap().pop_foreground(0).unwrap();
+        assert!(Arc::ptr_eq(&popped_a, &pa));
+        assert_eq!(pa.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(pa.finish_made(Some(mock_host_pipeline("A", &drops_a)), 10, true));
+        assert_eq!(pa.queue_state.load(Ordering::Acquire), MADE);
+        assert_eq!(pa.last_used_frame.load(Ordering::SeqCst), 10);
+        // `push_with_delta` must ignore `MADE` just like `MAKING`.
+        assert!(!queue.lock().unwrap().push_with_delta(&pa, REQUESTED, true).changed());
+        let retired = register_resident_graphics_in(&lru, &queue, &pa, 100 * MIB, 10, 250 * MIB, false);
+        assert!(retired.is_empty());
+
+        // 2. A pipeline still stuck in `MAKING` must NEVER be evicted even if idle.
+        let pm = pending("pixel", "still_making");
+        pm.queue_state.store(MAKING, Ordering::Release);
+        pm.last_used_frame.fetch_max(5, Ordering::SeqCst);
+        assert!(pm.made.set(Some(mock_host_pipeline("M", &drops_making))));
+        let retired = register_resident_graphics_in(&lru, &queue, &pm, 100 * MIB, 20, 250 * MIB, false);
+        assert!(retired.is_empty());
+
+        // 3. Pipeline B finishes at frame 50; total = 300 MiB > 250 MiB, wait: frame 50 - 10 = 40 < 60,
+        //    so pressure pass (idle >= 4) picks `pm` (rejected because `MAKING`!) and `pa` (MADE, idle=40 -> EVICTED!).
+        let pb = pending("pixel", "resident_b");
+        pb.queue_state.store(MAKING, Ordering::Release);
+        assert!(pb.finish_made(Some(mock_host_pipeline("B", &drops_b)), 50, true));
+        assert_eq!(pb.queue_state.load(Ordering::Acquire), MADE);
+        let retired = register_resident_graphics_in(&lru, &queue, &pb, 100 * MIB, 50, 250 * MIB, false);
+        assert!(retired.is_empty());
+
+        // Verify `pm` (MAKING) stayed resident, while `pa` (MADE) was evicted and reset cleanly!
+        assert!(pm.made.get().is_some_and(|o| o.is_some()), "MAKING pipeline must never be evicted");
+        assert!(pa.made.get().is_none(), "idle MADE victim must be evicted from MadeSlot");
+        assert_eq!(pa.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+        assert!(pa.warmed.load(Ordering::Relaxed));
+        // Evicted pipeline A must NOT have been dropped yet (still in 16-frame quarantine!).
+        assert_eq!(drops_a.load(Ordering::Relaxed), 0);
+        assert_eq!(lru.lock().unwrap().quarantine.len(), 1);
+        // Evicted pipeline A can immediately be re-queued on next draw (`REQUESTED`).
+        assert!(queue.lock().unwrap().push_with_delta(&pa, REQUESTED, true).enqueued);
+        assert_eq!(pa.queue_state.load(Ordering::Relaxed), REQUESTED);
+
+        // 4. Verify 16-frame quarantine: still held at frame 65 (50 + 15), released at frame 66 (50 + 16).
+        assert!(drain_quarantine_locked(&mut lru.lock().unwrap(), 50 + EVICT_QUARANTINE_FRAMES - 1).is_empty());
+        assert_eq!(drops_a.load(Ordering::Relaxed), 0);
+        let ready_to_retire = drain_quarantine_locked(&mut lru.lock().unwrap(), 50 + EVICT_QUARANTINE_FRAMES);
+        assert_eq!(ready_to_retire.len(), 1);
+        assert_eq!(drops_a.load(Ordering::Relaxed), 0);
+        drop(ready_to_retire);
+        // Both `pso` and `root` mock COM objects dropped cleanly exactly once each.
+        assert_eq!(drops_a.load(Ordering::Relaxed), 2);
+
+        // 5. Monotonic `last_used_frame`: an out-of-order older frame never overwrites a newer one.
+        let pc = pending("pixel", "hot_c");
+        pc.last_used_frame.fetch_max(200, Ordering::SeqCst);
+        pc.last_used_frame.fetch_max(120, Ordering::SeqCst);
+        assert_eq!(pc.last_used_frame.load(Ordering::SeqCst), 200);
+        assert!(pc.finish_made(Some(mock_host_pipeline("C", &drops_c)), 180, true));
+        assert_eq!(pc.last_used_frame.load(Ordering::SeqCst), 200);
     }
 }

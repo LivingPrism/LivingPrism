@@ -74,8 +74,9 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// Parses `LARP_TRUE_ASYNC_COMPUTE` (`0`/`off`/`false`/`no` -> `false`,
-/// `1`/`on`/`true`/`yes` -> `true`, unset/empty -> `default`).
+/// Parses `LARP_ASYNC_COMPUTE` / `LARP_TRUE_ASYNC_COMPUTE`
+/// (`0`/`off`/`false`/`no` -> `false`, `1`/`on`/`true`/`yes` -> `true`,
+/// unset/empty -> `default`).
 fn parse_true_async_compute(value: Option<&str>, default: bool) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
         None => default,
@@ -86,50 +87,85 @@ fn parse_true_async_compute(value: Option<&str>, default: bool) -> bool {
             tracing::warn!(
                 value = %other,
                 default,
-                "LARP_TRUE_ASYNC_COMPUTE: unrecognised value (expected 0/1/off/on); using default"
+                "LARP_ASYNC_COMPUTE: unrecognised value (expected 0/1/off/on); using default"
             );
             default
         }
     }
 }
 
-/// Whether host queue [`COMPUTE`] uses a true hardware ACE
+/// Resolves whether host queue [`COMPUTE`] uses `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// from `LARP_ONE_QUEUE`, `LARP_ASYNC_COMPUTE`, legacy `LARP_TRUE_ASYNC_COMPUTE`,
+/// and adapter vendor flags (`is_nvidia`, `is_amd`).
+///
+/// Defaults ON on NVIDIA (hardware async compute queue alongside full 6-8
+/// `subrender` recording threads) and OFF on AMD (preserving RDNA `DIRECT`
+/// compute queue performance) and unknown adapters. `LARP_ONE_QUEUE=1` always
+/// forces `false`.
+fn resolve_true_async_compute(
+    one_queue: bool,
+    async_compute_env: Option<&str>,
+    legacy_env: Option<&str>,
+    is_nvidia: bool,
+    is_amd: bool,
+) -> bool {
+    if one_queue {
+        return false;
+    }
+    let default = is_nvidia && !is_amd;
+    let selected = async_compute_env
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| legacy_env.filter(|v| !v.trim().is_empty()));
+    parse_true_async_compute(selected, default)
+}
+
+/// Whether host queue [`COMPUTE`] uses a true hardware async
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators,
 /// separated `IDLE` pools, and compute-sanitized barriers) instead of a second
 /// `DIRECT` queue.
 ///
-/// Defaults OFF (`D3D12_COMMAND_LIST_TYPE_DIRECT`) to preserve cross-queue
-/// D3D12 state/layout safety and keep 8 `subrender` recording threads active;
-/// opt-in on any adapter via `LARP_TRUE_ASYNC_COMPUTE=1` unless
-/// `LARP_ONE_QUEUE=1` is set.
+/// Defaults ON on NVIDIA and OFF on AMD (and unknown adapters), decoupled from
+/// `subrender` recording worker count so both vendors keep 6-8 recording
+/// threads. Overridden on any adapter by `LARP_ASYNC_COMPUTE=0|1` (or legacy
+/// `LARP_TRUE_ASYNC_COMPUTE=0|1`); `LARP_ONE_QUEUE=1` always forces `false`.
 pub fn true_async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         if one() {
             tracing::info!(
-                "host queues: LARP_TRUE_ASYNC_COMPUTE=0 (overridden by LARP_ONE_QUEUE=1; single DIRECT queue)"
+                "host queues: LARP_ASYNC_COMPUTE=0 (overridden by LARP_ONE_QUEUE=1; single DIRECT queue)"
             );
             return false;
         }
-        let amd_native = !crate::host::on_wine() && crate::host::probe_primary_adapter_is_amd();
+        let is_amd = crate::host::probe_primary_adapter_is_amd();
+        let is_nvidia = !is_amd && crate::host::probe_primary_adapter_is_nvidia();
+        let amd_native = !crate::host::on_wine() && is_amd;
         let rx6000 = crate::amdgen::host_is_rx6000();
-        let raw = std::env::var("LARP_TRUE_ASYNC_COMPUTE").ok();
-        let on = parse_true_async_compute(raw.as_deref(), false);
-        if !on && rx6000 && raw.is_none() {
+        let raw_async = std::env::var("LARP_ASYNC_COMPUTE").ok();
+        let raw_legacy = std::env::var("LARP_TRUE_ASYNC_COMPUTE").ok();
+        let on = resolve_true_async_compute(
+            false,
+            raw_async.as_deref(),
+            raw_legacy.as_deref(),
+            is_nvidia,
+            is_amd,
+        );
+        if !on && rx6000 && raw_async.is_none() && raw_legacy.is_none() {
             tracing::info!(
-                "host queues: keeping DIRECT compute queue on RX 6000 (RDNA 2); LARP_TRUE_ASYNC_COMPUTE=1 overrides"
+                "host queues: keeping DIRECT compute queue on RX 6000 (RDNA 2); LARP_ASYNC_COMPUTE=1 overrides"
             );
         }
         tracing::info!(
             enabled = on,
+            is_nvidia,
             amd_native,
             rx6000,
             queue_type = if on {
-                "D3D12_COMMAND_LIST_TYPE_COMPUTE (hardware ACE)"
+                "D3D12_COMMAND_LIST_TYPE_COMPUTE (hardware async compute)"
             } else {
-                "D3D12_COMMAND_LIST_TYPE_DIRECT (default)"
+                "D3D12_COMMAND_LIST_TYPE_DIRECT"
             },
-            "host queues: LARP_TRUE_ASYNC_COMPUTE={}",
+            "host queues: LARP_ASYNC_COMPUTE={}",
             if on { "1" } else { "0" }
         );
         on
@@ -521,7 +557,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_one_queue, parse_true_async_compute};
+    use super::{parse_one_queue, parse_true_async_compute, resolve_true_async_compute};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -533,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn true_async_compute_defaults_off_and_honors_overrides() {
+    fn true_async_compute_defaults_on_for_nvidia_off_for_amd_and_honors_overrides() {
         assert!(!parse_true_async_compute(None, false));
         assert!(!parse_true_async_compute(Some(""), false));
         assert!(!parse_true_async_compute(Some("  "), false));
@@ -547,5 +583,20 @@ mod tests {
         for on in ["1", "on", "ON", "true", "yes", " 1 "] {
             assert!(parse_true_async_compute(Some(on), false), "{on:?}");
         }
+
+        // Vendor defaults: NVIDIA ON, AMD OFF, Intel/unknown OFF, spoofed AMD (is_amd=true) OFF.
+        assert!(resolve_true_async_compute(false, None, None, true, false));
+        assert!(!resolve_true_async_compute(false, None, None, false, true));
+        assert!(!resolve_true_async_compute(false, None, None, true, true));
+        assert!(!resolve_true_async_compute(false, None, None, false, false));
+
+        // LARP_ASYNC_COMPUTE overrides both vendors and takes precedence over legacy env.
+        assert!(!resolve_true_async_compute(false, Some("0"), Some("1"), true, false));
+        assert!(resolve_true_async_compute(false, Some("1"), Some("0"), false, true));
+        // Legacy LARP_TRUE_ASYNC_COMPUTE still works when LARP_ASYNC_COMPUTE is unset/blank.
+        assert!(resolve_true_async_compute(false, None, Some("1"), false, true));
+        assert!(!resolve_true_async_compute(false, Some("  "), Some("0"), true, false));
+        // LARP_ONE_QUEUE=1 always forces false.
+        assert!(!resolve_true_async_compute(true, Some("1"), Some("1"), true, false));
     }
 }

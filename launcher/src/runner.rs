@@ -50,6 +50,13 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// users never hit 30-min `0x887A0005` crashes.
 pub const NVIDIA_LOW_HEAP_RESIDENT_CAP_MB: &str = "250";
 
+/// Recommended NVIDIA driver shader-heap size (`0x001ABC0F`) applied via `nv-profile --mb 2048`.
+pub const NVIDIA_RECOMMENDED_SHADER_HEAP_MB: u32 = 2048;
+
+/// Workspace marker recording that the user declined the one-time pre-launch NVIDIA
+/// 2048 MiB shader-heap prompt so the launcher never nags in an infinite loop.
+pub const NVIDIA_HEAP_DECLINED_MARKER: &str = ".nv-heap-prompt-declined";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchContext {
     pub launcher_is_ar: bool,
@@ -74,6 +81,87 @@ pub fn should_inject_nvidia_resident_cap(
     nv_shader_heap_mb: Option<u32>,
 ) -> bool {
     vendor == GpuVendor::Nvidia && nv_shader_heap_mb.is_none_or(|mb| mb <= 512)
+}
+
+/// Deterministic pre-launch decision for the one-time NVIDIA 2048 MiB shader-heap profile setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvidiaHeapPrelaunchAction {
+    /// AMD / Intel / non-NVIDIA GPUs: 100% no-op (zero probe, zero UAC, zero overhead).
+    NotApplicable,
+    /// NVIDIA DRS `0x001ABC0F` is already `>= 2048 MiB`: launch directly at full speed.
+    AlreadyConfigured(u32),
+    /// NVIDIA shader heap is `< 2048 MiB` (or unset/default 512 MiB) and the user has NOT
+    /// declined yet: offer a one-time UAC setup for `nv-profile --mb 2048`.
+    OfferOneTimeUacSetup { current_mb: Option<u32> },
+    /// User previously declined the prompt/UAC: never nag again; launch directly with
+    /// `LARP_MAX_RESIDENT_MB=250` fallback whenever `<= 512 MiB` or unverified.
+    SkipDeclined {
+        current_mb: Option<u32>,
+        inject_resident_cap: bool,
+    },
+}
+
+/// Decide the pre-launch NVIDIA 2048 MiB shader-heap action without side effects.
+pub fn decide_nvidia_heap_prelaunch(
+    vendor: GpuVendor,
+    nv_shader_heap_mb: Option<u32>,
+    already_declined: bool,
+) -> NvidiaHeapPrelaunchAction {
+    if vendor != GpuVendor::Nvidia {
+        return NvidiaHeapPrelaunchAction::NotApplicable;
+    }
+    if let Some(mb) = nv_shader_heap_mb
+        && mb >= NVIDIA_RECOMMENDED_SHADER_HEAP_MB
+    {
+        return NvidiaHeapPrelaunchAction::AlreadyConfigured(mb);
+    }
+    if already_declined {
+        return NvidiaHeapPrelaunchAction::SkipDeclined {
+            current_mb: nv_shader_heap_mb,
+            inject_resident_cap: should_inject_nvidia_resident_cap(vendor, nv_shader_heap_mb),
+        };
+    }
+    NvidiaHeapPrelaunchAction::OfferOneTimeUacSetup {
+        current_mb: nv_shader_heap_mb,
+    }
+}
+
+/// Path to the workspace decline marker for the one-time NVIDIA 2048 MiB heap prompt.
+pub fn nvidia_heap_declined_marker_path(root: &Path) -> PathBuf {
+    root.join(NVIDIA_HEAP_DECLINED_MARKER)
+}
+
+/// Read-only check whether the user already declined the pre-launch NVIDIA 2048 MiB heap prompt.
+pub fn is_nvidia_heap_prompt_declined(root: &Path) -> bool {
+    let path = nvidia_heap_declined_marker_path(root);
+    !crate::uninstall::is_reparse_point(&path) && path.is_file()
+}
+
+/// Atomically persist the user's decline of the one-time NVIDIA 2048 MiB heap prompt
+/// (reparse-safe, never writes outside `root`).
+pub fn mark_nvidia_heap_prompt_declined(root: &Path) -> Result<(), String> {
+    if crate::uninstall::is_reparse_point(root) {
+        return Err(format!(
+            "Refusing to write NVIDIA heap decline marker inside reparse point: {}",
+            root.display()
+        ));
+    }
+    let path = nvidia_heap_declined_marker_path(root);
+    if crate::uninstall::is_reparse_point(&path) {
+        return Err(format!(
+            "Refusing to overwrite symlink/reparse point marker: {}",
+            path.display()
+        ));
+    }
+    crate::config::atomic_write_bytes(&path, b"declined=1\r\n").map_err(|e| e.to_string())
+}
+
+/// Remove any persisted NVIDIA heap prompt decline marker (e.g. once 2048 MiB is verified).
+pub fn clear_nvidia_heap_prompt_declined(root: &Path) {
+    let path = nvidia_heap_declined_marker_path(root);
+    if !crate::uninstall::is_reparse_point(&path) && path.is_file() {
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1030,10 +1118,22 @@ pub fn parse_nvidia_shader_heap_mb(output: &str) -> Option<u32> {
     }
 
     // Pass 1a: strictly prefer lines explicitly referencing shader heap / DRS 0x001ABC0F / profile.
+    // When `"shader heap"` appears on the line (e.g. `profile "Larp (shader heap)", ... (lookup "E:\16GB\..."), shader heap 2048 MiB`),
+    // inspect the slice after the LAST `"shader heap"` first so folder names containing `16GB`/`512MB`
+    // inside `(lookup "...")` can never hijack the reported heap size.
     for line in output.lines() {
         let low = line.to_ascii_lowercase();
         if is_ignored_line(&low) || !is_heap_subject_line(&low) {
             continue;
+        }
+        if let Some(pos) = low.rfind("shader heap") {
+            let tail = &line[pos..];
+            if let Some(mb) = extract_first_mb(tail) {
+                return Some(mb);
+            }
+            if let Some(mb) = extract_drs_bytes_as_mb(tail) {
+                return Some(mb);
+            }
         }
         if let Some(mb) = extract_first_mb(line) {
             return Some(mb);
@@ -1163,6 +1263,17 @@ impl ElevatedProcessHandle {
     pub fn wait_slice(&self, timeout_ms: u32) -> bool {
         let res = unsafe { WaitForSingleObject(self.0, timeout_ms) };
         res != WAIT_TIMEOUT
+    }
+
+    /// Wait up to `max_wait` in 50 ms slices for the elevated process to finish.
+    pub fn wait_bounded(&self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        while Instant::now() < deadline {
+            if self.wait_slice(50) {
+                return true;
+            }
+        }
+        self.wait_slice(0)
     }
 }
 

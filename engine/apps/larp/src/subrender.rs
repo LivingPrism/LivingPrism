@@ -785,27 +785,18 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
 }
 
 /// Resolves the recording thread count from `LARP_SUBRENDER_WORKERS` (`raw`),
-/// `true_async_compute`, `most` (max supported workers), and
-/// `logical_frame_threads`.
+/// `most` (max supported workers), and `logical_frame_threads`.
 ///
-/// When `LARP_TRUE_ASYNC_COMPUTE` is active and `LARP_SUBRENDER_WORKERS` is
-/// unset, returns `None` to keep the console's exact 5-worker (`BUILT`) layout
-/// so `g_rdev_async_compute_enabled_q = 1` stays intact without hitting the
-/// 12-slot `track_cell` binary ceiling. Explicit `LARP_SUBRENDER_WORKERS=6..=8`
-/// overrides this and patches async compute off as before.
+/// Decoupled from host `D3D12_COMMAND_LIST_TYPE_COMPUTE` async compute
+/// (`larp_gpu::queues::true_async_compute`): enabling the host async compute
+/// queue keeps full 6-8 recording threads. Only an explicit
+/// `LARP_SUBRENDER_WORKERS=5` leaves the title at its built-in 5 workers.
 fn asked_with(
     raw: Option<&str>,
-    true_async_compute: bool,
     most: usize,
     logical_frame_threads: usize,
 ) -> Option<usize> {
-    let default_choice = || {
-        if true_async_compute {
-            None
-        } else {
-            default_workers(most, logical_frame_threads)
-        }
-    };
+    let default_choice = || default_workers(most, logical_frame_threads);
     let Some(text) = raw else {
         return default_choice();
     };
@@ -833,24 +824,22 @@ fn asked_with(
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `BUILT` when
-/// `LARP_TRUE_ASYNC_COMPUTE` is active (keeping native async compute enabled),
-/// else [`default_workers`] for the effective title/frame processor pool.
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
+/// effective title/frame processor pool (independent of the host
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` async compute queue).
 fn asked(most: usize) -> Option<usize> {
     let raw = std::env::var("LARP_SUBRENDER_WORKERS").ok();
-    let async_on = larp_gpu::queues::true_async_compute();
     let logical = larp_hle::modules::placement::fast_core_count();
-    let chosen = asked_with(raw.as_deref(), async_on, most, logical);
-    if chosen.is_none() {
-        if raw.is_none() && async_on {
-            tracing::info!(
-                "recording threads: {BUILT} (console default for LARP_TRUE_ASYNC_COMPUTE; native async compute enabled)"
-            );
-        } else if raw.as_deref().and_then(|s| s.trim().parse::<usize>().ok()).is_some_and(|n| n <= BUILT) {
-            tracing::info!(
-                "recording threads: {BUILT} (LARP_SUBRENDER_WORKERS={BUILT}; native async compute enabled)"
-            );
-        }
+    let chosen = asked_with(raw.as_deref(), most, logical);
+    if chosen.is_none()
+        && raw
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|n| n <= BUILT)
+    {
+        tracing::info!(
+            "recording threads: {BUILT} (LARP_SUBRENDER_WORKERS={BUILT}; title async compute switch kept)"
+        );
     }
     chosen
 }
@@ -1021,16 +1010,14 @@ mod tests {
     use super::{BUILT, asked_with, default_workers};
 
     #[test]
-    fn true_async_compute_keeps_console_five_workers_unless_overridden() {
-        assert_eq!(asked_with(None, true, 8, 16), None);
-        assert_eq!(asked_with(None, true, 8, 12), None);
-        assert_eq!(asked_with(None, false, 8, 16), Some(8));
-        assert_eq!(asked_with(Some("5"), false, 8, 16), None);
-        assert_eq!(asked_with(Some("5"), true, 8, 16), None);
-        assert_eq!(asked_with(Some("8"), true, 8, 12), Some(8));
-        assert_eq!(asked_with(Some("6"), true, 8, 16), Some(6));
-        assert_eq!(asked_with(Some("9"), true, 8, 12), Some(8));
-        assert_eq!(asked_with(Some("bad"), true, 8, 12), None);
+    fn recording_workers_stay_decoupled_from_host_async_compute_unless_overridden() {
+        assert_eq!(asked_with(None, 8, 16), Some(8));
+        assert_eq!(asked_with(None, 8, 12), Some(6));
+        assert_eq!(asked_with(Some("5"), 8, 16), None);
+        assert_eq!(asked_with(Some("8"), 8, 12), Some(8));
+        assert_eq!(asked_with(Some("6"), 8, 16), Some(6));
+        assert_eq!(asked_with(Some("9"), 8, 12), Some(8));
+        assert_eq!(asked_with(Some("bad"), 8, 12), Some(6));
         assert_eq!(BUILT, 5);
     }
 
@@ -1045,13 +1032,13 @@ mod tests {
         assert_eq!(default_workers(5, 16), None);
 
         // Explicit LARP_SUBRENDER_WORKERS always overrides the default scaling.
-        assert_eq!(asked_with(Some("8"), false, 8, 12), Some(8));
-        assert_eq!(asked_with(Some("7"), false, 8, 12), Some(7));
-        assert_eq!(asked_with(Some("5"), false, 8, 16), None);
-        assert_eq!(asked_with(Some("4"), false, 8, 16), None);
-        assert_eq!(asked_with(Some("12"), false, 8, 12), Some(8));
-        assert_eq!(asked_with(Some("bad"), false, 8, 12), Some(6));
-        assert_eq!(asked_with(None, false, 8, 12), Some(6));
+        assert_eq!(asked_with(Some("8"), 8, 12), Some(8));
+        assert_eq!(asked_with(Some("7"), 8, 12), Some(7));
+        assert_eq!(asked_with(Some("5"), 8, 16), None);
+        assert_eq!(asked_with(Some("4"), 8, 16), None);
+        assert_eq!(asked_with(Some("12"), 8, 12), Some(8));
+        assert_eq!(asked_with(Some("bad"), 8, 12), Some(6));
+        assert_eq!(asked_with(None, 8, 12), Some(6));
     }
 
     #[test]

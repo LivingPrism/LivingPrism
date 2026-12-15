@@ -721,9 +721,53 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
+/// Returns `true` if any waiting queue is currently blocked at its head on an
+/// unmet [`Held::Value`] or [`Held::Wait`]. Always drops both `WAITING` and
+/// per-queue `held` locks before returning so the caller may safely settle.
+fn has_unmet_wait() -> bool {
+    let queues = lock(&WAITING).clone();
+    for q in queues {
+        // SAFETY: live queue while `RELEASING` is held by the caller.
+        let held = unsafe { &(*(q as *const Queue)).held };
+        if matches!(
+            lock(held).first(),
+            Some(Held::Value(_) | Held::Wait(..))
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Core bounded present-release state machine:
+/// 1. Under `late`, runs a non-forced `drain(false)` pass first.
+/// 2. If any queue is still blocked on an unmet `Held::Value` or `Held::Wait`,
+///    settles in-flight GPU work ONCE (`settle()`) and re-runs `drain(false)` so
+///    producer queues finish and meet the wait before any consumer can run.
+/// 3. Falls back to forced `drain(true)` only if an unmet wait still remains
+///    (or when `!late`).
+fn release_held_at_present_with(
+    late: bool,
+    mut drain: impl FnMut(bool),
+    mut unmet: impl FnMut() -> bool,
+    mut settle: impl FnMut(),
+) {
+    if late {
+        drain(false);
+        if unmet() {
+            settle();
+            drain(false);
+        }
+    }
+    if !late || unmet() {
+        drain(true);
+    }
+}
+
+/// At a present: runs the normal pass (when `late`), settles once and retries
+/// if any queue is still blocked on an unmet `Held::Value` / `Held::Wait`, and
+/// only then falls back to the forced pass under a single `RELEASING` guard so
+/// a ready or in-flight producer always completes before any consumer runs.
 fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
@@ -731,10 +775,12 @@ fn release_held_at_present(late: bool) {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false, crate::host::Probe::Settle);
-    }
-    drain_held(true, crate::host::Probe::Settle);
+    release_held_at_present_with(
+        late,
+        |all| drain_held(all, crate::host::Probe::Settle),
+        has_unmet_wait,
+        crate::host::settle_for_value,
+    );
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -2209,6 +2255,66 @@ mod tests {
             Some([0; 2])
         );
         assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn release_held_at_present_settles_once_and_retries_before_forced_pop() {
+        use std::cell::{Cell, RefCell};
+
+        // 1. Producer finishes during the single settle: wait is met on the
+        //    retry `drain(false)` and forced `drain(true)` is never needed!
+        let trace: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let blocked = Cell::new(true);
+        let settled = Cell::new(false);
+        release_held_at_present_with(
+            true,
+            |all| {
+                trace.borrow_mut().push(if all { "drain(true)" } else { "drain(false)" });
+                if !all && settled.get() {
+                    blocked.set(false);
+                }
+            },
+            || blocked.get(),
+            || {
+                trace.borrow_mut().push("settle");
+                settled.set(true);
+            },
+        );
+        assert_eq!(trace.into_inner(), vec!["drain(false)", "settle", "drain(false)"]);
+
+        // 2. Wait stays unmet even after settle: bounded to 1 settle + 1 retry,
+        //    then falls back to forced `drain(true)` (never loops infinitely).
+        let trace: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        release_held_at_present_with(
+            true,
+            |all| trace.borrow_mut().push(if all { "drain(true)" } else { "drain(false)" }),
+            || true,
+            || trace.borrow_mut().push("settle"),
+        );
+        assert_eq!(
+            trace.into_inner(),
+            vec!["drain(false)", "settle", "drain(false)", "drain(true)"]
+        );
+
+        // 3. First `drain(false)` already satisfies everything: zero settle, zero force.
+        let trace: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        release_held_at_present_with(
+            true,
+            |all| trace.borrow_mut().push(if all { "drain(true)" } else { "drain(false)" }),
+            || false,
+            || trace.borrow_mut().push("settle"),
+        );
+        assert_eq!(trace.into_inner(), vec!["drain(false)"]);
+
+        // 4. Non-late mode skips settle and goes straight to forced drain.
+        let trace: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        release_held_at_present_with(
+            false,
+            |all| trace.borrow_mut().push(if all { "drain(true)" } else { "drain(false)" }),
+            || true,
+            || trace.borrow_mut().push("settle"),
+        );
+        assert_eq!(trace.into_inner(), vec!["drain(true)"]);
     }
 
     /// Suspend returns only once what was sent to the card has landed: with

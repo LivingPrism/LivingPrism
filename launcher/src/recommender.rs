@@ -292,20 +292,11 @@ fn is_midrange_series_s_nvidia(gpu_up: &str) -> bool {
         || gpu_up.contains("5050")
 }
 
-/// Entry/60-class Ada/Blackwell GPUs (`4050`/`4060`/`5050`/`5060`) where forced Frame Gen or
-/// flagship RT High defaults should not be auto-enabled.
-fn is_entry_60_ada_blackwell(gpu_up: &str) -> bool {
-    gpu_up.contains("4050")
-        || gpu_up.contains("4060")
-        || gpu_up.contains("5050")
-        || gpu_up.contains("5060")
-}
-
 /// Optimal `LARP_DLSS_PRESET` by NVIDIA generation, SKU, and preset:
 /// - Turing (`RTX 20`): `"E"` on `MaxFps` or `2060`/`2070`; `"K"` on `2080`/`2080 Ti` (`Balanced`/`UltraRr`).
 /// - Ampere (`RTX 30`): `"E"` on `MaxFps` for `3050`/`3060`; `"K"` everywhere else (avoids FP8-emulated `M` penalty).
-/// - Ada (`RTX 40`): `"K"` on `4050`/`4060`/`4060 Ti` or `MaxFps`; `"M"` on `4070+` (`Balanced`/`UltraRr`).
-/// - Blackwell (`RTX 50`): `"K"` on `MaxFps`; `"M"` on `Balanced`/`UltraRr`.
+/// - Ada (`RTX 40`): `"K"` across all presets (matches VODKA's sharper, faster Transformer baseline; avoids -6% to -15% Preset M cost).
+/// - Blackwell (`RTX 50`): `"K"` across all presets (matches VODKA's sharper, faster Transformer baseline; users can override `M` in `user.ps1`).
 fn nvidia_dlss_preset(arch: GpuArch, gpu_up: &str, preset: Preset) -> Option<&'static str> {
     match arch {
         GpuArch::Turing => {
@@ -322,21 +313,19 @@ fn nvidia_dlss_preset(arch: GpuArch, gpu_up: &str, preset: Preset) -> Option<&'s
                 Some("K")
             }
         }
-        GpuArch::Ada => {
-            if preset == Preset::MaxFps || is_entry_60_ada_blackwell(gpu_up) {
-                Some("K")
-            } else {
-                Some("M")
-            }
-        }
-        GpuArch::Blackwell => {
-            if preset == Preset::MaxFps {
-                Some("K")
-            } else {
-                Some("M")
-            }
-        }
+        GpuArch::Ada | GpuArch::Blackwell => Some("K"),
         _ => None,
+    }
+}
+
+/// Hard Frame Generation pacing guard: NEVER pair `frame_rate = 60` with active Frame
+/// Generation (`frame_generation != "off"`), because a 60 FPS cap with 2x/3x FG forces
+/// base render rate down to 20-30 FPS and degrades pacing/input latency.
+pub fn guard_frame_rate_for_fg<'a>(frame_rate: &'a str, frame_generation: &str) -> &'a str {
+    if !frame_generation.eq_ignore_ascii_case("off") && frame_rate.trim() == "60" {
+        "120"
+    } else {
+        frame_rate
     }
 }
 
@@ -398,6 +387,9 @@ pub fn recommend(
     let mut settings: Vec<(String, String, String)> = vec![
         s("picture", "resolution", resolution),
         s("picture", "frame_rate", target_fps),
+        // Always emit `sync_interval = 1` so Xbox's default `sync_interval = 2`
+        // (half-refresh 24/30 FPS cap) can never kick in under VSync / DWM.
+        s("picture", "sync_interval", "1"),
         s("picture", "texture_detail", texture_detail),
         s("picture", "frame_generation", "off"),
         s("picture", "motion_blur", "off"),
@@ -666,50 +658,39 @@ pub fn recommend(
             ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
             ps1.push(kv("LARP_PROMPTS", "auto"));
             ps1.push(kv("LARP_DS_TRIGGERS", "1"));
+            let dlss_preset = if nvidia_supported {
+                nvidia_dlss_preset(specs.gpu.arch, &gpu_up, preset)
+            } else {
+                None
+            };
             if nvidia_supported {
-                if let Some(dlss_preset) = nvidia_dlss_preset(specs.gpu.arch, &gpu_up, preset) {
-                    ps1.push(kv("LARP_DLSS_PRESET", dlss_preset));
+                if let Some(p) = dlss_preset {
+                    ps1.push(kv("LARP_DLSS_PRESET", p));
                 }
-                ps1.push(kv("LARP_HOST_FLOAT", "1"));
+                // Leave `LARP_HOST_FLOAT` unset so the engine applies its native default without
+                // clobbering user `user.ps1` overrides or forcing host-float flags on upgrade.
                 ps1.push(kv("LARP_CVV", "1"));
             }
 
-            // DLSS FG is RTX 40/50 (Ada/Blackwell) only; RTX 30/20 use FSR FG cleanly when opted in.
+            // DLSS FG is RTX 40/50 (Ada/Blackwell) only (including 16 GB 4060 Ti / 5060 Ti);
+            // RTX 30/20 use FSR FG cleanly when opted in.
             let frame_generator = match specs.gpu.arch {
                 GpuArch::Blackwell | GpuArch::Ada => "dlss",
                 _ => "fsr",
             };
-            // Auto-enable hardware DLSS Frame Gen in Balanced ONLY on RTX 4070+ (>=12 GB Ada)
-            // and RTX 5070+ (>=12 GB Blackwell); NEVER force FG on <=8 GB, 60-class, Turing, or Ampere!
-            let has_12gb_plus = vram_mb == 0 || vram_mb >= 11_800;
-            let balanced_fg = if has_12gb_plus && !is_entry_60_ada_blackwell(&gpu_up) {
-                match specs.gpu.arch {
-                    GpuArch::Blackwell => {
-                        if hz >= 120 {
-                            "3x"
-                        } else {
-                            "2x"
-                        }
-                    }
-                    GpuArch::Ada => "2x",
-                    _ => "off",
-                }
-            } else {
-                "off"
-            };
-            let fg_value = match preset {
-                Preset::Balanced => balanced_fg,
-                Preset::MaxFps | Preset::UltraRr => "off",
-            };
-            let is_flagship_nvidia = matches!(specs.gpu.arch, GpuArch::Blackwell | GpuArch::Ada)
-                && vram_mb >= 15_000
-                && !is_entry_60_ada_blackwell(&gpu_up);
+            // Do NOT silently force direct NGX Frame Generation on Balanced — keep FG OFF by
+            // default across presets so RTX 40/50 get full clean base FPS matching VODKA with
+            // zero unexpected FG pacing/UI artifacts (users can toggle 2x/3x cleanly in Settings).
+            let fg_value = "off";
 
             // HARD TUNING INVARIANT: ALWAYS `reflex = on` (NEVER `boost` — real RTX 5070 Ti log
             // proved `boost` triggers 12-17 ms sleeps and lowers FPS!).
             // Unsupported pre-RTX GTX cards use `fsr` instead of `dlss`.
             let upscaler_val = if nvidia_supported { "dlss" } else { "fsr" };
             let upscaler_tag = if nvidia_supported { "DLSS" } else { "FSR" };
+            let preset_tag = dlss_preset
+                .map(|p| format!(" (Preset {p})"))
+                .unwrap_or_default();
             upsert_setting(&mut settings, "picture", "upscaler", upscaler_val);
             upsert_setting(&mut settings, "picture", "reflex", "on");
             upsert_setting(&mut settings, "picture", "antilag2", "off");
@@ -725,13 +706,13 @@ pub fn recommend(
                     };
                     upsert_setting(&mut settings, "picture", "upscaler_mode", mode);
                     upsert_setting(&mut settings, "picture", "ray_reconstruction", "off");
-                    push_quality_tier(&mut settings, Preset::MaxFps);
+                    push_nvidia_quality_tier(&mut settings, Preset::MaxFps);
                     reasons_en.push(format!(
-                        "{}: Native {upscaler_tag} {mode} + Reflex ON (FG OFF for pure base FPS).",
+                        "{}: Native {upscaler_tag} {mode}{preset_tag} + Reflex ON (FG OFF for pure base FPS).",
                         specs.gpu.arch.badge_label()
                     ));
                     reasons_ar.push(format!(
-                        "بطاقة {}: وضع {upscaler_tag} {mode} الأصلي مع Reflex ON (بدون توليد إطارات لأعلى FPS أساسي).",
+                        "بطاقة {}: وضع {upscaler_tag} {mode}{preset_tag} الأصلي مع Reflex ON (بدون توليد إطارات لأعلى FPS أساسي).",
                         specs.gpu.arch.badge_label()
                     ));
                 }
@@ -743,29 +724,14 @@ pub fn recommend(
                     };
                     upsert_setting(&mut settings, "picture", "upscaler_mode", mode);
                     upsert_setting(&mut settings, "picture", "ray_reconstruction", "off");
-                    push_quality_tier(&mut settings, Preset::Balanced);
-                    if is_flagship_nvidia {
-                        upsert_setting(&mut settings, "untested", "lighting_quality", "high");
-                        upsert_setting(
-                            &mut settings,
-                            "untested",
-                            "global_illumination_quality",
-                            "high",
-                        );
-                        upsert_setting(&mut settings, "untested", "reflection_quality", "high");
-                    }
-                    let fg_label = if fg_value == "off" {
-                        "FG OFF".to_string()
-                    } else {
-                        format!("{} FG {fg_value}", frame_generator.to_ascii_uppercase())
-                    };
+                    push_nvidia_quality_tier(&mut settings, Preset::Balanced);
                     reasons_en.push(format!(
-                        "{}: Native {upscaler_tag} {mode} + {fg_label} + Reflex ON ({} tier).",
+                        "{}: Native {upscaler_tag} {mode}{preset_tag} + FG OFF + Reflex ON ({} console-balanced tier).",
                         specs.gpu.arch.badge_label(),
                         console_profile.label()
                     ));
                     reasons_ar.push(format!(
-                        "بطاقة {}: وضع {upscaler_tag} {mode} مع {fg_label} و Reflex ON (ملف ذاكرة {}).",
+                        "بطاقة {}: وضع {upscaler_tag} {mode}{preset_tag} مع FG OFF و Reflex ON (إعدادات متوازنة {}).",
                         specs.gpu.arch.badge_label(),
                         console_profile.label()
                     ));
@@ -787,7 +753,7 @@ pub fn recommend(
                         "off"
                     };
                     upsert_setting(&mut settings, "picture", "ray_reconstruction", rr_val);
-                    push_quality_tier(&mut settings, Preset::UltraRr);
+                    push_nvidia_quality_tier(&mut settings, Preset::UltraRr);
                     if rr_val == "on" {
                         reasons_en.push(format!(
                             "{}: Native DLSS-RR ({mode}) + Reflex ON for maximum RT clarity.",
@@ -869,6 +835,29 @@ pub fn recommend(
         console_profile.label()
     ));
 
+    // Enforce Frame Generation + frame_rate invariant across all vendors/presets:
+    // NEVER emit `frame_rate = 60` when `frame_generation != off`.
+    let eff_fg = settings
+        .iter()
+        .rev()
+        .find(|(sec, k, _)| {
+            sec.eq_ignore_ascii_case("picture") && k.eq_ignore_ascii_case("frame_generation")
+        })
+        .map(|(_, _, v)| v.clone())
+        .unwrap_or_else(|| "off".to_string());
+    let eff_fps = settings
+        .iter()
+        .rev()
+        .find(|(sec, k, _)| {
+            sec.eq_ignore_ascii_case("picture") && k.eq_ignore_ascii_case("frame_rate")
+        })
+        .map(|(_, _, v)| v.clone())
+        .unwrap_or_else(|| target_fps.to_string());
+    let guarded_fps = guard_frame_rate_for_fg(&eff_fps, &eff_fg);
+    if guarded_fps != eff_fps {
+        upsert_setting(&mut settings, "picture", "frame_rate", guarded_fps);
+    }
+
     Recommendation {
         preset,
         console_profile,
@@ -901,6 +890,47 @@ fn push_verified_rdna4_x3d_quality(settings: &mut Vec<(String, String, String)>)
     settings.push(s("untested", "fur_display_quality", "medium"));
     settings.push(s("untested", "rt_directional_shadows", "low"));
     settings.push(s("untested", "rt_local_shadows", "low"));
+}
+
+/// Console-balanced quality tiers tailored for NVIDIA GPUs:
+/// - `MaxFps` / `Balanced`: match clean console defaults (`lighting=medium`, `GI=medium`,
+///   `reflection=low`, `bvh=medium`, `water=medium`, NO forced `vrs_enabled=off`) so RTX 20/30/40/50
+///   never pay a silent -15% to -30% GPU FPS tax vs VODKA's console-default Balanced.
+/// - `UltraRr`: moves `High` Lighting/GI/Reflections/BVH/Water + `vrs_enabled=off` cleanly here.
+fn push_nvidia_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Preset) {
+    match preset {
+        Preset::MaxFps => {
+            upsert_setting(settings, "untested", "lighting_quality", "medium");
+            upsert_setting(settings, "untested", "global_illumination_quality", "medium");
+            upsert_setting(settings, "untested", "volumetrics_quality", "low");
+            upsert_setting(settings, "untested", "reflection_quality", "low");
+            upsert_setting(settings, "untested", "rt_directional_shadows", "low");
+            upsert_setting(settings, "untested", "rt_local_shadows", "low");
+            upsert_setting(settings, "untested", "bvh_quality", "medium");
+            upsert_setting(settings, "untested", "water_quality", "medium");
+        }
+        Preset::Balanced => {
+            upsert_setting(settings, "untested", "lighting_quality", "medium");
+            upsert_setting(settings, "untested", "global_illumination_quality", "medium");
+            upsert_setting(settings, "untested", "volumetrics_quality", "medium");
+            upsert_setting(settings, "untested", "reflection_quality", "low");
+            upsert_setting(settings, "untested", "rt_directional_shadows", "low");
+            upsert_setting(settings, "untested", "rt_local_shadows", "low");
+            upsert_setting(settings, "untested", "bvh_quality", "medium");
+            upsert_setting(settings, "untested", "water_quality", "medium");
+        }
+        Preset::UltraRr => {
+            upsert_setting(settings, "untested", "vrs_enabled", "off");
+            upsert_setting(settings, "untested", "lighting_quality", "high");
+            upsert_setting(settings, "untested", "global_illumination_quality", "high");
+            upsert_setting(settings, "untested", "volumetrics_quality", "medium");
+            upsert_setting(settings, "untested", "reflection_quality", "high");
+            upsert_setting(settings, "untested", "rt_directional_shadows", "medium");
+            upsert_setting(settings, "untested", "rt_local_shadows", "medium");
+            upsert_setting(settings, "untested", "bvh_quality", "high");
+            upsert_setting(settings, "untested", "water_quality", "high");
+        }
+    }
 }
 
 fn push_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Preset) {
@@ -1181,6 +1211,83 @@ mod tests {
             assert_eq!(ps1_val(&rec, "LARP_PACK_COPIES"), Some("0"));
             assert_eq!(ps1_val(&rec, "LARP_ALIAS_SHARE"), Some("0"));
             assert_eq!(ini_val(&rec, "untested", "vrs_enabled"), Some("off"));
+            assert_eq!(ini_val(&rec, "picture", "sync_interval"), Some("1"));
+        }
+    }
+
+    #[test]
+    fn nvidia_preset_k_console_balanced_sync_interval_and_fg_fps_guard() {
+        use crate::hardware::VENDOR_NVIDIA;
+        let amdnr = absent_amdnr();
+
+        // Hard FG + 60 FPS cap guard helper
+        assert_eq!(guard_frame_rate_for_fg("60", "2x"), "120");
+        assert_eq!(guard_frame_rate_for_fg("60", "3x"), "120");
+        assert_eq!(guard_frame_rate_for_fg("60", "off"), "60");
+        assert_eq!(guard_frame_rate_for_fg("120", "2x"), "120");
+        assert_eq!(guard_frame_rate_for_fg("240", "3x"), "240");
+
+        let nv_specs = |name: &str, device_id: u32, arch: GpuArch, vram_mb: u64, hz: u32| SystemSpecs {
+            gpu: GpuInfo {
+                name: name.to_string(),
+                vendor_id: VENDOR_NVIDIA,
+                device_id,
+                vendor: GpuVendor::Nvidia,
+                arch,
+                vram_mb,
+                shared_mb: 16_384,
+                driver_version: "32.0.15.7216".to_string(),
+            },
+            cpu: CpuInfo {
+                brand: "Intel Core i9-14900K".to_string(),
+                logical_cores: 24,
+                is_x3d: false,
+            },
+            ram_total_mb: 32_768,
+            display: DisplayInfo {
+                width: 2560,
+                height: 1440,
+                refresh_hz: hz,
+            },
+            disk: DiskInfo {
+                free_mb: 200_000,
+                total_mb: 1_000_000,
+                low_space_warning: false,
+            },
+        };
+
+        for (name, did, arch, vram, hz) in [
+            ("NVIDIA GeForce RTX 4060", 0x2882, GpuArch::Ada, 8_192, 144),
+            ("NVIDIA GeForce RTX 4060 Ti", 0x2805, GpuArch::Ada, 16_384, 144),
+            ("NVIDIA GeForce RTX 4070", 0x2786, GpuArch::Ada, 12_288, 144),
+            ("NVIDIA GeForce RTX 4070 Ti", 0x2782, GpuArch::Ada, 12_288, 60),
+            ("NVIDIA GeForce RTX 4090", 0x2684, GpuArch::Ada, 24_576, 240),
+            ("NVIDIA GeForce RTX 5070 Ti", 0x2C05, GpuArch::Blackwell, 16_384, 240),
+            ("NVIDIA GeForce RTX 5090", 0x2B85, GpuArch::Blackwell, 32_768, 240),
+        ] {
+            let specs = nv_specs(name, did, arch, vram, hz);
+            let bal = recommend(&specs, Preset::Balanced, &amdnr);
+            assert_eq!(ps1_val(&bal, "LARP_DLSS_PRESET"), Some("K"), "{name} Balanced DLSS preset");
+            assert_eq!(ps1_val(&bal, "LARP_HOST_FLOAT"), None, "{name} Balanced must not force LARP_HOST_FLOAT");
+            assert_eq!(ini_val(&bal, "picture", "sync_interval"), Some("1"), "{name} Balanced sync_interval");
+            assert_eq!(ini_val(&bal, "picture", "frame_generation"), Some("off"), "{name} Balanced FG off");
+            assert_eq!(ini_val(&bal, "picture", "frame_generator"), Some("dlss"), "{name} Balanced DLSS FG backend");
+            assert_eq!(ini_val(&bal, "untested", "reflection_quality"), Some("low"), "{name} Balanced reflection");
+            assert_eq!(ini_val(&bal, "untested", "global_illumination_quality"), Some("medium"), "{name} Balanced GI");
+            assert_eq!(ini_val(&bal, "untested", "lighting_quality"), Some("medium"), "{name} Balanced lighting");
+            assert_eq!(ini_val(&bal, "untested", "bvh_quality"), Some("medium"), "{name} Balanced bvh");
+            assert_eq!(ini_val(&bal, "untested", "water_quality"), Some("medium"), "{name} Balanced water");
+            assert_eq!(ini_val(&bal, "untested", "vrs_enabled"), None, "{name} Balanced must not force vrs_enabled=off");
+
+            let ultra = recommend(&specs, Preset::UltraRr, &amdnr);
+            assert_eq!(ps1_val(&ultra, "LARP_DLSS_PRESET"), Some("K"), "{name} UltraRr DLSS preset");
+            assert_eq!(ini_val(&ultra, "picture", "sync_interval"), Some("1"), "{name} UltraRr sync_interval");
+            assert_eq!(ini_val(&ultra, "picture", "ray_reconstruction"), Some("on"), "{name} UltraRr RR");
+            assert_eq!(ini_val(&ultra, "untested", "reflection_quality"), Some("high"), "{name} UltraRr reflection");
+            assert_eq!(ini_val(&ultra, "untested", "global_illumination_quality"), Some("high"), "{name} UltraRr GI");
+            assert_eq!(ini_val(&ultra, "untested", "lighting_quality"), Some("high"), "{name} UltraRr lighting");
+            assert_eq!(ini_val(&ultra, "untested", "bvh_quality"), Some("high"), "{name} UltraRr bvh");
+            assert_eq!(ini_val(&ultra, "untested", "water_quality"), Some("high"), "{name} UltraRr water");
         }
     }
 }

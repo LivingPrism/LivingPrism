@@ -102,3 +102,61 @@ fn view_heap_layout_is_found_through_transitive_includes_and_ignores_comments() 
         &mut read
     ));
 }
+
+/// CI guard: every non-compute replacement `.hlsl` in `engine/shaders/replace/`
+/// that reads `b0` (`space0` user data) without the `#2811` `USER_ZERO` fix must
+/// be listed in `larp_gpu::shader_replace::NVIDIA_RETIRED_GRAPHICS` so NVIDIA
+/// drivers 566-621 cannot read stale descriptor slots.
+#[test]
+fn every_non_compute_b0_replacement_without_user_zero_is_nvidia_retired() {
+    use std::path::Path;
+
+    let replace_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("shaders")
+        .join("replace");
+    let files = shader_sources::source_files(&replace_dir).expect("replacement shader directory");
+    let mut read = |path: &Path| std::fs::read_to_string(path).ok();
+
+    let mut checked = 0usize;
+    let mut missing = Vec::new();
+    for path in files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".hlsl") else {
+            continue;
+        };
+        let Some((hash, stage)) = stem.split_once('.') else {
+            continue;
+        };
+        if stage == "compute" {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let reads_b0 = shader_sources::mentions(&source, &replace_dir, "register(b0, space0)", &mut read)
+            || shader_sources::mentions(&source, &replace_dir, "register(b0)", &mut read);
+        let uses_user_zero = shader_sources::mentions(&source, &replace_dir, "USER_ZERO", &mut read);
+        if reads_b0 && !uses_user_zero {
+            checked += 1;
+            if !larp_gpu::shader_replace::NVIDIA_RETIRED_GRAPHICS
+                .iter()
+                .any(|&(h, s)| h == hash && s == stage)
+            {
+                missing.push(format!("{hash}.{stage}"));
+            }
+        }
+    }
+
+    assert!(
+        checked >= 24,
+        "expected at least 24 non-compute b0 replacements in {}, found {checked}",
+        replace_dir.display()
+    );
+    assert!(
+        missing.is_empty(),
+        "non-compute replacement shader(s) read b0 without USER_ZERO but are missing from NVIDIA_RETIRED_GRAPHICS: {missing:?}"
+    );
+}

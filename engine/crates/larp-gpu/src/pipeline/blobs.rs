@@ -82,6 +82,10 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 pub(crate) struct WindowsIdentity {
     pub(crate) adapter: [u8; 32],
     pub(crate) driver: u64,
+    /// First 64 bits of the blake3 hash of the loaded `D3D12Core.dll` binary
+    /// (`0` if not loaded/unreadable) so Agility SDK updates automatically get
+    /// a clean PSO blob directory (Darner #1079).
+    pub(crate) d3d12core: u64,
     pub(crate) pix: bool,
 }
 
@@ -178,7 +182,10 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(format!(
+                    "blobs-windows-v2-{adapter}-{:016x}-{:016x}-{mode}",
+                    identity.driver, identity.d3d12core
+                )))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -615,6 +622,10 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The byte length of the driver blob last loaded or extracted on this
+    /// thread ([`take_last_blob_bytes`]), used by `super::make` to account for
+    /// resident graphics-pipeline memory when `LARP_MAX_RESIDENT_MB` is set.
+    static LAST_BLOB_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -622,6 +633,12 @@ thread_local! {
 /// for another): what `super::manifest` keeps against a title pipeline's key.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The byte length of the cached driver blob last loaded or extracted on this
+/// thread (`0` if none was recorded).
+pub(super) fn take_last_blob_bytes() -> u64 {
+    LAST_BLOB_BYTES.replace(0)
 }
 
 /// The folder this run's blobs are kept in: `None` with the blobs off
@@ -891,6 +908,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    LAST_BLOB_BYTES.set(blob.len() as u64);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -962,7 +980,10 @@ fn pipeline_in<T>(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            LAST_BLOB_BYTES.set(blob.len() as u64);
+            keep(store, name, blob, replace);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }

@@ -40,12 +40,16 @@ use living_prism::hardware::{
     evaluate_memory_commit,
 };
 use living_prism::recommender::{
-    ConsoleProfile, Preset, apply_recommendation, recommend, snap_supported_resolution,
+    ConsoleProfile, Preset, apply_recommendation, guard_frame_rate_for_fg, recommend,
+    snap_supported_resolution,
 };
 use living_prism::runner::{
-    CREATE_NO_WINDOW, LaunchContext, LaunchOptions, Ps1EnvOp, apply_nvidia_shader_heap_2048,
-    build_direct_larp_launch_plan, build_direct_larp_launch_plan_with_context,
-    build_direct_larp_launch_plan_with_lang, finalize_game_logs, parse_nvidia_shader_heap_mb,
+    CREATE_NO_WINDOW, LaunchContext, LaunchOptions, NVIDIA_HEAP_DECLINED_MARKER,
+    NVIDIA_RECOMMENDED_SHADER_HEAP_MB, NvidiaHeapPrelaunchAction, Ps1EnvOp,
+    apply_nvidia_shader_heap_2048, build_direct_larp_launch_plan,
+    build_direct_larp_launch_plan_with_context, build_direct_larp_launch_plan_with_lang,
+    clear_nvidia_heap_prompt_declined, decide_nvidia_heap_prelaunch, finalize_game_logs,
+    is_nvidia_heap_prompt_declined, mark_nvidia_heap_prompt_declined, parse_nvidia_shader_heap_mb,
     parse_options_ini, parse_user_ps1_larp_env, parse_user_ps1_larp_ops,
     probe_nvidia_shader_heap_mb, should_inject_nvidia_resident_cap,
 };
@@ -3665,7 +3669,7 @@ fn nvidia_rtx_50_40_30_20_and_gtx_10_recommendations_badges_and_banner_logic() {
     }
     assert_eq!(
         find_ini(&recommend(&rtx5070ti_240, Preset::Balanced, &absent).settings_ini, "picture", "frame_generation"),
-        Some("3x")
+        Some("off")
     );
     assert_eq!(
         find_ini(&recommend(&rtx5070ti_240, Preset::MaxFps, &absent).settings_ini, "picture", "frame_generation"),
@@ -3683,7 +3687,7 @@ fn nvidia_rtx_50_40_30_20_and_gtx_10_recommendations_badges_and_banner_logic() {
     });
     assert_eq!(
         find_ini(&recommend(&rtx5070ti_60, Preset::Balanced, &absent).settings_ini, "picture", "frame_generation"),
-        Some("2x")
+        Some("off")
     );
     let rtx5060_8g = mock_specs(MockRig {
         vendor_id: VENDOR_NVIDIA,
@@ -3716,7 +3720,9 @@ fn nvidia_rtx_50_40_30_20_and_gtx_10_recommendations_badges_and_banner_logic() {
     assert_eq!(r4090_bal.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ini(&r4090_bal.settings_ini, "picture", "reflex"), Some("on"));
     assert_eq!(find_ini(&r4090_bal.settings_ini, "picture", "frame_generator"), Some("dlss"));
-    assert_eq!(find_ini(&r4090_bal.settings_ini, "picture", "frame_generation"), Some("2x"));
+    assert_eq!(find_ini(&r4090_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r4090_bal.settings_ini, "picture", "sync_interval"), Some("1"));
+    assert_eq!(find_ps1(&r4090_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
     assert_eq!(find_ps1(&r4090_bal.user_ps1_vars, "LARP_KEPT_MIPS_MB"), Some("256"));
     assert_eq!(
         find_ini(&recommend(&rtx4090, Preset::MaxFps, &absent).settings_ini, "picture", "frame_generation"),
@@ -3756,9 +3762,10 @@ fn nvidia_rtx_50_40_30_20_and_gtx_10_recommendations_badges_and_banner_logic() {
     assert_eq!(find_ini(&r3080_bal.settings_ini, "picture", "reflex"), Some("on"));
     assert_eq!(find_ini(&r3080_bal.settings_ini, "picture", "frame_generator"), Some("fsr"));
     assert_eq!(find_ini(&r3080_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r3080_bal.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ps1(&r3080_bal.user_ps1_vars, "LARP_KEPT_MIPS_MB"), Some("128"));
     assert_eq!(find_ps1(&r3080_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
-    assert_eq!(find_ps1(&r3080_bal.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ps1(&r3080_bal.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r3080_bal.user_ps1_vars, "LARP_CVV"), Some("1"));
     assert_eq!(
         find_ini(&recommend(&rtx3080, Preset::MaxFps, &absent).settings_ini, "picture", "frame_generation"),
@@ -3802,8 +3809,9 @@ fn nvidia_rtx_50_40_30_20_and_gtx_10_recommendations_badges_and_banner_logic() {
     assert_eq!(find_ini(&r20_bal.settings_ini, "picture", "reflex"), Some("on"));
     assert_eq!(find_ini(&r20_bal.settings_ini, "picture", "frame_generator"), Some("fsr"));
     assert_eq!(find_ini(&r20_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r20_bal.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ps1(&r20_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("E"));
-    assert_eq!(find_ps1(&r20_bal.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ps1(&r20_bal.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r20_bal.user_ps1_vars, "LARP_CVV"), Some("1"));
     assert_eq!(
         find_ini(&r20_rr.settings_ini, "picture", "ray_reconstruction"),
@@ -4168,7 +4176,7 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     };
 
     // 1. RTX 3060 12 GB on 4K TV -> Series S, FG OFF across ALL presets, 1920x1080 cap,
-    //    LARP_DLSS_PRESET=K (Balanced/UltraRr) / E (MaxFps), HOST_FLOAT=1, CVV=1, reflex=on!
+    //    LARP_DLSS_PRESET=K (Balanced/UltraRr) / E (MaxFps), sync_interval=1, CVV=1, reflex=on!
     let mut rtx3060_12g = mock_specs(MockRig {
         vendor_id: VENDOR_NVIDIA,
         device_id: 0x2504,
@@ -4191,17 +4199,19 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     assert_eq!(find_ini(&r3060_bal.settings_ini, "picture", "upscaler"), Some("dlss"));
     assert_eq!(find_ini(&r3060_bal.settings_ini, "picture", "upscaler_mode"), Some("balanced"));
     assert_eq!(find_ini(&r3060_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r3060_bal.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ini(&r3060_bal.settings_ini, "picture", "reflex"), Some("on"));
     assert_eq!(find_ps1(&r3060_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
-    assert_eq!(find_ps1(&r3060_bal.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ps1(&r3060_bal.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r3060_bal.user_ps1_vars, "LARP_CVV"), Some("1"));
     assert_eq!(find_ps1(&r3060_bal.user_ps1_vars, "LARP_AUTO_FPS"), Some("0"));
 
     assert_eq!(r3060_max.console_profile, ConsoleProfile::SeriesS);
     assert_eq!(find_ini(&r3060_max.settings_ini, "picture", "upscaler_mode"), Some("performance"));
     assert_eq!(find_ini(&r3060_max.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r3060_max.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ps1(&r3060_max.user_ps1_vars, "LARP_DLSS_PRESET"), Some("E"));
-    assert_eq!(find_ps1(&r3060_max.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ps1(&r3060_max.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r3060_max.user_ps1_vars, "LARP_CVV"), Some("1"));
 
     assert_eq!(r3060_rr.console_profile, ConsoleProfile::SeriesS);
@@ -4227,8 +4237,9 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     assert_eq!(find_ini(&r2060.settings_ini, "picture", "texture_detail"), Some("2 levels down"));
     assert_eq!(find_ini(&r2060.settings_ini, "picture", "resolution"), Some("1920x1080"));
     assert_eq!(find_ini(&r2060.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r2060.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ps1(&r2060.user_ps1_vars, "LARP_DLSS_PRESET"), Some("E"));
-    assert_eq!(find_ps1(&r2060.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ps1(&r2060.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r2060.user_ps1_vars, "LARP_CVV"), Some("1"));
 
     // RTX 2080 Ti 11 GB -> Turing high-end gets Preset K on Balanced, E on MaxFps, FG=off, 1440p cap on 4K!
@@ -4250,7 +4261,7 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     assert_eq!(find_ps1(&r2080ti_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
     assert_eq!(find_ps1(&r2080ti_max.user_ps1_vars, "LARP_DLSS_PRESET"), Some("E"));
 
-    // 3. RTX 4060 8 GB -> Series S, FG=off (never force FG on 8 GB!), Preset K, 4K capped to 1920x1080!
+    // 3. RTX 4060 8 GB -> Series S, FG=off, Preset K, sync_interval=1, 4K capped to 1920x1080!
     let mut rtx4060_8g = mock_specs(MockRig {
         vendor_id: VENDOR_NVIDIA,
         device_id: 0x2882,
@@ -4265,12 +4276,13 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     let r4060 = recommend(&rtx4060_8g, Preset::Balanced, &absent);
     assert_eq!(r4060.console_profile, ConsoleProfile::SeriesS);
     assert_eq!(find_ini(&r4060.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r4060.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ini(&r4060.settings_ini, "picture", "resolution"), Some("1920x1080"));
     assert_eq!(find_ps1(&r4060.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
-    assert_eq!(find_ps1(&r4060.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ps1(&r4060.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r4060.user_ps1_vars, "LARP_CVV"), Some("1"));
 
-    // RTX 4070 12 GB -> Series X, DLSS FG 2x in Balanced, Preset M (Balanced) / K (MaxFps), 4K capped to 2560x1440!
+    // RTX 4070 12 GB -> Series X, FG=off in Balanced (VODKA parity), Preset K, sync_interval=1, 4K capped to 2560x1440!
     let mut rtx4070 = mock_specs(MockRig {
         vendor_id: VENDOR_NVIDIA,
         device_id: 0x2786,
@@ -4286,13 +4298,14 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     let r4070_max = recommend(&rtx4070, Preset::MaxFps, &absent);
     assert_eq!(r4070_bal.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ini(&r4070_bal.settings_ini, "picture", "frame_generator"), Some("dlss"));
-    assert_eq!(find_ini(&r4070_bal.settings_ini, "picture", "frame_generation"), Some("2x"));
+    assert_eq!(find_ini(&r4070_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r4070_bal.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ini(&r4070_bal.settings_ini, "picture", "resolution"), Some("2560x1440"));
-    assert_eq!(find_ps1(&r4070_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("M"));
+    assert_eq!(find_ps1(&r4070_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
     assert_eq!(find_ps1(&r4070_max.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
 
-    // 4. Flagship RTX 5070 Ti 16 GB on 4K -> Series X, uncapped 4K, DLSS FG 3x, Preset M (Bal) / K (Max),
-    //    HOST_FLOAT=1, CVV=1, reflex=on, AND high lighting/GI/reflections matching RX 9070 XT baseline!
+    // 4. Flagship RTX 5070 Ti 16 GB on 4K -> Series X, uncapped 4K, FG=off (VODKA parity), Preset K,
+    //    sync_interval=1, CVV=1, reflex=on, AND clean console-balanced defaults (High moved to UltraRr)!
     let mut rtx5070ti = mock_specs(MockRig {
         vendor_id: VENDOR_NVIDIA,
         device_id: 0x2C05,
@@ -4310,18 +4323,26 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     };
     let r5070ti_bal = recommend(&rtx5070ti, Preset::Balanced, &absent);
     let r5070ti_max = recommend(&rtx5070ti, Preset::MaxFps, &absent);
+    let r5070ti_ultra = recommend(&rtx5070ti, Preset::UltraRr, &absent);
     assert_eq!(r5070ti_bal.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ini(&r5070ti_bal.settings_ini, "picture", "resolution"), Some("3840x2160"));
     assert_eq!(find_ini(&r5070ti_bal.settings_ini, "picture", "frame_generator"), Some("dlss"));
-    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "picture", "frame_generation"), Some("3x"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "picture", "frame_generation"), Some("off"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "picture", "sync_interval"), Some("1"));
     assert_eq!(find_ini(&r5070ti_bal.settings_ini, "picture", "reflex"), Some("on"));
-    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "lighting_quality"), Some("high"));
-    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "global_illumination_quality"), Some("high"));
-    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "reflection_quality"), Some("high"));
-    assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("M"));
-    assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_HOST_FLOAT"), Some("1"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "lighting_quality"), Some("medium"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "global_illumination_quality"), Some("medium"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "reflection_quality"), Some("low"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "bvh_quality"), Some("medium"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "water_quality"), Some("medium"));
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "vrs_enabled"), None);
+    assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
+    assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_CVV"), Some("1"));
     assert_eq!(find_ps1(&r5070ti_max.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
+    assert_eq!(find_ini(&r5070ti_ultra.settings_ini, "untested", "lighting_quality"), Some("high"));
+    assert_eq!(find_ini(&r5070ti_ultra.settings_ini, "untested", "global_illumination_quality"), Some("high"));
+    assert_eq!(find_ini(&r5070ti_ultra.settings_ini, "untested", "reflection_quality"), Some("high"));
 
     // RTX 5060 8 GB -> Series S, FG=off, 4K capped to 1080p!
     let mut rtx5060 = mock_specs(MockRig {
@@ -5794,4 +5815,481 @@ fn v242_rdna3_handheld_uma_780m_does_not_enable_true_async_compute() {
         None,
         "Desktop presets keep LARP_TRUE_ASYNC_COMPUTE unset by default so 6-8 recording threads stay active"
     );
+}
+
+// ============================================================================
+// 27. LivingPrism v1.0.0-beta.6 — NVIDIA VODKA Parity, sync_interval=1,
+//     AMD Zero-Regression Lock, and Pre-Launch Auto nv-profile + Fallback
+// ============================================================================
+
+#[test]
+fn beta6_nvidia_rtx40_rtx50_balanced_parity_preset_k_sync_interval_and_no_forced_fg() {
+    let absent = amdnr_absent_status();
+
+    let rigs: [(&str, u32, u64, ConsoleProfile, &str); 7] = [
+        ("NVIDIA GeForce RTX 4060", 0x2882, 8_192, ConsoleProfile::SeriesS, "balanced"),
+        ("NVIDIA GeForce RTX 4060 Ti", 0x2805, 16_384, ConsoleProfile::SeriesX, "quality"),
+        ("NVIDIA GeForce RTX 4070", 0x2786, 12_288, ConsoleProfile::SeriesX, "quality"),
+        ("NVIDIA GeForce RTX 4070 Ti", 0x2782, 12_288, ConsoleProfile::SeriesX, "quality"),
+        ("NVIDIA GeForce RTX 4090", 0x2684, 24_576, ConsoleProfile::SeriesX, "quality"),
+        ("NVIDIA GeForce RTX 5070 Ti", 0x2C05, 16_384, ConsoleProfile::SeriesX, "quality"),
+        ("NVIDIA GeForce RTX 5090", 0x2B85, 32_768, ConsoleProfile::SeriesX, "quality"),
+    ];
+
+    for (gpu_name, device_id, vram_mb, expected_console, expected_bal_mode) in rigs {
+        for hz in [60u32, 144, 240] {
+            let specs = mock_specs(MockRig {
+                vendor_id: VENDOR_NVIDIA,
+                device_id,
+                gpu_name,
+                vram_mb,
+                ram_total_mb: 32_768,
+                hz,
+                free_disk_mb: 250_000,
+                is_x3d: false,
+            });
+
+            let bal = recommend(&specs, Preset::Balanced, &absent);
+            assert_eq!(bal.console_profile, expected_console, "{gpu_name} @{hz}Hz console tier");
+            assert_eq!(find_ps1(&bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"), "{gpu_name} Balanced DLSS Preset K");
+            assert_eq!(find_ps1(&bal.user_ps1_vars, "LARP_HOST_FLOAT"), None, "{gpu_name} Balanced must not force LARP_HOST_FLOAT");
+            assert_eq!(find_ini(&bal.settings_ini, "picture", "sync_interval"), Some("1"), "{gpu_name} Balanced sync_interval=1");
+            assert_eq!(find_ini(&bal.settings_ini, "picture", "frame_generation"), Some("off"), "{gpu_name} Balanced FG=off");
+            assert_eq!(find_ini(&bal.settings_ini, "picture", "frame_generator"), Some("dlss"), "{gpu_name} Balanced DLSS FG backend");
+            assert_eq!(find_ini(&bal.settings_ini, "picture", "upscaler"), Some("dlss"), "{gpu_name} Balanced DLSS");
+            assert_eq!(find_ini(&bal.settings_ini, "picture", "upscaler_mode"), Some(expected_bal_mode), "{gpu_name} Balanced mode");
+            assert_eq!(find_ini(&bal.settings_ini, "picture", "reflex"), Some("on"), "{gpu_name} Balanced Reflex ON");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "reflection_quality"), Some("low"), "{gpu_name} Balanced reflection_quality=low");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "global_illumination_quality"), Some("medium"), "{gpu_name} Balanced GI=medium");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "lighting_quality"), Some("medium"), "{gpu_name} Balanced lighting=medium");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "bvh_quality"), Some("medium"), "{gpu_name} Balanced bvh=medium");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "water_quality"), Some("medium"), "{gpu_name} Balanced water=medium");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "vrs_enabled"), None, "{gpu_name} Balanced must not force vrs_enabled=off");
+
+            // Hard invariant: never pair frame_rate=60 with active frame_generation
+            let fps = find_ini(&bal.settings_ini, "picture", "frame_rate").unwrap();
+            let fg = find_ini(&bal.settings_ini, "picture", "frame_generation").unwrap();
+            assert!(!(fps == "60" && fg != "off"));
+
+            let perf = recommend(&specs, Preset::MaxFps, &absent);
+            assert_eq!(find_ps1(&perf.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"), "{gpu_name} MaxFps Preset K");
+            assert_eq!(find_ini(&perf.settings_ini, "picture", "sync_interval"), Some("1"), "{gpu_name} MaxFps sync_interval=1");
+            assert_eq!(find_ini(&perf.settings_ini, "picture", "frame_generation"), Some("off"), "{gpu_name} MaxFps FG=off");
+            assert_eq!(find_ini(&perf.settings_ini, "untested", "reflection_quality"), Some("low"));
+            assert_eq!(find_ini(&perf.settings_ini, "untested", "bvh_quality"), Some("medium"));
+            assert_eq!(find_ini(&perf.settings_ini, "untested", "water_quality"), Some("medium"));
+            assert_eq!(find_ini(&perf.settings_ini, "untested", "vrs_enabled"), None);
+
+            let ultra = recommend(&specs, Preset::UltraRr, &absent);
+            assert_eq!(find_ps1(&ultra.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"), "{gpu_name} UltraRr Preset K");
+            assert_eq!(find_ini(&ultra.settings_ini, "picture", "sync_interval"), Some("1"), "{gpu_name} UltraRr sync_interval=1");
+            assert_eq!(find_ini(&ultra.settings_ini, "picture", "ray_reconstruction"), Some("on"), "{gpu_name} UltraRr DLSS-RR");
+            assert_eq!(find_ini(&ultra.settings_ini, "untested", "reflection_quality"), Some("high"));
+            assert_eq!(find_ini(&ultra.settings_ini, "untested", "global_illumination_quality"), Some("high"));
+            assert_eq!(find_ini(&ultra.settings_ini, "untested", "lighting_quality"), Some("high"));
+            assert_eq!(find_ini(&ultra.settings_ini, "untested", "bvh_quality"), Some("high"));
+            assert_eq!(find_ini(&ultra.settings_ini, "untested", "water_quality"), Some("high"));
+            assert_eq!(find_ini(&ultra.settings_ini, "untested", "vrs_enabled"), Some("off"));
+        }
+    }
+
+    // Verify 16 GB RTX 4060 Ti is NOT blocked into Series S / low textures.
+    let rtx4060ti_16g = mock_specs(MockRig {
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0x2805,
+        gpu_name: "NVIDIA GeForce RTX 4060 Ti",
+        vram_mb: 16_384,
+        ram_total_mb: 32_768,
+        hz: 165,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    let r4060ti = recommend(&rtx4060ti_16g, Preset::Balanced, &absent);
+    assert_eq!(r4060ti.console_profile, ConsoleProfile::SeriesX);
+    assert_eq!(find_ini(&r4060ti.settings_ini, "picture", "texture_detail"), Some("full"));
+    assert_eq!(find_ini(&r4060ti.settings_ini, "picture", "frame_generator"), Some("dlss"));
+
+    // Verify FG + 60 FPS cap guard helper directly.
+    assert_eq!(guard_frame_rate_for_fg("60", "2x"), "120");
+    assert_eq!(guard_frame_rate_for_fg("60", "3x"), "120");
+    assert_eq!(guard_frame_rate_for_fg("60", "4x"), "120");
+    assert_eq!(guard_frame_rate_for_fg("60", "off"), "60");
+    assert_eq!(guard_frame_rate_for_fg("120", "2x"), "120");
+
+    // Verify apply_recommendation writes sync_interval=1 & LARP_DLSS_PRESET=K cleanly without forcing LARP_HOST_FLOAT.
+    let sb = TestSandbox::new("beta6_nv_apply");
+    let rtx5090 = mock_specs(MockRig {
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0x2B85,
+        gpu_name: "NVIDIA GeForce RTX 5090",
+        vram_mb: 32_768,
+        ram_total_mb: 65_536,
+        hz: 240,
+        free_disk_mb: 500_000,
+        is_x3d: false,
+    });
+    let rec = recommend(&rtx5090, Preset::Balanced, &absent);
+    apply_recommendation(sb.path(), &rec, &absent).expect("apply RTX 5090 Balanced");
+    let ini = fs::read_to_string(sb.path().join(r"data\7952987A\settings.ini")).unwrap();
+    let ps1 = fs::read_to_string(sb.path().join("user.ps1")).unwrap();
+    assert_eq!(read_ini_value(&ini, "picture", "sync_interval").as_deref(), Some("1"));
+    assert_eq!(read_ini_value(&ini, "picture", "frame_generation").as_deref(), Some("off"));
+    assert_eq!(read_ini_value(&ini, "untested", "reflection_quality").as_deref(), Some("low"));
+    assert_eq!(read_ini_value(&ini, "untested", "global_illumination_quality").as_deref(), Some("medium"));
+    assert_eq!(read_ini_value(&ini, "untested", "lighting_quality").as_deref(), Some("medium"));
+    assert_eq!(read_ps1_env_value(&ps1, "LARP_DLSS_PRESET").as_deref(), Some("K"));
+    assert_eq!(read_ps1_env_value(&ps1, "LARP_HOST_FLOAT"), None);
+}
+
+#[test]
+fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
+    let absent = amdnr_absent_status();
+    let full = amdnr_full_status();
+
+    // 1. RDNA 4 flagship: RX 9070 XT + 9800X3D
+    let mut rx9070xt = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x7550,
+        gpu_name: "AMD Radeon RX 9070 XT",
+        vram_mb: 16_384,
+        ram_total_mb: 65_536,
+        hz: 240,
+        free_disk_mb: 300_000,
+        is_x3d: true,
+    });
+    rx9070xt.cpu.brand = "AMD Ryzen 7 9800X3D 8-Core Processor".to_string();
+    for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+        let rec = recommend(&rx9070xt, preset, &full);
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
+        assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
+        assert_eq!(find_ini(&rec.optiscaler_ini, "Spoofing", "Dxgi"), Some("false"));
+    }
+    let rx9070_bal = recommend(&rx9070xt, Preset::Balanced, &absent);
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "upscaler"), Some("fsr"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "upscaler_mode"), Some("ultra quality"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "picture", "antilag2"), Some("on"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "global_illumination_quality"), Some("high"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "lighting_quality"), Some("high"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "reflection_quality"), Some("high"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "bvh_quality"), Some("high"));
+    assert_eq!(find_ini(&rx9070_bal.settings_ini, "untested", "water_quality"), Some("high"));
+
+    // 2. RDNA 3 desktop: RX 7900 XTX 24 GB
+    let rx7900xtx = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x744C,
+        gpu_name: "AMD Radeon RX 7900 XTX",
+        vram_mb: 24_576,
+        ram_total_mb: 32_768,
+        hz: 165,
+        free_disk_mb: 250_000,
+        is_x3d: false,
+    });
+    for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+        let rec = recommend(&rx7900xtx, preset, &absent);
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "upscaler"), Some("fsr"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("on"));
+        assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
+    }
+
+    // 3. RDNA 2 desktop: RX 6800 XT 16 GB
+    let rx6800xt = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x73BF,
+        gpu_name: "AMD Radeon RX 6800 XT",
+        vram_mb: 16_384,
+        ram_total_mb: 32_768,
+        hz: 144,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+        let rec = recommend(&rx6800xt, preset, &absent);
+        assert_eq!(rec.console_profile, ConsoleProfile::SeriesX);
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "upscaler"), Some("fsr"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("on"));
+        assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
+    }
+
+    // 4. RDNA 3 & RDNA 3.5 Handheld APUs: Radeon 780M & Radeon 890M
+    for (name, did) in [
+        ("AMD Radeon 780M Graphics", 0x15BFu32),
+        ("AMD Radeon(TM) 890M Graphics", 0x150Eu32),
+    ] {
+        let hh = mock_specs(MockRig {
+            vendor_id: VENDOR_AMD,
+            device_id: did,
+            gpu_name: name,
+            vram_mb: 8_192,
+            ram_total_mb: 16_384,
+            hz: 120,
+            free_disk_mb: 150_000,
+            is_x3d: false,
+        });
+        let rec = recommend(&hh, Preset::Balanced, &absent);
+        assert_eq!(rec.console_profile, ConsoleProfile::SeriesS, "{name} must stay Series S");
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"), "{name} sync_interval=1");
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "upscaler"), Some("fsr"));
+        assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("on"));
+        assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_TRUE_ASYNC_COMPUTE"), None);
+    }
+}
+
+#[test]
+fn beta6_nv_profile_prelaunch_auto_probe_decline_persistence_and_fallback() {
+    // 1. Non-NVIDIA GPUs are ALWAYS a 100% no-op regardless of heap/declined state.
+    for vendor in [GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other(0x9999)] {
+        for heap in [None, Some(512), Some(1024), Some(2048)] {
+            for declined in [false, true] {
+                assert_eq!(
+                    decide_nvidia_heap_prelaunch(vendor, heap, declined),
+                    NvidiaHeapPrelaunchAction::NotApplicable,
+                    "non-NVIDIA {vendor:?} must never prompt or probe"
+                );
+            }
+        }
+    }
+
+    // 2. NVIDIA >= 2048 MiB launches cleanly with zero UAC prompt and zero fallback cap.
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, Some(NVIDIA_RECOMMENDED_SHADER_HEAP_MB), false),
+        NvidiaHeapPrelaunchAction::AlreadyConfigured(2048)
+    );
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, Some(4096), true),
+        NvidiaHeapPrelaunchAction::AlreadyConfigured(4096)
+    );
+
+    // 3. NVIDIA < 2048 MiB or unset when NOT declined offers one-time UAC setup.
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, None, false),
+        NvidiaHeapPrelaunchAction::OfferOneTimeUacSetup { current_mb: None }
+    );
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, Some(512), false),
+        NvidiaHeapPrelaunchAction::OfferOneTimeUacSetup { current_mb: Some(512) }
+    );
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, Some(1024), false),
+        NvidiaHeapPrelaunchAction::OfferOneTimeUacSetup { current_mb: Some(1024) }
+    );
+
+    // 4. NVIDIA after decline NEVER nags again and activates LARP_MAX_RESIDENT_MB=250 fallback on <=512/None.
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, None, true),
+        NvidiaHeapPrelaunchAction::SkipDeclined {
+            current_mb: None,
+            inject_resident_cap: true,
+        }
+    );
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, Some(512), true),
+        NvidiaHeapPrelaunchAction::SkipDeclined {
+            current_mb: Some(512),
+            inject_resident_cap: true,
+        }
+    );
+    assert_eq!(
+        decide_nvidia_heap_prelaunch(GpuVendor::Nvidia, Some(1024), true),
+        NvidiaHeapPrelaunchAction::SkipDeclined {
+            current_mb: Some(1024),
+            inject_resident_cap: false,
+        }
+    );
+
+    // 5. Real `LivingPrismEngine.exe nv-profile` stdout parsing (including folder names with `16GB`!).
+    assert_eq!(
+        parse_nvidia_shader_heap_mb(
+            "LivingPrismEngine.exe: in no profile, shader heap not set (the driver's 512 MiB); lookup \"E:\\16GB\\LivingPrismEngine.exe\"\r\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_nvidia_shader_heap_mb(
+            "LivingPrismEngine.exe: profile \"Larp (shader heap)\", matched application \"LivingPrismEngine.exe\" (lookup \"E:\\16GB\\LivingPrismEngine.exe\"), shader heap 2048 MiB (0x80000000)\r\n"
+        ),
+        Some(2048)
+    );
+    assert_eq!(
+        parse_nvidia_shader_heap_mb(
+            "LivingPrismEngine.exe: profile \"Larp (shader heap)\", matched application \"LivingPrismEngine.exe\" (lookup \"C:\\512MB\\LivingPrismEngine.exe\"), shader heap 1024 MiB (0x40000000)\r\n"
+        ),
+        Some(1024)
+    );
+
+    // 6. Persisted decline marker lifecycle + UiState integration + launch plan fallback verification.
+    let sb = TestSandbox::new("beta6_nv_profile_decline_flow");
+    let root = sb.path();
+    sb.write(r"runtime\LivingPrismEngine.exe", "MZ_FAKE");
+    let gd = root.join("Game");
+    fs::create_dir_all(&gd).unwrap();
+    fs::write(gd.join("game_scarlett_master.exe"), "MZ_FAKE").unwrap();
+    write_game_dir(root, &gd).unwrap();
+
+    assert!(!is_nvidia_heap_prompt_declined(root));
+    mark_nvidia_heap_prompt_declined(root).expect("persist decline marker");
+    assert!(root.join(NVIDIA_HEAP_DECLINED_MARKER).is_file());
+    assert!(is_nvidia_heap_prompt_declined(root));
+
+    let mut ui = UiState::load_read_only(root.to_path_buf(), Lang::En);
+    ui.specs = mock_specs(MockRig {
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0x2C05,
+        gpu_name: "NVIDIA GeForce RTX 5070 Ti",
+        vram_mb: 16_384,
+        ram_total_mb: 32_768,
+        hz: 240,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    ui.nv_heap_prompt_declined = is_nvidia_heap_prompt_declined(root);
+    ui.nv_shader_heap_mb = None;
+    assert_eq!(
+        ui.nvidia_heap_prelaunch_action(),
+        NvidiaHeapPrelaunchAction::SkipDeclined {
+            current_mb: None,
+            inject_resident_cap: true,
+        }
+    );
+
+    // Launch plan injects LARP_MAX_RESIDENT_MB=250 fallback when declined on NVIDIA default heap.
+    let plan_declined = build_direct_larp_launch_plan_with_context(
+        root,
+        ConsoleProfile::SeriesX,
+        LaunchContext {
+            launcher_is_ar: false,
+            gpu_vendor: GpuVendor::Nvidia,
+            nv_shader_heap_mb: ui.nv_shader_heap_mb,
+        },
+    )
+    .expect("build launch plan with declined NVIDIA heap");
+    assert_eq!(
+        find_ps1(&plan_declined.env, "LARP_MAX_RESIDENT_MB"),
+        Some("250")
+    );
+
+    // Once 2048 MiB is applied & verified, decline marker clears and fallback cap is removed.
+    clear_nvidia_heap_prompt_declined(root);
+    assert!(!is_nvidia_heap_prompt_declined(root));
+    ui.nv_heap_prompt_declined = false;
+    ui.nv_shader_heap_mb = Some(2048);
+    assert_eq!(
+        ui.nvidia_heap_prelaunch_action(),
+        NvidiaHeapPrelaunchAction::AlreadyConfigured(2048)
+    );
+    let plan_2048 = build_direct_larp_launch_plan_with_context(
+        root,
+        ConsoleProfile::SeriesX,
+        LaunchContext {
+            launcher_is_ar: false,
+            gpu_vendor: GpuVendor::Nvidia,
+            nv_shader_heap_mb: ui.nv_shader_heap_mb,
+        },
+    )
+    .expect("build launch plan with 2048 MiB NVIDIA heap");
+    assert_eq!(find_ps1(&plan_2048.env, "LARP_MAX_RESIDENT_MB"), None);
+}
+
+#[test]
+fn beta6_p2_5_fg_60fps_cap_guard_blocks_forward_backward_stepping_and_save() {
+    let absent = amdnr_absent_status();
+    let rtx4090 = mock_specs(MockRig {
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0x2684,
+        gpu_name: "NVIDIA GeForce RTX 4090",
+        vram_mb: 24_576,
+        ram_total_mb: 32_768,
+        hz: 144,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+
+    // 1. Stepping FrameRateLimit forward & backward while FG is active MUST skip Fps60!
+    for fg in [FrameGenChoice::X2, FrameGenChoice::X3, FrameGenChoice::X4] {
+        let mut gfx = GraphicsSettings::from_preset(&rtx4090, Preset::Balanced, &absent);
+        gfx.frame_generation = fg;
+
+        // Forward from Fps40 must jump straight over Fps60 -> Fps120.
+        gfx.frame_rate = FrameRateChoice::Fps40;
+        assert!(gfx.step(GraphicsSettingId::FrameRateLimit, 1, &rtx4090, &absent));
+        assert_eq!(
+            gfx.frame_rate,
+            FrameRateChoice::Fps120,
+            "forward stepping FrameRateLimit with FG {fg:?} must skip Fps60"
+        );
+
+        // Backward from Fps120 must jump straight over Fps60 -> Fps40.
+        gfx.frame_rate = FrameRateChoice::Fps120;
+        assert!(gfx.step(GraphicsSettingId::FrameRateLimit, -1, &rtx4090, &absent));
+        assert_eq!(
+            gfx.frame_rate,
+            FrameRateChoice::Fps40,
+            "backward stepping FrameRateLimit with FG {fg:?} must skip Fps60"
+        );
+    }
+
+    // 2. When FG is Off, Fps60 remains freely selectable in both directions.
+    let mut gfx_off = GraphicsSettings::from_preset(&rtx4090, Preset::Balanced, &absent);
+    gfx_off.frame_generation = FrameGenChoice::Off;
+    gfx_off.frame_rate = FrameRateChoice::Fps40;
+    assert!(gfx_off.step(GraphicsSettingId::FrameRateLimit, 1, &rtx4090, &absent));
+    assert_eq!(gfx_off.frame_rate, FrameRateChoice::Fps60);
+    gfx_off.frame_rate = FrameRateChoice::Fps120;
+    assert!(gfx_off.step(GraphicsSettingId::FrameRateLimit, -1, &rtx4090, &absent));
+    assert_eq!(gfx_off.frame_rate, FrameRateChoice::Fps60);
+
+    // 3. Stepping FrameGeneration ON (forward Off->X2 OR backward Off->X4) while at Fps60 bumps to Fps120.
+    for dir in [1i8, -1i8] {
+        let mut gfx = GraphicsSettings::from_preset(&rtx4090, Preset::Balanced, &absent);
+        gfx.frame_generation = FrameGenChoice::Off;
+        gfx.frame_rate = FrameRateChoice::Fps60;
+        assert!(gfx.step(GraphicsSettingId::FrameGeneration, dir, &rtx4090, &absent));
+        assert_ne!(gfx.frame_generation, FrameGenChoice::Off);
+        assert_eq!(
+            gfx.frame_rate,
+            FrameRateChoice::Fps120,
+            "enabling FG (dir={dir}) from Fps60 must bump frame_rate to Fps120"
+        );
+    }
+
+    // 4. apply_graphics_settings MUST NEVER write `frame_rate = 60` when FG is active,
+    //    even if a caller constructs/loads a conflicting GraphicsSettings struct directly.
+    for fg in [FrameGenChoice::X2, FrameGenChoice::X3, FrameGenChoice::X4] {
+        let sb = TestSandbox::new("beta6_p2_5_apply_fg_guard");
+        let mut gfx = GraphicsSettings::from_preset(&rtx4090, Preset::Balanced, &absent);
+        gfx.frame_generation = fg;
+        gfx.frame_rate = FrameRateChoice::Fps60;
+        apply_graphics_settings(sb.path(), &gfx, &rtx4090, &absent).expect("apply guarded gfx");
+        let ini = fs::read_to_string(sb.path().join(r"data\7952987A\settings.ini")).unwrap();
+        assert_eq!(
+            read_ini_value(&ini, "picture", "frame_generation").as_deref(),
+            Some(fg.as_ini())
+        );
+        assert_eq!(
+            read_ini_value(&ini, "picture", "frame_rate").as_deref(),
+            Some("120"),
+            "apply_graphics_settings must guard frame_rate=60 -> 120 when FG={fg:?}"
+        );
+    }
+
+    // 5. apply_graphics_settings with FG Off preserves frame_rate = 60 normally.
+    let sb_off = TestSandbox::new("beta6_p2_5_apply_fg_off");
+    let mut gfx_60 = GraphicsSettings::from_preset(&rtx4090, Preset::Balanced, &absent);
+    gfx_60.frame_generation = FrameGenChoice::Off;
+    gfx_60.frame_rate = FrameRateChoice::Fps60;
+    apply_graphics_settings(sb_off.path(), &gfx_60, &rtx4090, &absent).expect("apply 60fps fg off");
+    let ini_off = fs::read_to_string(sb_off.path().join(r"data\7952987A\settings.ini")).unwrap();
+    assert_eq!(read_ini_value(&ini_off, "picture", "frame_generation").as_deref(), Some("off"));
+    assert_eq!(read_ini_value(&ini_off, "picture", "frame_rate").as_deref(), Some("60"));
 }

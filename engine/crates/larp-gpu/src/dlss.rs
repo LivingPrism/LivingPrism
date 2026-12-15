@@ -400,10 +400,12 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: default preset on RTX 20/30 (Turing/Ampere,
-/// where FP8-only Preset M incurs a 10-20% GPU frame-time regression).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: default preset on all NVIDIA GPUs
+/// (RTX 20/30/40/50+, matching VODKA v0.7.3 — +6-15% GPU FPS on RTX 40 Ada
+/// versus FP8 Preset M; users can still opt into Preset M via `LARP_DLSS_PRESET=M`).
 const PRESET_K: u32 = 11;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: default preset on RTX 40/50+ (Ada/Blackwell).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: opt-in preset via `LARP_DLSS_PRESET=M`.
+#[allow(dead_code)]
 const PRESET_M: u32 = 13;
 
 /// Unified NGX / Streamline project identifier (GUID form, engine "custom")
@@ -1085,20 +1087,15 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// Default DLSS preset for the active GPU: Preset M on Ada Lovelace / Blackwell
-/// (RTX 40/50+), Preset K on Turing / Ampere (RTX 20/30) and non-Ada adapters.
-fn default_preset_for_ada(ada_or_newer: bool) -> u32 {
-    if ada_or_newer { PRESET_M } else { PRESET_K }
-}
-
+/// Default DLSS preset: Preset K across RTX 20/30/40/50+ (explicit
+/// `LARP_DLSS_PRESET=M` still opts into Preset M).
 fn default_preset() -> u32 {
-    default_preset_for_ada(
-        crate::host::host().is_some_and(crate::host::Host::is_nvidia_ada_or_newer),
-    )
+    PRESET_K
 }
 
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else
-/// [`default_preset`] (M on RTX 40/50+, K on RTX 20/30).
+/// [`default_preset`] (Preset K across RTX 20/30/40/50+; `LARP_DLSS_PRESET=M`
+/// opts into Preset M).
 /// Read once, at NGX's start: a value it does not know is said once.
 fn preset() -> u32 {
     let default = default_preset();
@@ -1132,7 +1129,7 @@ fn parse_preset_with_default(value: Option<&str>, default: u32) -> Result<u32, &
 
 #[cfg(test)]
 fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
-    parse_preset_with_default(value, PRESET_M)
+    parse_preset_with_default(value, default_preset())
 }
 
 fn preset_name(preset: u32) -> String {
@@ -2557,16 +2554,18 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        // Unset or blank: Preset K (11), nothing to say.
+        assert_eq!(super::default_preset(), super::PRESET_K);
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(11), "{value:?}");
         }
+        assert_eq!(parse_preset(Some("M")), Ok(13));
         assert_eq!(parse_preset(Some("L")), Ok(12));
         assert_eq!(parse_preset(Some(" k ")), Ok(11));
         assert_eq!(parse_preset(Some("13")), Ok(13));
         assert_eq!(parse_preset(Some("0")), Ok(0));
         assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        // Refused, with the trimmed value for the warning: the caller asks K.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -2575,10 +2574,7 @@ mod tests {
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
 
-        // Architecture-aware default: RTX 20/30 -> Preset K (11), RTX 40/50+ -> Preset M (13),
-        // while explicit LARP_DLSS_PRESET overrides either.
-        assert_eq!(super::default_preset_for_ada(false), super::PRESET_K);
-        assert_eq!(super::default_preset_for_ada(true), super::PRESET_M);
+        // Explicit LARP_DLSS_PRESET overrides Preset K default cleanly (e.g. M -> 13).
         assert_eq!(super::parse_preset_with_default(None, super::PRESET_K), Ok(11));
         assert_eq!(super::parse_preset_with_default(Some("M"), super::PRESET_K), Ok(13));
         assert_eq!(super::parse_preset_with_default(Some("K"), super::PRESET_M), Ok(11));

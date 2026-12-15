@@ -71,11 +71,16 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`,
-    /// `UpdateTileMappings`, and swap-chain `Present` calls on `queues[GRAPHICS]`
-    /// across the title submission thread and the frame-generation pacer thread
-    /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
+    /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`, and
+    /// `UpdateTileMappings` calls on `queues[GRAPHICS]` across the title
+    /// submission thread and the frame-generation pacer thread. Never held
+    /// across CPU preparation or blocking `IDXGISwapChain::Present` waits.
     graphics_turn: GraphicsTurn,
+    /// Serializes `IDXGISwapChain::Present`, `GetCurrentBackBufferIndex`+present
+    /// pairing, and `ResizeBuffers` / swap-chain recreation independently from
+    /// [`Self::graphics_turn`] so a VSync/G-SYNC/DWM scanout wait on `Present`
+    /// never blocks `GRAPHICS` command-list submissions.
+    present_turn: Mutex<()>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -3453,6 +3458,56 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(0), "0.0");
 }
 
+/// First 64 bits of the blake3 content hash of a file on disk (`None` if unreadable).
+fn hash_file_u64(path: &std::path::Path) -> Option<u64> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file).ok()?;
+    let digest = hasher.finalize();
+    Some(u64::from_le_bytes(digest.as_bytes()[..8].try_into().ok()?))
+}
+
+/// Content hash (first 64 bits of blake3) of the loaded `D3D12Core.dll` binary
+/// (`0` if not loaded or unreadable), so Agility SDK updates get a clean native
+/// PSO blob directory automatically (Darner #1079).
+fn d3d12core_identity() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        let wide: Vec<u16> = "D3D12Core.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated UTF-16 module name; read-only handle query.
+        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if module.is_null() {
+            return 0;
+        }
+        let mut buf = vec![0u16; 1024];
+        loop {
+            // SAFETY: valid loaded module handle and writable UTF-16 buffer of `buf.len()`.
+            let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if len == 0 {
+                return 0;
+            }
+            if len < buf.len() {
+                buf.truncate(len);
+                break;
+            }
+            if buf.len() >= 32_768 {
+                return 0;
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf));
+        let hash = hash_file_u64(&path).unwrap_or(0);
+        tracing::debug!(
+            path = %path.display(),
+            d3d12core = format_args!("{hash:016x}"),
+            "host runtime: D3D12Core.dll identity for native pipeline blobs"
+        );
+        hash
+    })
+}
+
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
@@ -3483,7 +3538,8 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &identity_name, driver, pix)
+    let d3d12core = d3d12core_identity();
+    adapter_identity(&desc, &identity_name, driver, d3d12core, pix)
 }
 
 // A display-less adapter still has a stable DXGI description. Prefix it so
@@ -3508,7 +3564,13 @@ fn adapter_identity_name(
     (name, true)
 }
 
-fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+fn adapter_identity(
+    desc: &DXGI_ADAPTER_DESC1,
+    name: &[u16],
+    driver: u64,
+    d3d12core: u64,
+    pix: bool,
+) -> Option<WindowsIdentity> {
     if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
         || desc.VendorId == 0
         || desc.DeviceId == 0
@@ -3525,25 +3587,33 @@ fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: b
         let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
         hash.update(&unit.to_le_bytes());
     }
-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+    Some(WindowsIdentity {
+        adapter: *hash.finalize().as_bytes(),
+        driver,
+        d3d12core,
+        pix,
+    })
 }
 
 #[cfg(test)]
 #[test]
 fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
-    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let a = adapter_identity(&desc, &[65, 0], 1, 0x1111, false).unwrap();
     desc.AdapterLuid.LowPart = 3;
     desc.AdapterLuid.HighPart = 4;
-    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
-    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
-    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    let restarted = adapter_identity(&desc, &[65, 0], 1, 0x1111, false).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, 0x1111, false).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, 0x1111, false).unwrap();
+    let other_runtime = adapter_identity(&desc, &[65, 0], 1, 0x2222, false).unwrap();
     assert_eq!(a.adapter, restarted.adapter);
     assert_eq!(a.adapter, recased.adapter);
+    assert_eq!(a.d3d12core, restarted.d3d12core);
     assert_ne!(a.adapter, other_adapter.adapter);
-    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
-    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+    assert_ne!(a.d3d12core, other_runtime.d3d12core);
+    assert!(adapter_identity(&desc, &[0], 1, 0x1111, false).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, 0x1111, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, 0x1111, false).is_none());
 }
 
 #[cfg(test)]
@@ -3571,21 +3641,21 @@ fn headless_adapters_are_named_by_their_description() {
     assert!(!used_description);
     assert_eq!(display_name, path);
 
-    let identity = adapter_identity(&desc, &fallback, 1, false).unwrap();
+    let identity = adapter_identity(&desc, &fallback, 1, 0x1111, false).unwrap();
     desc.AdapterLuid.LowPart = 3;
     desc.AdapterLuid.HighPart = 4;
     let (restarted_name, _) = adapter_identity_name(&desc, None);
-    let restarted = adapter_identity(&desc, &restarted_name, 1, false).unwrap();
+    let restarted = adapter_identity(&desc, &restarted_name, 1, 0x1111, false).unwrap();
     assert_eq!(identity.adapter, restarted.adapter);
 
     desc.Description[0] = 110;
     let (recased_name, _) = adapter_identity_name(&desc, None);
-    let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
+    let recased = adapter_identity(&desc, &recased_name, 1, 0x1111, false).unwrap();
     assert_eq!(identity.adapter, recased.adapter);
 
     let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
     let (other_name, _) = adapter_identity_name(&other, None);
-    let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
+    let other_identity = adapter_identity(&other, &other_name, 1, 0x1111, false).unwrap();
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
@@ -3831,6 +3901,7 @@ fn create() -> windows::core::Result<Host> {
             device,
             queues: [queue, compute],
             graphics_turn: GraphicsTurn::default(),
+            present_turn: Mutex::new(()),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -4007,6 +4078,46 @@ pub(crate) fn probe_primary_adapter_is_amd() -> bool {
             let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
             let name = String::from_utf16_lossy(&d.Description[..end]);
             return amd_adapter(d.VendorId, &name);
+        }
+        false
+    })
+}
+
+/// Probes whether the primary high-performance non-software DXGI adapter is
+/// NVIDIA (`0x10de`). Honors pre-spoof [`selected_adapter_is_amd`] and
+/// [`selected_vendor_id`] first so OptiScaler DXGI spoofing on AMD never
+/// misclassifies an AMD card as NVIDIA.
+pub(crate) fn probe_primary_adapter_is_nvidia() -> bool {
+    if selected_adapter_is_amd() == Some(true) {
+        return false;
+    }
+    if let Some(vendor) = selected_vendor_id() {
+        return vendor == 0x10de;
+    }
+    static PROBED: OnceLock<bool> = OnceLock::new();
+    *PROBED.get_or_init(|| {
+        if selected_adapter_is_amd() == Some(true) {
+            return false;
+        }
+        if let Some(vendor) = selected_vendor_id() {
+            return vendor == 0x10de;
+        }
+        // SAFETY: read-only DXGI adapter enumeration.
+        let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            idx += 1;
+            let Ok(d) = (unsafe { adapter.GetDesc1() }) else { continue };
+            if (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]);
+            return d.VendorId == 0x10de && !amd_adapter(d.VendorId, &name);
         }
         false
     })
@@ -8481,6 +8592,11 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// [`settle_now`] for a memory value wait or queue wait still unmet at `Present`.
+pub(crate) fn settle_for_value() {
+    settle_now(WHY_VALUE);
+}
+
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
@@ -10284,6 +10400,187 @@ impl Host {
         true
     }
 
+    /// Partitions non-readback `OwnedSend`s (`CopyClass::Object` / `CopyClass::Taken`)
+    /// into `(async_copy_queue, graphics_overwrites)` preserving exact order.
+    ///
+    /// Initial `Upload::First` uploads (and overwrites when no prior `GRAPHICS`
+    /// or `COMPUTE` flight is in flight) stay on async `copy_queue` with zero
+    /// added sync. In-place `Upload::Written` overwrites of a fixed-address
+    /// `DEFAULT` VRAM buffer while prior flights are in flight route onto
+    /// `GRAPHICS` in strict FIFO order to prevent async DMA WAR corruption.
+    fn partition_owned_overwrites(
+        &self,
+        number: u64,
+        up: Vec<crate::shadow::OwnedSend>,
+        had_earlier_overwrite: bool,
+    ) -> (Vec<crate::shadow::OwnedSend>, Vec<crate::shadow::OwnedSend>) {
+        if up.is_empty() {
+            return (up, Vec::new());
+        }
+        let flights_active = self.has_flights(crate::queues::GRAPHICS, 0)
+            || self.has_flights(crate::queues::COMPUTE, 0);
+        let mut async_up = Vec::with_capacity(up.len());
+        let mut overwrites = Vec::new();
+        for send in up {
+            let is_overwrite = send.copy.record_dispatch_is_overwrite(number);
+            if should_route_overwrite_to_graphics(
+                is_overwrite,
+                flights_active,
+                had_earlier_overwrite || !overwrites.is_empty(),
+            ) {
+                overwrites.push(send);
+            } else {
+                async_up.push(send);
+            }
+        }
+        (async_up, overwrites)
+    }
+
+    /// Records in-place `Upload::Written` overwrites of fixed-address
+    /// `CopyClass::Object` / `CopyClass::Taken` buffers onto `queues[GRAPHICS]`
+    /// (fused into `prefix` when available, else a direct `small_list`) so they
+    /// execute strictly after all prior `GRAPHICS` / `COMPUTE` reads and strictly
+    /// before this submission's command lists without cross-queue WAR races.
+    fn send_owned_overwrites_on_graphics(
+        &self,
+        number: u64,
+        overwrites: Vec<crate::shadow::OwnedSend>,
+        prefix: Option<&mut PrefixBatch<'_>>,
+    ) {
+        if overwrites.is_empty() {
+            return;
+        }
+        let copy_n: usize = overwrites.iter().map(|s| s.spans.copy_count()).sum();
+        let opt = crate::perf_flags::opt_copy_batch();
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        let mut sent_any = false;
+        {
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_n);
+            for send in &overwrites {
+                let class = if send.copy.uploaded() {
+                    CopyClass::Object
+                } else {
+                    CopyClass::Taken
+                };
+                send.spans.for_each(|at, offset, len| {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset,
+                        at,
+                        len,
+                    });
+                });
+            }
+            let upload = |i: usize| copies[i].upload();
+            let plan = copy_stream::prepare(copies.len(), upload);
+            if !plan.is_empty() {
+                sent_any = true;
+                crate::poolheap::send(self);
+                self.graphics_send(crate::queues::SEND_COPIES, |t| {
+                    overwrites
+                        .iter()
+                        .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
+                });
+                let record_copies = |list: &ID3D12GraphicsCommandList,
+                                     local: &mut [u64; 2 * COPY_CLASSES]| {
+                    // SAFETY: `list` is open on GRAPHICS; buffers stay live until `number`
+                    // finishes; `copy_stream::prepare` resolves every byte to its last writer
+                    // so all emitted regions are strictly disjoint. Transition copied buffers
+                    // back to `COMMON` before `Close` so same-submission IA/RTAS/SRV reads
+                    // never see `COPY_DEST` (D3D12 #538).
+                    unsafe {
+                        let mut seen: Vec<usize> = Vec::with_capacity(overwrites.len().min(16));
+                        let mut transitions: Vec<D3D12_RESOURCE_BARRIER> =
+                            Vec::with_capacity(overwrites.len().min(16));
+                        plan.emit(upload, opt, |index, at, offset, len| {
+                            let c = &copies[index];
+                            list.CopyBufferRegion(c.to, at, c.from, offset, len);
+                            local[2 * c.class as usize] += 1;
+                            local[2 * c.class as usize + 1] += len;
+                            let raw = c.to.as_raw() as usize;
+                            if !seen.contains(&raw) {
+                                seen.push(raw);
+                                transitions.push(transition(
+                                    c.to,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                ));
+                            }
+                        });
+                        if !transitions.is_empty() {
+                            list.ResourceBarrier(&transitions);
+                        }
+                    }
+                };
+                if let Some(prefix) = prefix {
+                    let (list, held) = prefix.copy_list();
+                    record_copies(list, &mut local);
+                    held.reserve(overwrites.len());
+                    for send in &overwrites {
+                        held.push(send.copy.clone());
+                    }
+                } else {
+                    // Order GRAPHICS behind any earlier copy_queue upload (e.g. a prior
+                    // COMPUTE submission's `Upload::First`) to prevent cross-queue WAW.
+                    self.behind_copies(crate::queues::GRAPHICS);
+                    let Some((lease, list)) = self.small_list() else {
+                        fail(format_args!(
+                            "no host list for in-place buffer object overwrites"
+                        ));
+                    };
+                    crate::cardzones::layer(&list, true, "layer: buffer object overwrites");
+                    record_copies(&list, &mut local);
+                    crate::cardzones::layer_close(&list);
+                    // SAFETY: open direct command list; buffers kept alive in `held` until `number`.
+                    let sent = unsafe {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            let cl = list.cast()?;
+                            self.with_queue(crate::queues::GRAPHICS, |q| {
+                                crate::residency::execute(q, &[Some(cl)])
+                            });
+                            Ok(())
+                        })
+                    };
+                    if let Err(e) = sent {
+                        fail(format_args!(
+                            "in-place buffer object overwrites could not be sent on graphics queue ({e})"
+                        ));
+                    }
+                    self.card_sent(crate::queues::GRAPHICS);
+                    let held: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+                        overwrites.iter().map(|s| s.copy.clone()).collect();
+                    keep_small(number, (lease, list), held);
+                }
+            }
+        }
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut retired_bytes: usize = 0;
+        for send in overwrites {
+            if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.spans.total_len() as usize);
+                retired_up.push(send.upload);
+            }
+            if !sent_any {
+                retired_shadows.push(send.copy);
+            }
+        }
+        if !retired_up.is_empty() || !retired_shadows.is_empty() {
+            retire_release(retired_bytes, (retired_up, retired_shadows));
+        }
+        if sent_any {
+            for (idx, val) in local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies via
     /// [`Host::dispatch_copy_batch`] with zero per-copy COM clones and batched retirement.
@@ -10291,7 +10588,8 @@ impl Host {
         &self,
         number: u64,
         mut owned: Vec<crate::shadow::OwnedSend>,
-        prefix: Option<&mut PrefixBatch<'_>>,
+        mut overwrites: Vec<crate::shadow::OwnedSend>,
+        mut prefix: Option<&mut PrefixBatch<'_>>,
     ) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -10304,12 +10602,18 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         owned.extend(owned_late);
+        let (up_async, late_overwrites) =
+            self.partition_owned_overwrites(number, up, !overwrites.is_empty());
+        overwrites.extend(late_overwrites);
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
-        let _ = self.dispatch_copy_batch(number, pieces, up, heap);
+        let _ = self.dispatch_copy_batch(number, pieces, up_async, heap);
+        if !overwrites.is_empty() {
+            self.send_owned_overwrites_on_graphics(number, overwrites, prefix.as_deref_mut());
+        }
         if owned.is_empty() {
             return;
         }
@@ -10438,6 +10742,7 @@ impl Host {
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let (up, overwrites) = self.partition_owned_overwrites(number, up, false);
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers, and
         // order the copy queue behind `tiles_fence` before writing `up`.
@@ -10472,6 +10777,9 @@ impl Host {
                 }
                 retire(send.copy);
             }
+        }
+        if !overwrites.is_empty() {
+            self.send_owned_overwrites_on_graphics(number, overwrites, None);
         }
         if owned.is_empty() {
             return;
@@ -13300,24 +13608,43 @@ impl Host {
         with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
-    /// Presents `swap_chain` during a graphics turn so the
-    /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
-    /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
-    pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        // Only serialize Present against `graphics_turn` when an active
-        // frame-generation pacer thread (`slfg` / `dlssfg`) can concurrently
-        // submit on `queues[GRAPHICS]`; with FG off, the presenting thread is
-        // already the sole graphics-queue caller (F6).
-        let fg_active = crate::slfg::ready() || crate::dlssfg::asked_count() > 0;
-        if fg_active {
-            with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
-                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-                unsafe { swap_chain.Present(0, present_flags()) }
-            })
-        } else {
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+    /// Acquires [`Self::present_turn`] to serialize swap-chain back-buffer
+    /// acquisition, `Present`, and `ResizeBuffers` without blocking
+    /// [`Self::graphics_turn`].
+    pub(crate) fn lock_present_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.present_turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Non-blocking attempt to acquire [`Self::present_turn`] (used on the
+    /// title submission thread so midframe FG injection never stalls behind
+    /// a blocking DXGI scanout wait).
+    pub(crate) fn try_lock_present_turn(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.present_turn.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         }
+    }
+
+    /// Presents `swap_chain` while the caller already holds [`Self::present_turn`],
+    /// never holding [`Self::graphics_turn`] across blocking DXGI scanout waits.
+    pub(crate) fn present_swap_chain_with_turn(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        _turn: &std::sync::MutexGuard<'_, ()>,
+    ) -> windows::core::HRESULT {
+        // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`; serialized
+        // against concurrent `Present` / `ResizeBuffers` via `present_turn`.
+        unsafe { swap_chain.Present(0, present_flags()) }
+    }
+
+    /// Presents `swap_chain` under [`Self::present_turn`] (separate from
+    /// [`Self::graphics_turn`]) so concurrent `Present` / `ResizeBuffers` calls
+    /// stay serialized while a VSync/G-SYNC/DWM wait on `Present` can never stall
+    /// `GRAPHICS` command-list submissions into a 24-FPS lock.
+    pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+        let turn = self.lock_present_turn();
+        self.present_swap_chain_with_turn(swap_chain, &turn)
     }
 
     /// Executes a frame-generation list. Only a failure before execution can
@@ -13697,6 +14024,7 @@ impl Host {
         // steps, snapshots, texture uploads). Any readback sends stay deferred
         // until `small_and_heap_send`; any late deltas flush there as well.
         let mut early_readback: Vec<crate::shadow::OwnedSend> = Vec::new();
+        let mut early_overwrites: Vec<crate::shadow::OwnedSend> = Vec::new();
         if crate::perf_flags::opt_copy_batch() {
             let early_owned = if crate::shadow::owned_sends_waiting() {
                 crate::shadow::owned_sends(this_submission)
@@ -13707,14 +14035,17 @@ impl Host {
                 .into_iter()
                 .partition(|send| send.copy.readback().is_some());
             early_readback = rb;
+            let (early_async, overwrites) =
+                self.partition_owned_overwrites(this_submission, early_up, false);
+            early_overwrites = overwrites;
             let early_heap = if crate::heapfeed::queued() {
                 crate::heapfeed::take_for_send_if_idle(this_submission)
             } else {
                 None
             };
-            if !early_up.is_empty() || early_heap.is_some() {
+            if !early_async.is_empty() || early_heap.is_some() {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
-                if self.dispatch_copy_batch(this_submission, Vec::new(), early_up, early_heap) {
+                if self.dispatch_copy_batch(this_submission, Vec::new(), early_async, early_heap) {
                     self.signal_copies();
                 }
             }
@@ -14164,7 +14495,12 @@ impl Host {
             } else {
                 None
             };
-            self.small_and_heap_send(this_submission, early_readback, readback_prefix);
+            self.small_and_heap_send(
+                this_submission,
+                early_readback,
+                early_overwrites,
+                readback_prefix,
+            );
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -17720,7 +18056,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
@@ -17772,13 +18108,16 @@ pub(crate) fn wait_graphics_idle_for_shutdown(timeout: std::time::Duration) -> b
     loop {
         // SAFETY: `fence` is valid.
         if unsafe { fence.GetCompletedValue() } >= 1 {
+            crate::heaps::shutdown_drain();
             return true;
         }
         // SAFETY: valid live D3D12 device.
         if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            crate::heaps::shutdown_drain();
             return false;
         }
         if std::time::Instant::now() >= deadline {
+            crate::heaps::shutdown_drain();
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -20854,7 +21193,9 @@ impl Host {
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            // As before a resize: nothing of ours still holds a back buffer.
+            // As before a resize: nothing of ours still holds a back buffer,
+            // and no pacer thread is mid-Present.
+            let _present_turn = self.lock_present_turn();
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
@@ -20862,6 +21203,7 @@ impl Host {
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+            drop(_present_turn);
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -20874,7 +21216,10 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
+            // Presents sent ahead hold back buffers until they have run;
+            // hold `present_turn` across `before_resize` + `ResizeBuffers` so
+            // no concurrent pacer `Present()` can race with buffer resizing.
+            let _present_turn = self.lock_present_turn();
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
@@ -20883,6 +21228,7 @@ impl Host {
                 p.swap_chain
                     .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
+            drop(_present_turn);
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
@@ -21578,8 +21924,8 @@ impl Host {
     }
 
     /// Whether the active adapter is an NVIDIA Ada Lovelace (RTX 40),
-    /// Blackwell (RTX 50), or newer GPU with native FP8 Tensor Cores (used to
-    /// choose DLSS Transformer Preset M vs Ampere/Turing Preset K).
+    /// Blackwell (RTX 50), or newer GPU with native FP8 Tensor Cores.
+    #[allow(dead_code)]
     pub(crate) fn is_nvidia_ada_or_newer(&self) -> bool {
         static ADA_PLUS: OnceLock<bool> = OnceLock::new();
         *ADA_PLUS.get_or_init(|| {
@@ -24686,6 +25032,19 @@ impl Drop for ReservedGraphics<'_> {
     }
 }
 
+/// Whether a non-readback `OwnedSend` should route onto `queues[GRAPHICS]` in
+/// FIFO order rather than async `copy_queue`: true only for in-place overwrites
+/// while prior GPU flights are active (or when an earlier overwrite in the same
+/// submission already routed to `GRAPHICS`, preserving strict per-buffer order).
+#[inline]
+fn should_route_overwrite_to_graphics(
+    is_overwrite: bool,
+    flights_active: bool,
+    had_earlier_overwrite: bool,
+) -> bool {
+    is_overwrite && (flights_active || had_earlier_overwrite)
+}
+
 #[inline]
 fn with_graphics_turn<R>(turn: &GraphicsTurn, queue: usize, f: impl FnOnce() -> R) -> R {
     let _turn = (queue == crate::queues::GRAPHICS).then(|| turn.reserve());
@@ -24771,6 +25130,33 @@ mod slice3_hardening_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn owned_overwrite_routing_keeps_initial_uploads_async_and_routes_overwrites_when_flights_active() {
+        use super::should_route_overwrite_to_graphics;
+
+        // Initial uploads (`is_overwrite == false`) always remain on async `copy_queue`.
+        assert!(!should_route_overwrite_to_graphics(false, true, false));
+        assert!(!should_route_overwrite_to_graphics(false, true, true));
+        // Overwrite with idle GPU and no prior overwrite stays async.
+        assert!(!should_route_overwrite_to_graphics(true, false, false));
+        // Overwrite while GPU flights are active (or after an earlier overwrite) routes to GRAPHICS.
+        assert!(should_route_overwrite_to_graphics(true, true, false));
+        assert!(should_route_overwrite_to_graphics(true, false, true));
+        assert!(should_route_overwrite_to_graphics(true, true, true));
+    }
+
+    #[test]
+    fn swap_chain_uses_triple_buffering_and_present_turn_never_blocks_graphics_turn() {
+        assert_eq!(super::BUFFERS, 3);
+        let graphics_turn = Arc::new(GraphicsTurn::default());
+        let present_turn = Arc::new(Mutex::new(()));
+        let _present_held = present_turn.lock().unwrap();
+        // Holding `present_turn` (simulating a blocking DXGI Present) must NEVER
+        // block `with_graphics_turn` on `GRAPHICS`.
+        let ran = with_graphics_turn(&graphics_turn, crate::queues::GRAPHICS, || 42usize);
+        assert_eq!(ran, 42);
     }
 
     #[test]

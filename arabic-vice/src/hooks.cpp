@@ -24,6 +24,14 @@ const uint8_t kPrologueFindEntry[16] = {
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78
 };
+// Binary-verified @ game_scarlett_master.exe + 0x009B30D0 (unique 20B match across 120 MB PE):
+//   push r15; push r14; push rsi; push rdi; push rbx; sub rsp, 0x40;
+//   mov r15, [rcx]; mov rsi, rdx; mov rdi, rcx
+const uint8_t kPrologueTableHandleAssign[20] = {
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48,
+    0x83, 0xEC, 0x40, 0x4C, 0x8B, 0x39, 0x48, 0x89,
+    0xD6, 0x48, 0x89, 0xCF
+};
 // Binary-verified @ game_scarlett_master.exe + 0x009B31B0:
 //   push rsi; sub rsp, 0x20; mov rsi, rcx; mov ecx, [rcx]; mov edx, [rsi+4]; call +0x04A36CDE (IsValidHandle)
 const uint8_t kPrologueTableHandleRelease[18] = {
@@ -62,6 +70,7 @@ sf::ArabicFontBankCache* g_fontBankCache    = nullptr;
 sf::SfFontRuntimeFns     g_sfRt{};
 ResolveSubstitutionFn    g_resolveSub         = nullptr;
 const uint32_t*          g_subCondMaskPtr     = nullptr;
+TableHandleAssignFn      g_tableHandleAssign  = nullptr;
 TableHandleReleaseFn     g_tableHandleRelease = nullptr;
 LogFn                    g_log              = nullptr;
 std::atomic<bool>        g_hooksEnabled{false};
@@ -301,33 +310,76 @@ uint32_t resolveSubstitutionHashSEH(ResolveSubstitutionFn fn,
 }
 
 __declspec(noinline)
-void callTableHandleReleaseSEH(TableHandleReleaseFn releaseFn, uint64_t* handlePtr) noexcept {
-    if (!releaseFn || !handlePtr) return;
+bool readTableHandleSEH(const uint64_t* ptr, uint64_t& outHandle) noexcept {
+    outHandle = 0ull;
+    if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u) return false;
     __try {
-        releaseFn(handlePtr);
+        outHandle = *ptr;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outHandle = 0ull;
+        return false;
     }
 }
 
 __declspec(noinline)
-void updateTableHandleInOutSEH(uint64_t* tableHandleInOut) noexcept {
+bool callTableHandleAssignSEH(TableHandleAssignFn assignFn,
+                              uint64_t* handlePtr,
+                              uint64_t newHandle) noexcept {
+    if (!assignFn || !handlePtr) return false;
+    __try {
+        (void)assignFn(handlePtr, newHandle, 0u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+__declspec(noinline)
+void updateTableHandleInOutSEH(uint64_t* tableHandleInOut, uint64_t fallbackHandle) noexcept {
     if (!tableHandleInOut || reinterpret_cast<uintptr_t>(tableHandleInOut) < 0x10000u) return;
     __try {
         if (!isValidTextTableHandle(*tableHandleInOut)) {
-            *tableHandleInOut = kAnyTextTableId;
+            *tableHandleInOut = fallbackHandle;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 __declspec(noinline)
-void updateTableFoundOutSEH(uint64_t* tableFoundOut, TableHandleReleaseFn releaseFn) noexcept {
+void updateTableFoundOutSEH(uint64_t* tableFoundOut,
+                            uint64_t specificInHandle,
+                            TableHandleAssignFn assignFn) noexcept {
     if (!tableFoundOut || reinterpret_cast<uintptr_t>(tableFoundOut) < 0x10000u) return;
     __try {
         const uint64_t prev = *tableFoundOut;
-        if (prev != kAnyTextTableId && isValidTextTableHandle(prev) && releaseFn) {
-            callTableHandleReleaseSEH(releaseFn, tableFoundOut);
+        const bool prevSpecific = isSpecificTextTableHandle(prev);
+        const bool inSpecific   = isSpecificTextTableHandle(specificInHandle);
+
+        if (inSpecific) {
+            if (prevSpecific && prev == specificInHandle) {
+                // Already owns a ref on the exact specific table handle: preserve with zero refcount churn.
+                return;
+            }
+            if (assignFn && callTableHandleAssignSEH(assignFn, tableFoundOut, specificInHandle)) {
+                if (isValidTextTableHandle(*tableFoundOut)) {
+                    return;
+                }
+            }
+            // Assign unavailable or faulted: preserve an intact specific handle if present, else safe fallback.
+            if (isSpecificTextTableHandle(*tableFoundOut)) {
+                return;
+            }
+            *tableFoundOut = kAnyTextTableId;
+            return;
         }
+
+        if (prevSpecific) {
+            // Preserve the caller's already-loaded specific table handle (net refcount delta = 0;
+            // never downgrade to kAnyTextTableId which breaks IsTableLoaded during background streaming!).
+            return;
+        }
+
         *tableFoundOut = kAnyTextTableId;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -542,7 +594,8 @@ void* __fastcall hkFindEntry(uint64_t* tableHandleInOut, uint32_t labelHash,
         const SyntheticTextEntry* hit = lookupLabelWithSubstitution(
             *g_pack, labelHash, exactHash, g_resolveSub, g_subCondMaskPtr, &resolvedHash);
         if (hit) {
-            applyFindEntryHitHandles(tableHandleInOut, tableFoundOut, g_tableHandleRelease);
+            applyFindEntryHitHandles(tableHandleInOut, tableFoundOut,
+                                     g_tableHandleRelease, g_tableHandleAssign);
             return const_cast<SyntheticTextEntry*>(hit);
         }
     }
@@ -810,9 +863,19 @@ bool harvestUntranslatedSubtitle(AsyncHarvester& harvester, const char* rawUtf8)
 // ---- Substitution-Aware O(1) Label Lookup & Handle Management (Hot Path & Unit-Testable) ------
 void applyFindEntryHitHandles(uint64_t* tableHandleInOut,
                               uint64_t* tableFoundOut,
-                              TableHandleReleaseFn releaseFn) noexcept {
-    updateTableHandleInOutSEH(tableHandleInOut);
-    updateTableFoundOutSEH(tableFoundOut, releaseFn);
+                              TableHandleReleaseFn releaseFn,
+                              TableHandleAssignFn assignFn) noexcept {
+    (void)releaseFn;  // TableHandleAssign (+0x009B30D0) calls TableHandleRelease (+0x009B31B0) internally on replace.
+    uint64_t inHandle = 0ull;
+    const bool hasIn = readTableHandleSEH(tableHandleInOut, inHandle);
+    const uint64_t specificIn = (hasIn && isSpecificTextTableHandle(inHandle)) ? inHandle : 0ull;
+
+    uint64_t prevFound = 0ull;
+    const bool hasFound = readTableHandleSEH(tableFoundOut, prevFound);
+    const uint64_t specificFound = (hasFound && isSpecificTextTableHandle(prevFound)) ? prevFound : 0ull;
+
+    updateTableFoundOutSEH(tableFoundOut, specificIn, assignFn);
+    updateTableHandleInOutSEH(tableHandleInOut, (specificFound != 0ull) ? specificFound : kAnyTextTableId);
 }
 
 const SyntheticTextEntry* lookupLabelWithSubstitution(
@@ -929,6 +992,7 @@ int installAll(uint8_t* gameBase, const Config& cfg, const TextPack* pack,
     g_sfRt               = sf::SfFontRuntimeFns{};
     g_resolveSub         = nullptr;
     g_subCondMaskPtr     = nullptr;
+    g_tableHandleAssign  = nullptr;
     g_tableHandleRelease = nullptr;
     g_log                = logFn;
     g_translateMenus    = cfg.translateMenus;
@@ -975,6 +1039,17 @@ int installAll(uint8_t* gameBase, const Config& cfg, const TextPack* pack,
 
     if (cfg.translateMenus) {
         const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(gameBase);
+        if (baseAddr <= UINTPTR_MAX - kRvaTableHandleAssign - sizeof(kPrologueTableHandleAssign)) {
+            const uint8_t* pAssignFn = gameBase + kRvaTableHandleAssign;
+            if (readablePtr(pAssignFn, sizeof(kPrologueTableHandleAssign)) &&
+                std::memcmp(pAssignFn, kPrologueTableHandleAssign, sizeof(kPrologueTableHandleAssign)) == 0) {
+                g_tableHandleAssign = reinterpret_cast<TableHandleAssignFn>(const_cast<uint8_t*>(pAssignFn));
+                emitLog("[FindEntry] Verified TableHandleAssign @ game+0x%08llX",
+                        static_cast<unsigned long long>(kRvaTableHandleAssign));
+            } else {
+                emitLog("[FindEntry] WARNING: TableHandleAssign prologue mismatch (fail-closed; preserving existing specific tableFoundOut only)");
+            }
+        }
         if (baseAddr <= UINTPTR_MAX - kRvaTableHandleRelease - sizeof(kPrologueTableHandleRelease)) {
             const uint8_t* pRelFn = gameBase + kRvaTableHandleRelease;
             if (readablePtr(pRelFn, sizeof(kPrologueTableHandleRelease)) &&
@@ -983,7 +1058,7 @@ int installAll(uint8_t* gameBase, const Config& cfg, const TextPack* pack,
                 emitLog("[FindEntry] Verified TableHandleRelease @ game+0x%08llX",
                         static_cast<unsigned long long>(kRvaTableHandleRelease));
             } else {
-                emitLog("[FindEntry] WARNING: TableHandleRelease prologue mismatch (fail-closed; prior tableFoundOut handles skipped)");
+                emitLog("[FindEntry] WARNING: TableHandleRelease prologue mismatch (fail-closed)");
             }
         }
     }

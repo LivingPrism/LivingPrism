@@ -378,6 +378,13 @@ pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Whether direct NGX DLSS frame generation (`dlssfg` with `Generator::Dlss`,
+/// not Streamline) is currently active. Used by `crate::reflex` to skip
+/// `NvAPI_D3D_Sleep` by default while keeping Reflex PCL markers active.
+pub(crate) fn direct_ngx_active() -> bool {
+    !crate::slfg::live() && generated_each() > 0 && running() == Some(Generator::Dlss)
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1437,6 +1444,9 @@ struct Presenting {
     anchor: Option<(u64, Instant)>,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
     mid: Midframe,
+    /// Monotonic generation bumped on resize/reset/switch/catch-up so the pacer
+    /// drops any stale popped picture if state changed while acquiring `present_turn`.
+    epoch: u64,
 }
 
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
@@ -1566,6 +1576,12 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if target == 0 || total < target {
         return;
     }
+    // Never stall the title submission thread on a blocking DXGI Present: if
+    // another thread already holds `present_turn`, leave `MIDFRAME_TARGET` armed
+    // so the next batch or the pacer safety deadline handles it cleanly.
+    let Some(present_turn) = host.try_lock_present_turn() else {
+        return;
+    };
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else {
         MIDFRAME_TARGET.store(0, Release);
@@ -1579,12 +1595,15 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.anchor = None;
         let before = p.sent;
-        p.show(host, shown);
+        let sc = p.submit_show(host, shown);
         if p.sent > before {
             p.mid.push_observe(p.sent, false, true);
         }
         drop(presenting);
         WAITING.notify_one();
+        if let Some(sc) = sc {
+            finish_present(host, &sc, &present_turn);
+        }
     }
 }
 
@@ -1624,6 +1643,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             mid: Midframe::new(),
+            epoch: 0,
         })
     }
 
@@ -1730,20 +1750,23 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
-    /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// Submits one of our pictures into the swap chain's current back buffer on
+    /// a list of ours (with any planes/overlay over it), returning the swap chain
+    /// to present outside [`PRESENTING`] via [`finish_present`]. Caller MUST hold
+    /// `host.lock_present_turn()` across `submit_show` + `finish_present` so no
+    /// concurrent `Present` or `ResizeBuffers` can race back-buffer selection.
+    fn submit_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
-        // SAFETY: our swap chain.
+        // SAFETY: our swap chain, serialized via caller's `present_turn`.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1799,26 +1822,18 @@ impl Presenting {
             // Retired strictly AFTER `self.run` onto `dlssfg`'s own queue fence.
             self.retire(Box::new(loading_retire));
         }
-        if ran {
-            self.present(host);
-        }
-    }
-
-    fn present(&self, host: &Host) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // Serialize Present against concurrent GRAPHICS queue submissions
-        // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
-        // (`nvwgf2umx.dll` crash #4785 / #2568).
-        crate::host::presented(host.present_swap_chain(&self.swap_chain));
-        PRESENTED.fetch_add(1, Relaxed);
+        ran.then(|| self.swap_chain.clone())
     }
 
     /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    /// pictures are let go and the title's own picture is submitted now
+    /// (presented by caller outside [`PRESENTING`] via [`finish_present`]).
+    fn catch_up(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
         MIDFRAME_TARGET.store(0, Release);
         self.anchor = None;
+        self.epoch = self.epoch.wrapping_add(1);
         let waiting = std::mem::take(&mut self.waiting);
+        let mut to_present = None;
         for (_, shown) in waiting {
             match shown {
                 Shown::Generated(_) => {
@@ -1826,10 +1841,11 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    to_present = self.submit_show(host, Shown::Kept);
                 }
             }
         }
+        to_present
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -2347,33 +2363,46 @@ fn forget_inputs() {
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
+/// Finishes a frame-generation swap-chain `Present` outside [`PRESENTING`] and
+/// outside `Host::graphics_turn` (serialized only by `present_turn`) so a
+/// VSync/G-SYNC/DWM wait can never stall `GRAPHICS` command-list submissions.
+fn finish_present(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    present_turn: &std::sync::MutexGuard<'_, ()>,
+) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    crate::host::presented(host.present_swap_chain_with_turn(swap_chain, present_turn));
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
 fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
-) -> u32 {
+) -> (u32, Option<(Presenting, Option<IDXGISwapChain3>)>) {
     let current = generated_each();
     if wanted == current && (wanted == 0 || running() == Some(generator)) {
-        return current;
+        return (current, None);
     }
     if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
+        let stopped = presenting.take().map(|mut p| {
             // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
-            p.catch_up(host);
-            p.wait();
-            p.land();
-        }
+            // one; caller presents + waits outside `PRESENTING`.
+            let sc = p.catch_up(host);
+            (p, sc)
+        });
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
-        return 0;
+        return (0, stopped);
     }
     match presenting {
         Some(p) => {
+            p.epoch = p.epoch.wrapping_add(1);
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
@@ -2383,7 +2412,7 @@ fn switch(
             forget_inputs();
             let Some(made) = Presenting::new(host, swap_chain, window) else {
                 give_up(generator, format_args!("no fence"), || None);
-                return 0;
+                return (0, None);
             };
             *presenting = Some(made);
             static PACER: Once = Once::new();
@@ -2400,7 +2429,7 @@ fn switch(
         generator.name(),
         wanted + 1
     );
-    wanted
+    (wanted, None)
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
@@ -2430,24 +2459,45 @@ pub(crate) fn present(
         // Off (or shutting down), and nothing of ours is left.
         return false;
     }
+    let present_turn = host.lock_present_turn();
     let mut presenting = held(&PRESENTING);
     if crate::dlss::is_shutting_down() {
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let (each, stopped) = switch(&mut presenting, host, swap_chain, (window, format), target);
+    if let Some((mut old, sc)) = stopped {
+        drop(presenting);
+        if let Some(sc) = sc {
+            finish_present(host, &sc, &present_turn);
+        }
+        old.wait();
+        old.land();
+        return false;
+    }
     if each == 0 {
         return false;
     }
     let generator = target.0;
-    let Some(p) = presenting.as_mut() else { return false };
-    if p.swap_chain != *swap_chain {
-        p.swap_chain = swap_chain.clone();
+    let catch_up_sc = {
+        let Some(p) = presenting.as_mut() else { return false };
+        if p.swap_chain != *swap_chain {
+            p.swap_chain = swap_chain.clone();
+        }
+        // (A frame that steps aside below records no list of ours.)
+        p.land();
+        // What still waits is shown in the window as it was when it was made.
+        p.catch_up(host)
+    };
+    if let Some(sc) = catch_up_sc {
+        drop(presenting);
+        finish_present(host, &sc, &present_turn);
+        presenting = held(&PRESENTING);
+        if crate::dlss::is_shutting_down() {
+            return false;
+        }
     }
-    // (A frame that steps aside below records no list of ours.)
-    p.land();
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    let Some(p) = presenting.as_mut() else { return false };
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2729,7 +2779,11 @@ pub(crate) fn present(
         // recording a spurious error or scheduling more generated frames.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        let sc = p.submit_show(host, Shown::Kept);
+        drop(presenting);
+        if let Some(sc) = sc {
+            finish_present(host, &sc, &present_turn);
+        }
         return true;
     }
     if feature.is_none() || failure.is_some() {
@@ -2760,7 +2814,11 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        let sc = p.submit_show(host, Shown::Kept);
+        drop(presenting);
+        if let Some(sc) = sc {
+            finish_present(host, &sc, &present_turn);
+        }
         return true;
     }
     p.failures = 0;
@@ -2772,7 +2830,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
-    p.show(host, Shown::Generated(0));
+    let first_sc = p.submit_show(host, Shown::Generated(0));
     if midframe_on() {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
@@ -2792,6 +2850,9 @@ pub(crate) fn present(
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
+    if let Some(sc) = first_sc {
+        finish_present(host, &sc, &present_turn);
+    }
     true
 }
 
@@ -2809,6 +2870,7 @@ pub(crate) fn before_resize() {
     MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.epoch = p.epoch.wrapping_add(1);
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2827,6 +2889,7 @@ pub(crate) fn before_frame_reset() {
     let retired_pictures = {
         let mut presenting = held(&PRESENTING);
         if let Some(p) = presenting.as_mut() {
+            p.epoch = p.epoch.wrapping_add(1);
             p.mid.observe.clear();
             DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
             p.waiting.clear();
@@ -2997,21 +3060,50 @@ fn pacer() {
                     };
                     WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
-                    if let Some(p) = presenting.as_mut()
+                    let popped = if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        let before = p.sent;
-                        p.show(host, shown);
-                        if midframe_on() {
-                            MIDFRAME_TARGET.store(0, Release);
-                            if p.sent > before {
-                                p.mid.push_observe(p.sent, false, false);
+                        Some((shown, p.epoch))
+                    } else {
+                        None
+                    };
+                    if let Some((shown, epoch)) = popped {
+                        // Release `PRESENTING` before acquiring `present_turn` (strict
+                        // global order: `present_turn` -> `PRESENTING`) and release
+                        // `PRESENTING` again before blocking DXGI `Present()` so
+                        // `GRAPHICS` submissions and title presents never lock up.
+                        drop(presenting);
+                        let present_turn = host.lock_present_turn();
+                        let mut guard = held(&PRESENTING);
+                        let sc = if let Some(p) = guard.as_mut() {
+                            if p.epoch == epoch {
+                                let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                                let before = p.sent;
+                                let sc = p.submit_show(host, shown);
+                                if midframe_on() {
+                                    MIDFRAME_TARGET.store(0, Release);
+                                    if p.sent > before {
+                                        p.mid.push_observe(p.sent, false, false);
+                                    }
+                                }
+                                sc
+                            } else {
+                                DROPPED.fetch_add(1, Relaxed);
+                                None
                             }
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some(sc) = sc {
+                            finish_present(host, &sc, &present_turn);
                         }
+                        drop(present_turn);
+                        held(&PRESENTING)
+                    } else {
+                        presenting
                     }
-                    presenting
                 }
             }
         };

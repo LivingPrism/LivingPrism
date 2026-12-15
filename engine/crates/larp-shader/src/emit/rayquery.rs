@@ -74,8 +74,12 @@ pub(super) struct OpenQuery {
 /// Returns every static `full` flag set shared by at least two CFG-disjoint
 /// ray-query sites in `p`. Sites with `>= 2` identical-flag sites may safely
 /// reuse a single entry-block `allocateRayQuery(full)` handle without diluting
-/// any site's flags or hoisting a single site into `entry`.
+/// any site's flags or hoisting a single site into `entry`, when
+/// [`crate::emit::share_rayquery_enabled`] is true.
 fn shared_flag_groups(p: &crate::ir::Program) -> HashSet<u32> {
+    if !crate::emit::share_rayquery_enabled() {
+        return HashSet::new();
+    }
     shared_flag_groups_with(p, |id| sites::site(id).map(|site| site.flags))
 }
 
@@ -166,6 +170,31 @@ fn group_is_disjoint(
 thread_local! {
     #[cfg(test)]
     pub(in crate::emit) static SYNTHETIC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn allocate_ray_query_slot(
+    s: &mut super::super::shader::Shader,
+    block: usize,
+    full: u32,
+    shareable: bool,
+    shared: &mut HashMap<u32, V>,
+) -> (V, V) {
+    let i32t = s.t.i32;
+    let flags = s.m.i32(full);
+    if shareable {
+        let rq = match shared.get(&full).copied() {
+            Some(rq) => rq,
+            None => {
+                let rq = s.op(s.entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+                shared.insert(full, rq);
+                rq
+            }
+        };
+        (rq, flags)
+    } else {
+        let rq = s.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        (rq, flags)
+    }
 }
 
 impl<'a> Lower<'a> {
@@ -321,31 +350,24 @@ impl<'a> Lower<'a> {
     }
 
     /// Returns `(rq_handle, flags_val)` for a site with static `site_flags`.
-    /// When at least two CFG-disjoint sites in this program share the exact same
-    /// `full` flag set, reuses a single entry-block `allocateRayQuery(full)` handle
-    /// instead of allocating per site.
+    /// When [`crate::emit::share_rayquery_enabled`] is true and at least two
+    /// CFG-disjoint sites in this program share the exact same `full` flag set,
+    /// reuses a single entry-block `allocateRayQuery(full)` handle instead of
+    /// allocating per site.
     fn ray_query_handle(&mut self, block: usize, site_flags: u32) -> (V, V) {
-        let i32t = self.s.t.i32;
         let full = site_flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
-        let flags = self.s.m.i32(full);
-        let shareable = self
-            .rq_shareable_flags
-            .get_or_insert_with(|| shared_flag_groups(self.x.p))
-            .contains(&full);
-        if shareable {
-            let rq = match self.rq_shared_handles.get(&full).copied() {
-                Some(rq) => rq,
-                None => {
-                    let rq = self.s.op(self.s.entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-                    self.rq_shared_handles.insert(full, rq);
-                    rq
-                }
-            };
-            (rq, flags)
-        } else {
-            let rq = self.s.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-            (rq, flags)
-        }
+        let shareable = crate::emit::share_rayquery_enabled()
+            && self
+                .rq_shareable_flags
+                .get_or_insert_with(|| shared_flag_groups(self.x.p))
+                .contains(&full);
+        allocate_ray_query_slot(
+            &mut self.s,
+            block,
+            full,
+            shareable,
+            &mut self.rq_shared_handles,
+        )
     }
 
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
@@ -1414,5 +1436,71 @@ mod tests {
         ]);
         let groups = super::shared_flag_groups_with(&p, |_| Some(0x10));
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn share_rayquery_is_enabled_on_amd_and_disabled_on_nvidia() {
+        use super::sites::Kind;
+        use crate::emit::lower::TEST_HOST_NVIDIA;
+        use crate::emit::shader::{Shader, recording};
+
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_NVIDIA.set(self.0);
+            }
+        }
+        let _reset = Reset(TEST_HOST_NVIDIA.get());
+
+        let p = make_program(vec![make_block(
+            vec![syn_inst(Kind::Query, 0, 0), syn_inst(Kind::Query, 1, 24)],
+            crate::ir::Exit::End,
+        )]);
+        let full = 0x1 | super::RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+
+        // AMD (`host_nvidia = false`): sharing enabled -> one entry-block allocateRayQuery reused across sites.
+        TEST_HOST_NVIDIA.set(Some(false));
+        assert!(crate::emit::share_rayquery_enabled());
+        let shareable_amd = crate::emit::share_rayquery_enabled()
+            && super::shared_flag_groups_with(&p, |_| Some(0x1)).contains(&full);
+        assert!(shareable_amd);
+        let ((rq_a0, rq_a1), ops_amd) = recording(|| {
+            let mut s = Shader::new(false);
+            let b1 = s.m.new_block();
+            let b2 = s.m.new_block();
+            let mut shared = std::collections::HashMap::new();
+            let (h0, _) = super::allocate_ray_query_slot(&mut s, b1, full, shareable_amd, &mut shared);
+            let (h1, _) = super::allocate_ray_query_slot(&mut s, b2, full, shareable_amd, &mut shared);
+            (h0, h1)
+        });
+        assert_eq!(rq_a0, rq_a1, "AMD must reuse the single entry-block RayQuery handle");
+        assert_eq!(
+            ops_amd.iter().filter(|n| *n == "allocateRayQuery").count(),
+            1,
+            "AMD must emit 1 shared allocateRayQuery"
+        );
+
+        // NVIDIA (`host_nvidia = true`): sharing disabled -> per-site allocateRayQuery handles.
+        TEST_HOST_NVIDIA.set(Some(true));
+        assert!(!crate::emit::share_rayquery_enabled());
+        assert!(super::shared_flag_groups(&p).is_empty());
+        let shareable_nv = crate::emit::share_rayquery_enabled()
+            && super::shared_flag_groups_with(&p, |_| Some(0x1)).contains(&full);
+        assert!(!shareable_nv);
+        let ((rq_n0, rq_n1), ops_nv) = recording(|| {
+            let mut s = Shader::new(false);
+            let b1 = s.m.new_block();
+            let b2 = s.m.new_block();
+            let mut shared = std::collections::HashMap::new();
+            let (h0, _) = super::allocate_ray_query_slot(&mut s, b1, full, shareable_nv, &mut shared);
+            let (h1, _) = super::allocate_ray_query_slot(&mut s, b2, full, shareable_nv, &mut shared);
+            (h0, h1)
+        });
+        assert_ne!(rq_n0, rq_n1, "NVIDIA must allocate distinct per-site RayQuery handles");
+        assert_eq!(
+            ops_nv.iter().filter(|n| *n == "allocateRayQuery").count(),
+            2,
+            "NVIDIA must emit 2 per-site allocateRayQuery ops"
+        );
     }
 }

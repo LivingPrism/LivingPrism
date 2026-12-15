@@ -472,18 +472,26 @@ impl Readers {
 }
 
 /// Whether an instruction writes or atomically modifies a UAV (`Image`,
-/// `Buffer`, non-LDS `global_` flat store/atomic, or scalar store/atomic).
+/// `Buffer`, non-LDS `global_`/`flat_` store/atomic, or non-scratch scalar
+/// store/atomic).
 fn writes_uav(fields: &Fields, name: &str) -> bool {
-    let uav = matches!(fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. })
-        || (matches!(fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_"));
+    let uav = match fields {
+        Fields::Image { .. } | Fields::Buffer { .. } => true,
+        Fields::Smem { .. } => !name.starts_with("s_scratch_"),
+        Fields::Flat { lds: false, .. } => {
+            name.starts_with("global_") || name.starts_with("flat_")
+        }
+        _ => false,
+    };
     uav && (name.contains("store") || name.contains("atomic"))
 }
 
 /// Whether an instruction reads or writes a UAV or memory view (so a preceding
-/// UAV write must be fenced before this instruction runs after a barrier).
-/// Includes `Fields::Smem` `s_buffer_load*` and `Fields::Image` `image_sample*`
-/// / `image_gather*` so RDNA split-L0 WGP coherence stays sound across aliasing
-/// views.
+/// UAV write must be fenced before this instruction runs after a barrier, and a
+/// preceding UAV read must be fenced before a subsequent UAV write).
+/// Includes `Fields::Smem` `s_buffer_load*`, non-LDS `global_`/`flat_` memory
+/// ops, and `Fields::Image` `image_sample*` / `image_gather*` so both RDNA
+/// split-L0 WGP coherence and NVIDIA non-coherent UAV ordering stay sound.
 fn accesses_uav(fields: &Fields, name: &str) -> bool {
     match fields {
         Fields::Image { .. } => {
@@ -498,16 +506,101 @@ fn accesses_uav(fields: &Fields, name: &str) -> bool {
             name.contains("load") || name.contains("store") || name.contains("atomic")
         }
         Fields::Flat { lds: false, .. } => {
-            name.starts_with("global_")
+            (name.starts_with("global_") || name.starts_with("flat_"))
                 && (name.contains("load") || name.contains("store") || name.contains("atomic"))
         }
         Fields::Smem { .. } => {
-            name.starts_with("s_buffer_load")
-                || name.contains("store")
-                || name.contains("atomic")
+            !name.starts_with("s_scratch_")
+                && (name.starts_with("s_buffer_load")
+                    || name.contains("store")
+                    || name.contains("atomic"))
         }
         _ => false,
     }
+}
+
+/// True only when `leaf` statically resolves to an immutable constant buffer
+/// (`ResourceType::Cbv`) or shader code constant table (`CODE`), which can
+/// never alias a writable UAV in the same dispatch.
+fn leaf_is_provably_cbv(
+    leaf: &Source,
+    native: &NativeProgram,
+    scalar: &HashMap<Site, Address>,
+) -> bool {
+    match leaf {
+        Source::Built { address, .. } => {
+            if address.param == CODE {
+                return true;
+            }
+            let Some(rp) = native.layout.get(address.param) else {
+                return false;
+            };
+            if rp.root != RootType::Descriptor {
+                return false;
+            }
+            native
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+                .is_some_and(|u| u.kind == ResourceType::Cbv)
+        }
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            let Some(addr) = scalar.get(load) else {
+                return false;
+            };
+            if addr.param == CODE {
+                return true;
+            }
+            if addr.param == MEMORY {
+                return false;
+            }
+            let Some(rp) = native.layout.get(addr.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table {
+                return false;
+            }
+            if addr.dynamic.is_none() {
+                let dword = (addr.offset / 4).wrapping_add(u32::from(*first));
+                native
+                    .used
+                    .iter()
+                    .filter(|u| {
+                        u.root == RootType::Table
+                            && u.user_data == rp.user_data
+                            && u.table_offset_dwords <= dword
+                    })
+                    .max_by_key(|u| u.table_offset_dwords)
+                    .is_some_and(|u| u.kind == ResourceType::Cbv)
+            } else {
+                let mut any = false;
+                for u in native
+                    .used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table && u.user_data == rp.user_data)
+                {
+                    any = true;
+                    if u.kind != ResourceType::Cbv {
+                        return false;
+                    }
+                }
+                any
+            }
+        }
+        _ => false,
+    }
+}
+
+fn source_is_provably_cbv(
+    src: &Source,
+    native: &NativeProgram,
+    scalar: &HashMap<Site, Address>,
+) -> bool {
+    let leaves = src.leaves();
+    !leaves.is_empty()
+        && leaves
+            .iter()
+            .all(|leaf| leaf_is_provably_cbv(leaf, native, scalar))
 }
 
 /// DXIL barrier mode: group synchronization, plus a UAV memory fence when needed.
@@ -516,17 +609,38 @@ const fn barrier_mode(needs_uav_fence: bool) -> u32 {
 }
 
 /// Sites `(block, inst)` of `s_barrier` instructions that need a UAV fence:
-/// forward fixpoint checks whether a UAV write can reach the barrier, and
-/// backward fixpoint checks whether a UAV/memory read or write is reachable
-/// after it. Falls back to whole-program `writes_uav` when any block ends with
+/// forward fixpoint checks whether a UAV write or UAV read can reach the
+/// barrier, and backward fixpoint checks whether a UAV/memory access or UAV
+/// write is reachable after it. Emits a UAV fence whenever
+/// `(write_before && access_after) || (read_before && write_after)`, covering
+/// RAW, WAW, and WAR hazards while keeping pure LDS barriers on `barrier(9)`.
+/// Falls back to whole-program `writes_uav` when any block ends with
 /// `Exit::Indirect`.
-fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
+fn uav_fences_with(
+    p: &Program,
+    scalar: &HashMap<Site, Address>,
+    descriptors: Option<(&HashMap<(Site, bool), &Source>, &NativeProgram)>,
+) -> HashSet<Site> {
     let is_barrier =
         |inst: &Inst| matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier";
     let accesses = |b: usize, i: usize, inst: &Inst| {
+        if matches!(inst.fields, Fields::Smem { .. }) {
+            let name = inst.name();
+            if name.starts_with("s_buffer_load") {
+                if let Some((descs, native)) = descriptors
+                    && let Some(&src) = descs.get(&((b, i), false))
+                    && source_is_provably_cbv(src, native, scalar)
+                {
+                    return false;
+                }
+                return true;
+            }
+            if accesses_uav(&inst.fields, name) {
+                return true;
+            }
+            return scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY);
+        }
         accesses_uav(&inst.fields, inst.name())
-            || (matches!(inst.fields, Fields::Smem { .. })
-                && scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY))
     };
     if p.blocks.is_empty() {
         return HashSet::new();
@@ -581,6 +695,17 @@ fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
         .enumerate()
         .map(|(b, blk)| reachable[b] && blk.insts.iter().any(|i| writes_uav(&i.fields, i.name())))
         .collect();
+    let gen_read: Vec<bool> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, blk)| {
+            reachable[b]
+                && blk.insts.iter().enumerate().any(|(i, inst)| {
+                    !writes_uav(&inst.fields, inst.name()) && accesses(b, i, inst)
+                })
+        })
+        .collect();
     let gen_access: Vec<bool> = p
         .blocks
         .iter()
@@ -597,20 +722,32 @@ fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
 
     let mut write_in = vec![false; n];
     let mut write_out = gen_write.clone();
+    let mut read_in = vec![false; n];
+    let mut read_out = gen_read.clone();
     loop {
         let mut changed = false;
         for b in 0..n {
             if !reachable[b] {
                 continue;
             }
-            let new_in = preds[b].iter().any(|&q| write_out[q]);
-            if new_in != write_in[b] {
-                write_in[b] = new_in;
+            let new_w_in = preds[b].iter().any(|&q| write_out[q]);
+            if new_w_in != write_in[b] {
+                write_in[b] = new_w_in;
                 changed = true;
             }
-            let new_out = new_in || gen_write[b];
-            if new_out != write_out[b] {
-                write_out[b] = new_out;
+            let new_w_out = new_w_in || gen_write[b];
+            if new_w_out != write_out[b] {
+                write_out[b] = new_w_out;
+                changed = true;
+            }
+            let new_r_in = preds[b].iter().any(|&q| read_out[q]);
+            if new_r_in != read_in[b] {
+                read_in[b] = new_r_in;
+                changed = true;
+            }
+            let new_r_out = new_r_in || gen_read[b];
+            if new_r_out != read_out[b] {
+                read_out[b] = new_r_out;
                 changed = true;
             }
         }
@@ -621,24 +758,40 @@ fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
 
     let mut access_out = vec![false; n];
     let mut access_in = gen_access.clone();
+    let mut write_after_out = vec![false; n];
+    let mut write_after_in = gen_write.clone();
     loop {
         let mut changed = false;
         for b in (0..n).rev() {
             if !reachable[b] {
                 continue;
             }
-            let new_out = p.blocks[b]
+            let new_a_out = p.blocks[b]
                 .exit
                 .successors()
                 .into_iter()
                 .any(|s| s < n && access_in[s]);
-            if new_out != access_out[b] {
-                access_out[b] = new_out;
+            if new_a_out != access_out[b] {
+                access_out[b] = new_a_out;
                 changed = true;
             }
-            let new_in = gen_access[b] || new_out;
-            if new_in != access_in[b] {
-                access_in[b] = new_in;
+            let new_a_in = gen_access[b] || new_a_out;
+            if new_a_in != access_in[b] {
+                access_in[b] = new_a_in;
+                changed = true;
+            }
+            let new_wa_out = p.blocks[b]
+                .exit
+                .successors()
+                .into_iter()
+                .any(|s| s < n && write_after_in[s]);
+            if new_wa_out != write_after_out[b] {
+                write_after_out[b] = new_wa_out;
+                changed = true;
+            }
+            let new_wa_in = gen_write[b] || new_wa_out;
+            if new_wa_in != write_after_in[b] {
+                write_after_in[b] = new_wa_in;
                 changed = true;
             }
         }
@@ -653,26 +806,42 @@ fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
             continue;
         }
         let mut write_before = vec![false; blk.insts.len()];
+        let mut read_before = vec![false; blk.insts.len()];
         let mut seen_write = write_in[b];
+        let mut seen_read = read_in[b];
         for (i, inst) in blk.insts.iter().enumerate() {
             if is_barrier(inst) {
                 write_before[i] = seen_write;
+                read_before[i] = seen_read;
             }
             if writes_uav(&inst.fields, inst.name()) {
                 seen_write = true;
+            } else if accesses(b, i, inst) {
+                seen_read = true;
             }
         }
         let mut seen_access = access_out[b];
+        let mut seen_write_after = write_after_out[b];
         for (i, inst) in blk.insts.iter().enumerate().rev() {
-            if is_barrier(inst) && write_before[i] && seen_access {
+            if is_barrier(inst)
+                && ((write_before[i] && seen_access) || (read_before[i] && seen_write_after))
+            {
                 fences.insert((b, i));
             }
-            if accesses(b, i, inst) {
+            if writes_uav(&inst.fields, inst.name()) {
+                seen_write_after = true;
+                seen_access = true;
+            } else if accesses(b, i, inst) {
                 seen_access = true;
             }
         }
     }
     fences
+}
+
+#[cfg(test)]
+fn uav_fences(p: &Program, scalar: &HashMap<Site, Address>) -> HashSet<Site> {
+    uav_fences_with(p, scalar, None)
 }
 
 /// What [`Lower::new`] takes from the program alone: the same for every attempt of [`lower`],
@@ -750,17 +919,18 @@ impl<'a> Fixed<'a> {
         let whole_blocks = std::cell::OnceCell::new();
         let left = crate::ir::left(p);
         let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
-        let uav_fences = uav_fences(p, &scalar);
+        let descriptors: HashMap<(Site, bool), &'a Source> = x
+            .res
+            .descriptors
+            .iter()
+            .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+            .collect();
+        let uav_fences = uav_fences_with(p, &scalar, Some((&descriptors, x.native)));
         Fixed {
             phi_at,
             readers: Readers::of(p, x.res),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
+            descriptors,
             scalar,
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
@@ -6285,51 +6455,111 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// For tests on this thread: overrides [`fma_split_enabled`].
-    pub(super) static TEST_FMA_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+/// The single shader whose near-equal `v_fma_f32` products cause 16x16 tiled
+/// shadow blocks under NVIDIA `FMad` (Golden Hour / DILIH 1.4).
+pub const FMA_SPLIT_TARGET_HASH: u64 = 0xab54_55fc_6abb_804f;
+
+/// Policy for `LARP_FMA_SPLIT`:
+/// - `Off` (AMD/Intel default, or `LARP_FMA_SPLIT=0|off|false|no|none`): every
+///   shader keeps single-instruction `FMad`.
+/// - `Targeted` (NVIDIA default, or `LARP_FMA_SPLIT=targeted`): splits ONLY
+///   [`FMA_SPLIT_TARGET_HASH`] so all other ~93,000 shaders keep single-cycle `FFMA`.
+/// - `All` (`LARP_FMA_SPLIT=1|on|true|yes|all`): manual global override splitting
+///   every shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FmaSplit {
+    Off,
+    Targeted,
+    All,
 }
 
-pub(super) fn parse_fma_split(value: Option<&str>, is_nvidia: bool) -> bool {
+impl FmaSplit {
+    pub const fn applies(self, hash: u64) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Targeted => hash == FMA_SPLIT_TARGET_HASH,
+            Self::All => true,
+        }
+    }
+
+    pub const fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Targeted => "targeted:ab5455fc6abb804f",
+            Self::All => "all",
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: overrides [`fma_split_mode`].
+    pub(super) static TEST_FMA_SPLIT: std::cell::Cell<Option<FmaSplit>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn parse_fma_split(value: Option<&str>, is_nvidia: bool) -> FmaSplit {
     match value.map(str::trim) {
         Some(v)
             if v == "0"
                 || v.eq_ignore_ascii_case("off")
                 || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("no") =>
+                || v.eq_ignore_ascii_case("no")
+                || v.eq_ignore_ascii_case("none") =>
         {
-            false
+            FmaSplit::Off
         }
         Some(v)
             if v == "1"
                 || v.eq_ignore_ascii_case("on")
                 || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("yes") =>
+                || v.eq_ignore_ascii_case("yes")
+                || v.eq_ignore_ascii_case("all") =>
         {
-            true
+            FmaSplit::All
         }
-        _ => is_nvidia,
+        Some(v) if v.eq_ignore_ascii_case("targeted") => FmaSplit::Targeted,
+        _ => {
+            if is_nvidia {
+                FmaSplit::Targeted
+            } else {
+                FmaSplit::Off
+            }
+        }
     }
 }
 
-/// `LARP_FMA_SPLIT`: lower console f32 fused multiply-add instructions
-/// (`v_fma_f32`, `v_fmaak_f32`, `v_fmamk_f32`, `v_fmac_f32`) as separate
-/// strict `fmul` + `fadd` instead of DXIL `FMad`.
-///
-/// Defaults to `true` on NVIDIA hosts (where `FMad` on near-equal products
-/// caused 16x16 tiled shadow blocks in `0xab5455fc6abb804f`; Golden Hour /
-/// DILIH 1.4) and `false` on AMD / other hosts (preserving single-instruction
-/// `v_fma_f32` throughput). Set `LARP_FMA_SPLIT=0` or `=1` to override;
-/// covered by [`crate::SWITCHES`].
-pub fn fma_split_enabled() -> bool {
+/// Active `LARP_FMA_SPLIT` policy for this host (`Targeted` on NVIDIA by default,
+/// `Off` on AMD/Intel by default; `LARP_FMA_SPLIT=0|1|all|targeted` overrides).
+pub fn fma_split_mode() -> FmaSplit {
     #[cfg(test)]
-    if let Some(on) = TEST_FMA_SPLIT.get() {
-        return on;
+    if let Some(mode) = TEST_FMA_SPLIT.get() {
+        return mode;
     }
     static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| std::env::var("LARP_FMA_SPLIT").ok());
     parse_fma_split(asked.as_deref(), host_nvidia())
+}
+
+/// Stable cache/manifest tag for [`fma_split_mode`].
+pub fn fma_split_cache_tag() -> &'static str {
+    fma_split_mode().cache_tag()
+}
+
+/// Whether `LARP_FMA_SPLIT` applies to shader `hash`.
+pub fn fma_split_for_hash(hash: u64) -> bool {
+    fma_split_mode().applies(hash)
+}
+
+/// `LARP_FMA_SPLIT`: whether the shader currently being lowered (`by_hash::current_hash`)
+/// lowers console f32 fused multiply-add instructions (`v_fma_f32`, `v_fmaak_f32`,
+/// `v_fmamk_f32`, `v_fmac_f32`) as separate strict `fmul` + `fadd` instead of DXIL `FMad`.
+///
+/// Defaults to [`FmaSplit::Targeted`] on NVIDIA hosts (splitting ONLY
+/// `0xab5455fc6abb804f` while keeping single-cycle `FFMA` on all other shaders)
+/// and [`FmaSplit::Off`] on AMD / other hosts. Set `LARP_FMA_SPLIT=0`, `=1`/`all`,
+/// or `=targeted` to override; covered by [`crate::SWITCHES`] and [`fma_split_cache_tag`].
+pub fn fma_split_enabled() -> bool {
+    fma_split_for_hash(super::by_hash::current_hash())
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -14038,13 +14268,35 @@ impl<'a> Lower<'a> {
         }
         let num_rows = (count + 3).div_ceil(4);
         let total_slots = (count + 3) as usize;
+        let two = self.s.m.i32(2);
+        let three = self.s.m.i32(3);
+        let comp = self.s.m.bin(c, Bin::LShr, addr, two);
+        let comp = self.s.m.bin(c, Bin::And, comp, three);
+        let last_row = if num_rows > 1 {
+            // Compute `last_row = row0 + ((comp + (count - 1)) >> 2)` instead of
+            // `(addr + 4*(count - 1)) >> 4`: since `row0 = addr >> 4 <= 0x0FFF_FFFF`
+            // and `(comp + count - 1) >> 2 <= 4`, this is mathematically identical
+            // for all in-bounds addresses and can never wrap u32 near u32::MAX.
+            let span_dwords = self.s.m.i32(count - 1);
+            let end_comp = self.s.m.bin(c, Bin::Add, comp, span_dwords);
+            let row_span = self.s.m.bin(c, Bin::LShr, end_comp, two);
+            Some(self.s.m.bin(c, Bin::Add, row0, row_span))
+        } else {
+            None
+        };
         let mut elems = Vec::with_capacity(total_slots);
         for r in 0..num_rows {
             let ri = if r == 0 {
                 row0
             } else {
                 let off = self.s.m.i32(r);
-                self.s.m.bin(c, Bin::Add, row0, off)
+                let next = self.s.m.bin(c, Bin::Add, row0, off);
+                let last = last_row.expect("num_rows > 1 computes last_row");
+                // Clamp every trailing row to `last_row = row0 + ((comp + (count - 1)) >> 2)`
+                // so a dynamic 16B-aligned runtime `addr` (comp == 0) never issues a
+                // speculative `cbufferLoadLegacy` past a D3D12 Root CBV's bounds.
+                self.s
+                    .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[next, last])
             };
             let row = self.s.op(
                 c,
@@ -14059,10 +14311,6 @@ impl<'a> Lower<'a> {
                 elems.push(self.s.m.extract(c, row, j));
             }
         }
-        let two = self.s.m.i32(2);
-        let three = self.s.m.i32(3);
-        let comp = self.s.m.bin(c, Bin::LShr, addr, two);
-        let comp = self.s.m.bin(c, Bin::And, comp, three);
         let (k1, k2, k3) = (self.s.m.i32(1), self.s.m.i32(2), self.s.m.i32(3));
         let is1 = self.s.m.cmp(c, pred::EQ, comp, k1);
         let is2 = self.s.m.cmp(c, pred::EQ, comp, k2);
@@ -23992,6 +24240,48 @@ mod uav_fence_tests {
         synthetic_inst(Encoding::Global, 0x00C, flat(false))
     }
 
+    fn flat_store_inst() -> Inst {
+        synthetic_inst(Encoding::Flat, 0x01C, flat(false))
+    }
+
+    fn flat_load_inst() -> Inst {
+        synthetic_inst(Encoding::Flat, 0x00C, flat(false))
+    }
+
+    fn flat_atomic_inst() -> Inst {
+        synthetic_inst(Encoding::Flat, 0x032, flat(false))
+    }
+
+    fn ds_write_inst() -> Inst {
+        synthetic_inst(
+            Encoding::Ds,
+            0x00D,
+            Fields::Ds {
+                dst: None,
+                addr: None,
+                data: Vec::new(),
+                offset0: 0,
+                offset1: 0,
+                gds: false,
+            },
+        )
+    }
+
+    fn ds_read_inst() -> Inst {
+        synthetic_inst(
+            Encoding::Ds,
+            0x036,
+            Fields::Ds {
+                dst: None,
+                addr: None,
+                data: Vec::new(),
+                offset0: 0,
+                offset1: 0,
+                gds: false,
+            },
+        )
+    }
+
     fn s_buffer_load_inst() -> Inst {
         synthetic_inst(Encoding::Smem, 0x008, smem())
     }
@@ -24063,15 +24353,164 @@ mod uav_fence_tests {
     }
 
     #[test]
-    fn barrier_with_no_prior_uav_write_omits_uav_fence() {
+    fn war_read_before_and_write_after_barrier_requests_uav_fence() {
         let p = program(vec![
             (vec![global_load_inst(), barrier_inst()], Exit::Jump(1)),
             (vec![global_store_inst(), barrier_inst()], Exit::Jump(2)),
             (vec![global_load_inst()], Exit::End),
         ]);
         let fences = uav_fences(&p, &HashMap::new());
-        assert!(!fences.contains(&(0, 1)));
+        assert!(
+            fences.contains(&(0, 1)),
+            "UAV read -> s_barrier -> UAV write (WAR) must emit a UAV fence"
+        );
+        assert_eq!(barrier_mode(fences.contains(&(0, 1))), 1 | 2 | 8);
         assert!(fences.contains(&(1, 1)));
+    }
+
+    #[test]
+    fn pure_lds_and_leading_or_rar_barriers_omit_uav_fence() {
+        // Pure LDS barrier: zero UAV ops -> stays barrier(9).
+        let lds_only = program(vec![(
+            vec![ds_write_inst(), barrier_inst(), ds_read_inst()],
+            Exit::End,
+        )]);
+        let fences = uav_fences(&lds_only, &HashMap::new());
+        assert!(!fences.contains(&(0, 1)));
+        assert_eq!(barrier_mode(fences.contains(&(0, 1))), 1 | 8);
+
+        // Leading barrier before any UAV read or write -> stays barrier(9).
+        let leading = program(vec![
+            (vec![ds_write_inst(), barrier_inst(), ds_read_inst()], Exit::Jump(1)),
+            (vec![global_store_inst()], Exit::End),
+        ]);
+        assert!(!uav_fences(&leading, &HashMap::new()).contains(&(0, 1)));
+
+        // RAR (read -> barrier -> read with no UAV write) -> stays barrier(9).
+        let rar = program(vec![
+            (vec![global_load_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![global_load_inst()], Exit::End),
+        ]);
+        assert!(!uav_fences(&rar, &HashMap::new()).contains(&(1, 0)));
+    }
+
+    #[test]
+    fn non_lds_flat_load_store_atomic_request_uav_fence() {
+        assert!(writes_uav(&flat(false), "flat_store_dword"));
+        assert!(writes_uav(&flat(false), "flat_atomic_add"));
+        assert!(!writes_uav(&flat(false), "flat_load_dword"));
+        assert!(accesses_uav(&flat(false), "flat_load_dword"));
+        assert!(accesses_uav(&flat(false), "flat_store_dword"));
+        assert!(accesses_uav(&flat(false), "flat_atomic_add"));
+        assert!(!writes_uav(&flat(true), "flat_store_dword"));
+        assert!(!accesses_uav(&flat(true), "flat_load_dword"));
+        assert!(!writes_uav(&flat(false), "scratch_store_dword"));
+        assert!(!accesses_uav(&flat(false), "scratch_load_dword"));
+        assert!(!writes_uav(&smem(), "s_scratch_store_dword"));
+
+        // RAW: flat_store -> s_barrier -> flat_load
+        let p_raw = program(vec![
+            (vec![flat_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![flat_load_inst()], Exit::End),
+        ]);
+        assert!(uav_fences(&p_raw, &HashMap::new()).contains(&(1, 0)));
+
+        // WAR: flat_load -> s_barrier -> flat_store / flat_atomic
+        let p_war = program(vec![
+            (vec![flat_load_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![flat_atomic_inst()], Exit::End),
+        ]);
+        assert!(uav_fences(&p_war, &HashMap::new()).contains(&(1, 0)));
+    }
+
+    #[test]
+    fn memory_smem_load_before_write_and_cbv_smem_load_classification() {
+        use super::uav_fences_with;
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        use crate::resource::{Address, MEMORY, Source};
+
+        // WAR with `s_load_dword` from MEMORY: read -> s_barrier -> store must fence.
+        let p_mem_war = program(vec![
+            (vec![s_load_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![global_store_inst()], Exit::End),
+        ]);
+        let mut scalar = HashMap::new();
+        scalar.insert(
+            (0, 0),
+            Address {
+                param: MEMORY,
+                offset: 0,
+                dynamic: None,
+            },
+        );
+        assert!(
+            uav_fences(&p_mem_war, &scalar).contains(&(1, 0)),
+            "MEMORY s_load_dword -> s_barrier -> global_store must emit UAV fence"
+        );
+        // Without MEMORY tag (descriptor table load), no WAR hazard.
+        assert!(!uav_fences(&p_mem_war, &HashMap::new()).contains(&(1, 0)));
+
+        // Provably-CBV `s_buffer_load` -> pure LDS `s_barrier` -> output UAV store
+        // must stay `barrier(9)` (zero extra UAV fence on pure LDS barriers).
+        let p_cbv = program(vec![(
+            vec![s_buffer_load_inst(), ds_write_inst(), barrier_inst(), ds_read_inst(), global_store_inst()],
+            Exit::End,
+        )]);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 16,
+                dwords: 2,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: Vec::new(),
+        };
+        let cbv_src = Source::Built {
+            address: Address {
+                param: 0,
+                offset: 0,
+                dynamic: None,
+            },
+            bits: 0,
+            words: [0, 0],
+        };
+        let mut descs = HashMap::new();
+        descs.insert(((0, 0), false), &cbv_src);
+        assert!(
+            !uav_fences_with(&p_cbv, &HashMap::new(), Some((&descs, &native))).contains(&(0, 2)),
+            "CBV s_buffer_load before LDS barrier and final store should keep barrier(9)"
+        );
+        // Without CBV proof (e.g. UAV/raw buffer s_buffer_load), WAR fence IS emitted.
+        assert!(
+            uav_fences_with(&p_cbv, &HashMap::new(), None).contains(&(0, 2)),
+            "non-CBV s_buffer_load -> s_barrier -> store must emit UAV fence"
+        );
     }
 
     #[test]
@@ -24378,6 +24817,113 @@ mod smem_vectorized_tests {
         );
         assert_eq!(count_eq_cmps(&dxil), 0);
     }
+
+    #[test]
+    fn smem_dynamic_unaligned_cbv_clamps_trailing_rows_to_last_row() {
+        // Dynamic unaligned x16 CBV (`num_rows = 5`) clamps all 4 trailing rows (`r = 1..5`)
+        // via `dx.op.binary.i32` UMin (opcode 40) against overflow-proof
+        // `last_row = row0 + ((comp + (count - 1)) >> 2)`.
+        let mut unaligned_body = Vec::new();
+        unaligned_body.extend_from_slice(&s_buffer_load_dwordx16(16, 8, 0));
+        unaligned_body.push(v_mov_b32(0, 31));
+        unaligned_body.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        let (unaligned_dxil, unaligned_ops) = lower_root_cbv_cs(&unaligned_body);
+
+        // Dynamic 16B-aligned x16 CBV takes the fast path without clamping.
+        let mut aligned_body = vec![s_lshl_b32(6, 0, 128 + 4)];
+        aligned_body.extend_from_slice(&s_buffer_load_dwordx16(16, 8, 6));
+        aligned_body.push(v_mov_b32(0, 31));
+        aligned_body.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        let (aligned_dxil, aligned_ops) = lower_root_cbv_cs(&aligned_body);
+
+        // Baseline shader with just the output store (measures any non-CBV binary.i32 ops
+        // such as raw-buffer address clamping).
+        let mut baseline_body = vec![v_mov_b32(0, 128)];
+        baseline_body.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        let (_baseline_dxil, baseline_ops) = lower_root_cbv_cs(&baseline_body);
+
+        let unaligned_umins = unaligned_ops.iter().filter(|n| *n == "binary.i32").count();
+        let aligned_umins = aligned_ops.iter().filter(|n| *n == "binary.i32").count();
+        let baseline_umins = baseline_ops.iter().filter(|n| *n == "binary.i32").count();
+        assert_eq!(
+            aligned_umins, baseline_umins,
+            "16B-aligned fast path must emit zero extra binary.i32 clamps: aligned={aligned_ops:?}, baseline={baseline_ops:?}"
+        );
+        assert_eq!(
+            unaligned_umins - aligned_umins,
+            4,
+            "unaligned dynamic x16 CBV must emit 4 UMin trailing-row clamps: unaligned={unaligned_ops:?}, aligned={aligned_ops:?}"
+        );
+        assert_eq!(
+            unaligned_ops.iter().filter(|n| *n == "cbufferLoadLegacy.i32").count(),
+            2 + 5,
+            "unaligned dynamic x16 CBV should emit 5 row loads (plus 2 user-data/bias): {unaligned_ops:?}"
+        );
+        assert_eq!(
+            aligned_ops.iter().filter(|n| *n == "cbufferLoadLegacy.i32").count(),
+            2 + 4,
+            "16B-aligned dynamic x16 CBV should keep 4 row loads (plus 2 user-data/bias): {aligned_ops:?}"
+        );
+
+        let has_binary_decl = |dxil: &[u8]| {
+            let mut found = false;
+            super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+                if blk == Some(14) && code == 1 && ops.len() > 1 {
+                    let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    if name == "dx.op.binary.i32" {
+                        found = true;
+                    }
+                }
+            });
+            found
+        };
+        assert!(
+            has_binary_decl(&unaligned_dxil),
+            "emitted DXIL for dynamic unaligned CBV must declare dx.op.binary.i32 (UMin clamp)"
+        );
+        assert!(
+            !aligned_dxil.is_empty(),
+            "16B-aligned fast path must emit valid DXIL"
+        );
+
+        // Overflow-proof `last_row = row0 + ((comp + (count - 1)) >> 2)` emits the
+        // dword span constant `count - 1 == 15` instead of byte span `4 * (count - 1) == 60`
+        // (which would wrap u32 for dynamic addresses near u32::MAX and redirect UMin to row 0).
+        let mut const_ints = Vec::new();
+        super::int_image_load_tests::dxil_records(&unaligned_dxil, |blk, code, ops| {
+            if blk == Some(11) && code == 4 && !ops.is_empty() {
+                let raw = ops[0];
+                let decoded = if raw & 1 == 0 {
+                    (raw >> 1) as u32
+                } else {
+                    (raw >> 1).wrapping_neg() as u32
+                };
+                const_ints.push(decoded);
+            }
+        });
+        assert!(
+            const_ints.contains(&15),
+            "overflow-proof last_row must emit dword-span constant (count - 1 = 15): {const_ints:?}"
+        );
+        assert!(
+            !const_ints.contains(&60),
+            "must not emit wrapping byte-span constant 4*(count - 1) = 60: {const_ints:?}"
+        );
+
+        // Verify the lowered formula matches exact 64-bit `(addr + 4*(count - 1)) >> 4`
+        // everywhere, including near u32::MAX where 32-bit `addr + 4*(count - 1)` wraps.
+        for count in [2u32, 4, 8, 16] {
+            for addr in [0u32, 4, 8, 12, 16, 20, 0xFFFF_FFC0, 0xFFFF_FFF0, 0xFFFF_FFF4, 0xFFFF_FFFC] {
+                let row0 = addr >> 4;
+                let comp = (addr >> 2) & 3;
+                let last_row = row0.checked_add((comp + (count - 1)) >> 2)
+                    .expect("row0 + ((comp + count - 1) >> 2) must never overflow u32");
+                let exact = ((u64::from(addr) + 4 * u64::from(count - 1)) >> 4) as u32;
+                assert_eq!(last_row, exact, "addr={addr:#x} count={count}");
+                assert!(last_row >= row0, "last_row must never wrap below row0");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -24542,8 +25088,11 @@ mod point_rounds_tests {
 
 #[cfg(test)]
 mod fma_split_tests {
-    use super::super::TEST_SELECTIVE_FAST_FP;
-    use super::{TEST_FMA_SPLIT, TEST_HOST_AMD, TEST_HOST_NVIDIA, parse_fma_split};
+    use super::super::{TEST_SELECTIVE_FAST_FP, by_hash};
+    use super::{
+        FMA_SPLIT_TARGET_HASH, FmaSplit, TEST_FMA_SPLIT, TEST_HOST_AMD, TEST_HOST_NVIDIA,
+        parse_fma_split,
+    };
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
         UsedResource,
@@ -24589,23 +25138,35 @@ mod fma_split_tests {
     }
 
     #[test]
-    fn fma_split_defaults_to_nvidia_and_pins_strict_under_selective_fast_fp() {
-        assert!(parse_fma_split(None, true));
-        assert!(!parse_fma_split(None, false));
-        assert!(!parse_fma_split(Some("0"), true));
-        assert!(!parse_fma_split(Some("off"), true));
-        assert!(parse_fma_split(Some("1"), false));
-        assert!(parse_fma_split(Some("on"), false));
+    fn fma_split_defaults_to_targeted_on_nvidia_and_pins_strict_under_selective_fast_fp() {
+        const OTHER_HASH: u64 = 0x1234_5678_9abc_def0;
+
+        // Default on NVIDIA is Targeted (ONLY 0xab5455fc6abb804f splits); AMD default is Off.
+        assert_eq!(parse_fma_split(None, true), FmaSplit::Targeted);
+        assert_eq!(parse_fma_split(None, false), FmaSplit::Off);
+        assert_eq!(parse_fma_split(Some("0"), true), FmaSplit::Off);
+        assert_eq!(parse_fma_split(Some("off"), true), FmaSplit::Off);
+        assert_eq!(parse_fma_split(Some("none"), true), FmaSplit::Off);
+        assert_eq!(parse_fma_split(Some("1"), false), FmaSplit::All);
+        assert_eq!(parse_fma_split(Some("on"), false), FmaSplit::All);
+        assert_eq!(parse_fma_split(Some("all"), false), FmaSplit::All);
+        assert_eq!(parse_fma_split(Some("targeted"), false), FmaSplit::Targeted);
+
+        assert!(FmaSplit::Targeted.applies(FMA_SPLIT_TARGET_HASH));
+        assert!(!FmaSplit::Targeted.applies(OTHER_HASH));
+        assert!(!FmaSplit::Off.applies(FMA_SPLIT_TARGET_HASH));
+        assert!(FmaSplit::All.applies(OTHER_HASH));
         assert!(
             crate::SWITCHES.contains(&"LARP_FMA_SPLIT"),
             "LARP_FMA_SPLIT must be in SWITCHES so shader/pipeline caches stay isolated"
         );
 
-        let build = |split: bool| -> Vec<u8> {
+        let build = |mode: FmaSplit, hash: u64| -> Vec<u8> {
             let prev_fp = TEST_SELECTIVE_FAST_FP.replace(Some(true));
             let prev_amd = TEST_HOST_AMD.replace(Some(false));
-            let prev_nv = TEST_HOST_NVIDIA.replace(Some(split));
-            let prev_split = TEST_FMA_SPLIT.replace(Some(split));
+            let prev_nv = TEST_HOST_NVIDIA.replace(Some(mode != FmaSplit::Off));
+            let prev_split = TEST_FMA_SPLIT.replace(Some(mode));
+            let _hash_guard = by_hash::enter_hash(hash);
             let mut words = vec![s_mov_b32(1, 0x80)];
             words.extend_from_slice(&s_load_dwordx4(8, 0, 0));
             words.extend_from_slice(&buffer_load_dword_off(1, 8, 0));
@@ -24662,6 +25223,7 @@ mod fma_split_tests {
                 mesh_stride: 0,
             })
             .expect("lower");
+            drop(_hash_guard);
             TEST_FMA_SPLIT.set(prev_split);
             TEST_HOST_NVIDIA.set(prev_nv);
             TEST_HOST_AMD.set(prev_amd);
@@ -24669,8 +25231,10 @@ mod fma_split_tests {
             lowered.dxil
         };
 
-        let dxil_fmad = build(false);
-        let dxil_split = build(true);
+        let dxil_target_off = build(FmaSplit::Off, FMA_SPLIT_TARGET_HASH);
+        let dxil_other_targeted = build(FmaSplit::Targeted, OTHER_HASH);
+        let dxil_target_targeted = build(FmaSplit::Targeted, FMA_SPLIT_TARGET_HASH);
+        let dxil_other_all = build(FmaSplit::All, OTHER_HASH);
 
         let names_of = |dxil: &[u8]| -> Vec<String> {
             let mut names = Vec::new();
@@ -24692,17 +25256,25 @@ mod fma_split_tests {
         };
 
         assert!(
-            names_of(&dxil_fmad).iter().any(|n| n == "dx.op.tertiary.f32"),
-            "with FMA split off, v_fma_f32 must emit dx.op.tertiary.f32 (FMad)"
+            names_of(&dxil_target_off).iter().any(|n| n == "dx.op.tertiary.f32"),
+            "with FMA split off, even the target shader must emit dx.op.tertiary.f32 (FMad)"
         );
         assert!(
-            !names_of(&dxil_split).iter().any(|n| n == "dx.op.tertiary.f32"),
-            "with FMA split on, v_fma_f32 must stay split and NOT re-contract into FMad"
+            names_of(&dxil_other_targeted).iter().any(|n| n == "dx.op.tertiary.f32"),
+            "under NVIDIA default Targeted policy, non-target shaders MUST keep native FMad"
+        );
+        assert!(
+            !names_of(&dxil_target_targeted).iter().any(|n| n == "dx.op.tertiary.f32"),
+            "under NVIDIA default Targeted policy, 0xab5455fc6abb804f must stay split and NOT re-contract into FMad"
+        );
+        assert!(
+            !names_of(&dxil_other_all).iter().any(|n| n == "dx.op.tertiary.f32"),
+            "under explicit LARP_FMA_SPLIT=1/all override, non-target shaders split too"
         );
         // The separate non-FMA v_add_f32 still carries 0x1f fast math, while the
         // two split FMA ops (fmul + fadd) stay strictly IEEE-exact (no 0x1f).
         assert_eq!(
-            fast_bin_count(&dxil_split),
+            fast_bin_count(&dxil_target_targeted),
             1,
             "only the separate non-FMA add should carry 0x1f; split fmul+fadd must stay strict"
         );

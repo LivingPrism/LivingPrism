@@ -133,15 +133,16 @@ const DEFER_FRAMES: u64 = 4;
 enum Defer {
     /// `0`/`off`/`false`/`no`: legacy immediate unmap after `IDLE_US` / on drop.
     Off,
-    /// `1`/`on` (4 frames) or `N >= 2` (clamped `1..=600` frames): wait until
-    /// every submission started at release finishes plus `frames` frames.
+    /// `1`/`on` (default: 4 frames) or `N >= 2` (clamped `1..=600` frames): wait
+    /// until every submission started at release finishes plus `frames` frames,
+    /// reclaiming idle RT sparse VRAM without live-frame TDR risk.
     After { frames: u64 },
-    /// `never`/`jamais` (default): never unmap idle chunks of a live RT buffer;
+    /// `never`/`jamais`: never unmap idle chunks of a live RT buffer;
     /// ended RT buffers still wait for submission completion + [`DEFER_FRAMES`].
     Never,
 }
 
-const DEFER_DEFAULT: Defer = Defer::Never;
+const DEFER_DEFAULT: Defer = Defer::After { frames: DEFER_FRAMES };
 
 fn parse_defer(raw: Option<&str>) -> Defer {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1006,12 +1007,12 @@ mod span_tests {
     #[test]
     fn rt_defer_unmap_parses_defaults_and_overrides() {
         use super::{Class, DEFER_DEFAULT, DEFER_FRAMES, Defer, parse_defer};
-        assert_eq!(DEFER_DEFAULT, Defer::Never);
-        assert_eq!(parse_defer(None), Defer::Never);
-        assert_eq!(parse_defer(Some("")), Defer::Never);
+        assert_eq!(DEFER_DEFAULT, Defer::After { frames: DEFER_FRAMES });
+        assert_eq!(parse_defer(None), Defer::After { frames: DEFER_FRAMES });
+        assert_eq!(parse_defer(Some("")), Defer::After { frames: DEFER_FRAMES });
         assert_eq!(parse_defer(Some("never")), Defer::Never);
         assert_eq!(parse_defer(Some(" JAMAIS ")), Defer::Never);
-        assert_eq!(parse_defer(Some("bogus")), Defer::Never);
+        assert_eq!(parse_defer(Some("bogus")), Defer::After { frames: DEFER_FRAMES });
         assert_eq!(parse_defer(Some("0")), Defer::Off);
         assert_eq!(parse_defer(Some("off")), Defer::Off);
         assert_eq!(parse_defer(Some("false")), Defer::Off);

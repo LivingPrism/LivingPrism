@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ArabicVice v0.5.2 Full Dialogue Subtitle Exporter (Speech-Chunk Aware).
+ArabicVice v0.5.3 Full Dialogue Subtitle Exporter (Speech-Chunk Aware).
 
 Preserves all curated Hijazi subtitle entries (highest priority) and expands
 arabic_subtitles.tsv with translated dialogue lines from arabic_labels_100pct.tsv
@@ -300,7 +300,7 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_suffix(".tsv.tmp")
     with tmp.open("w", encoding="utf-8", newline="\n") as out:
-        out.write("# ArabicVice v0.5.2 Expanded Arabic Subtitles (Curated Hijazi + Split Speech Chunks + All Dialogue Tables)\n")
+        out.write("# ArabicVice v0.5.3 Expanded Arabic Subtitles (Curated Hijazi + Split Speech Chunks + All Dialogue Tables)\n")
         out.write(
             f"# Base={base_count} (base_split_lines={base_split_lines} -> chunks={base_split_chunks}), "
             f"dialogue_added={added} (speech_lines={added_speech_lines} -> new_chunks={added_speech_chunks}), "

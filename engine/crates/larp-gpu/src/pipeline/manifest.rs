@@ -209,6 +209,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DISABLE_BG_WORK",
     "LARP_DPI_AWARE",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_MAX_RESIDENT_MB",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_REFLEX_SLEEP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];
@@ -672,6 +675,7 @@ fn translation_settings_with(float_bits: u32, heap_nonuniform: Option<&str>) -> 
         u8::from(larp_shader::emit::compute_wave32_enabled()),
         u8::from(larp_shader::emit::w32_barrier_opt()),
         u8::from(larp_shader::emit::plain_ints_enabled()),
+        u8::from(larp_shader::emit::share_rayquery_enabled()),
     ]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(larp_shader::emit::amd_wave32_cache_tag().as_bytes());
@@ -679,6 +683,8 @@ fn translation_settings_with(float_bits: u32, heap_nonuniform: Option<&str>) -> 
     hash.update(larp_shader::emit::coherent_views_cache_tag().as_bytes());
     hash.update(&[0]);
     hash.update(larp_shader::emit::selective_fast_fp_cache_tag().as_bytes());
+    hash.update(&[0]);
+    hash.update(larp_shader::emit::fma_split_cache_tag().as_bytes());
     hash.update(&[0]);
     hash.update(larp_shader::emit::mesh_exact_setting().0.name().as_bytes());
     hash.update(&[0]);
@@ -1219,6 +1225,9 @@ mod tests {
             "LARP_DISABLE_BG_WORK",
             "LARP_DPI_AWARE",
             "LARP_SUBRENDER_WORKERS",
+            "LARP_MAX_RESIDENT_MB",
+            "LARP_ASYNC_COMPUTE",
+            "LARP_REFLEX_SLEEP",
         ] {
             assert!(
                 RUNTIME_ONLY.contains(&var),
@@ -1228,6 +1237,24 @@ mod tests {
                 !affects_blobs(OsStr::new(var)),
                 "{var} must not invalidate warm-manifest-v1.bin"
             );
+        }
+        // Toggling residency/async-compute/Reflex sleep knobs must preserve
+        // warm-manifest-v1.bin identity identically.
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_MAX_RESIDENT_MB", "250"),
+            ("LARP_MAX_RESIDENT_MB", "2048"),
+            ("LARP_ASYNC_COMPUTE", "0"),
+            ("LARP_ASYNC_COMPUTE", "1"),
+            ("LARP_REFLEX_SLEEP", "0"),
+            ("LARP_REFLEX_SLEEP", "1"),
+        ] {
+            let mut tweaked = base.clone();
+            tweaked.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &tweaked.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the warm manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         // Translation-affecting shader switch MUST still invalidate the manifest.
         assert!(

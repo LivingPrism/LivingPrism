@@ -4,9 +4,9 @@
 
 namespace av {
 
-inline constexpr const char* kVersion      = "0.5.2";
+inline constexpr const char* kVersion      = "0.5.3";
 inline constexpr const char* kProductName  = "ArabicVice";
-inline constexpr const char* kProductTitle = "ArabicVice v0.5.2 (GTA VI 1.0.2.1 Native Arabic Engine)";
+inline constexpr const char* kProductTitle = "ArabicVice v0.5.3 (GTA VI 1.0.2.1 Native Arabic Engine)";
 
 // Verified GTA VI 1.0.2.1 (Xbox Series / Larp) PE identity
 inline constexpr uint32_t kExpectedImageSize = 0x0B06D000u;
@@ -14,6 +14,7 @@ inline constexpr uint32_t kExpectedTimeStamp = 0x6AF783D4u;  // 1794606036
 
 // Verified binary RVAs on game_scarlett_master.exe (1.0.2.1)
 inline constexpr uint64_t kRvaFindEntry               = 0x037580D0ull;  // CTextDatabase::FindEntry (16B PIC)
+inline constexpr uint64_t kRvaTableHandleAssign       = 0x009B30D0ull;  // TableHandleAssign(uint64_t* dst, uint64_t newHandle, uint32_t flags)
 inline constexpr uint64_t kRvaTableHandleRelease      = 0x009B31B0ull;  // TableHandleRelease(uint64_t* handlePtr)
 inline constexpr uint64_t kRvaResolveSubstitution     = 0x037582F0ull;  // TextDB_ResolveSubstitution(uint32_t* out, uint32_t hash, const uint32_t* condMask)
 inline constexpr uint64_t kRvaSubMapNumGroups         = 0x0AB444E8ull;  // platform:/data/substitutions.zmt SwissTable numGroups (.data)

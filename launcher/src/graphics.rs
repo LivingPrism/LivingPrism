@@ -13,7 +13,7 @@ use crate::config::{
     read_ini_value, read_ps1_env_value, resolve_settings_ini_path, sanitize_upscaler_sharpening,
 };
 use crate::hardware::{GpuArch, GpuVendor, SystemSpecs};
-use crate::recommender::{ApplyReport, Preset, recommend};
+use crate::recommender::{ApplyReport, Preset, guard_frame_rate_for_fg, recommend};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowMode {
@@ -870,7 +870,13 @@ impl GraphicsSettings {
                 self.resolution = cycle_slice(&ResolutionChoice::ALL, self.resolution, dir);
             }
             GraphicsSettingId::FrameRateLimit => {
-                self.frame_rate = cycle_slice(&FrameRateChoice::ALL, self.frame_rate, dir);
+                let mut next = cycle_slice(&FrameRateChoice::ALL, self.frame_rate, dir);
+                // Hard pacing guard: NEVER land on a 60 FPS cap while Frame Generation is active
+                // (both forward and backward stepping skip Fps60 cleanly).
+                if self.frame_generation != FrameGenChoice::Off && next == FrameRateChoice::Fps60 {
+                    next = cycle_slice(&FrameRateChoice::ALL, next, dir);
+                }
+                self.frame_rate = next;
             }
             GraphicsSettingId::Upscaler => {
                 let choices: &[UpscalerChoice] =
@@ -891,6 +897,11 @@ impl GraphicsSettings {
             GraphicsSettingId::FrameGeneration => {
                 self.frame_generation =
                     cycle_slice(&FrameGenChoice::ALL, self.frame_generation, dir);
+                if self.frame_generation != FrameGenChoice::Off
+                    && self.frame_rate == FrameRateChoice::Fps60
+                {
+                    self.frame_rate = FrameRateChoice::Fps120;
+                }
             }
             GraphicsSettingId::LowLatency => match specs.gpu.vendor {
                 GpuVendor::Amd => {
@@ -1053,9 +1064,11 @@ pub fn apply_graphics_settings(
         gfx.upscaler
     };
 
+    let effective_frame_rate =
+        guard_frame_rate_for_fg(gfx.frame_rate.as_ini(), gfx.frame_generation.as_ini());
     let mut settings_updates: Vec<(&str, &str, &str)> = vec![
         ("picture", "resolution", gfx.resolution.as_ini()),
-        ("picture", "frame_rate", gfx.frame_rate.as_ini()),
+        ("picture", "frame_rate", effective_frame_rate),
         ("picture", "upscaler", effective_upscaler.as_ini()),
         ("picture", "upscaler_mode", gfx.upscaler_quality.as_ini()),
         ("picture", "frame_generation", gfx.frame_generation.as_ini()),

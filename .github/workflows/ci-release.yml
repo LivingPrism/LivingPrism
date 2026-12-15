@@ -157,10 +157,10 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'beta') }}
           body: |
             ### Highlights
-            - **+15.7% Downtown FPS & Tighter Pacing:** 17 new + 5 upgraded lossless `Bad3r/larp` HLSL shaders (`usable=123, refused=0`), split/twin UAV barrier consolidation, `VODKA v0.7.3` (`PriorityMode::Demand`, off-lock `back_list()`, `16 MiB` detile pool, `descriptor/stage.rs` fix), `default_workers()` (`6–8` threads), `LARP_DISABLE_BG_WORK`, `LARP_DPI_AWARE`, and `#6794` warm-manifest exemptions. RX 9070 XT Downtown (`1080p` FSR 4.1.2 UQ NO-FG): **`50.0` avg (`47.4–53.2 FPS`, `p99 25.0–27.1 ms`)** vs `beta.4` `43.2` avg (`p99 32.5 ms`).
-            - **NVIDIA 8 GB Distant-NPC Dark-Spot Fixes:** `LARP_FMA_SPLIT` default ON for NVIDIA (`Module::pin_strict`), `Vilocity@fb8666a9` `t253` `listed_shift_bounded`, `VIctoryLarp2077@7a4397f7` sun-shadow rounding, and `GimzzyLarp 4.8` `cube_lod_gradients` + `point_1x`.
-            - **Win11 Borderless Fix & Rockstar UI:** Fixed Win11 `50x50` `UAC_InputIndicatorOverlayWnd` swap-chain hijack, renamed `"Player"` -> `"Play"`, redesigned Landing `[Y] Settings` (`Display | Performance | Graphics`), and added the 3-button **Restart Required** modal (**Restart Now / Restart Later / Discard Changes**) for Landing & `Pause -> Settings`.
-            - **ArabicVice v0.5.2 & Clean Arabic OFF:** `~lr:` speech-chunk splitting, `--wrap-by-table` visual-RTL wrapping (`3,723` tests), `CStreaming` GXT2 dumper, and `.disabled` isolation when Arabic is OFF.
+            - **RTX 50 `128x128` Tile Corruption Fixed:** Fixed `uav_fences` WAR + `flat_*`/SMEM hazards, stopped NVIDIA-only `W34_BARRIERS` deleting barriers before UAV stores, clamped dynamic `cbuffer_dwords` rows, gated shared `allocateRayQuery` off on NVIDIA, retired all 10 remaining non-`USER_ZERO` graphics shaders on NVIDIA only (24 total, CI-guarded; AMD keeps 100%), fixed Wave32 shadow shaders (`07c93bfb`, `4e816e1e`, `559d9f01`), serialized in-place buffer overwrites onto `GRAPHICS`, and added settle-once before `ValueWait` pop at `Present`.
+            - **RTX 40 `24 FPS` Lock Fixed & Perf Parity:** Scoped `LARP_FMA_SPLIT` to `0xab5455fc6abb804f` only (restoring single-cycle `FFMA` across ~93k NVIDIA shaders + O(1) `pinned_strict`), defaulted DLSS to **Preset K**, matched NVIDIA `Balanced` to console defaults (`sync_interval = 1`), decoupled async compute (6–8 workers; ON on NVIDIA, OFF on AMD), fixed `copy_zeros`/`zero_textures` & `sparse` `Defer::After(4)`, wired `LARP_MAX_RESIDENT_MB`, hashed `D3D12Core.dll` into `blobs-windows-v2`, and added async UAC `2048 MiB` `nv-profile` setup.
+            - **Frame Pacing & +5.6% AMD FPS:** Triple-buffered `BUFFERS = 3`, unlocked `present_turn`, `thin.rs` `normal` + quantum `4`, background `larp-heap-release`, and `mips.rs` `RwLock`. RX 9070 XT Downtown (`1080p` UQ NO-FG): **`52.8` avg (`50.8–54.5 FPS`, `p99 22.7–23.5 ms`)**; FSR FG 2x: **`~100–109 FPS`**.
+            - **ArabicVice v0.5.3 (`3,833` tests):** Trim-safe `~sl:/~lr:/~rp~` subtitle lookup + verified `TableHandleAssign` preservation.
 
             ### How to Update
             1. Download `LivingPrism-${{ github.ref_name }}-win64.zip` and verify `SHA256SUMS.txt`.
@@ -168,7 +168,7 @@ jobs:
             3. Optional SDK DLLs (Agility/FSR/DLSS/XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
 
             ### Credits
-            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with upstream fixes credited in `CREDITS.md` (`Project-Kovak`, `Bad3r/larp`, `VODKA`, `Vilocity`, `Golden Hour`, `GimzzyLarp-RR`, `clancy-larp`, `MiniVI`, `VIctoryLarp2077`, `Native-Runtime-AMD`, `ScaryMerge`, `larp-RT`). See `LICENSE`.
+            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`); upstream credits in `CREDITS.md`. See `LICENSE`.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt

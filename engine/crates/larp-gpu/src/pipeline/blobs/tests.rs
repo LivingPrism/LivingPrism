@@ -9,6 +9,7 @@ const PSO: &str = "0123456789abcdef0123456789abcdef";
 const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
     driver: 10,
+    d3d12core: 0x1122_3344_5566_7788,
     pix: false,
 };
 const BLOB_A: &[u8] = b"driver blob made by A";
@@ -246,6 +247,14 @@ fn driver_change_preserves_both_blob_sets() {
 #[test]
 fn pix_change_preserves_both_blob_sets() {
     a_b_a(WindowsIdentity { pix: true, ..A });
+}
+
+#[test]
+fn d3d12core_change_preserves_both_blob_sets() {
+    a_b_a(WindowsIdentity {
+        d3d12core: 0x8877_6655_4433_2211,
+        ..A
+    });
 }
 
 #[test]

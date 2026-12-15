@@ -47,10 +47,10 @@
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -389,37 +389,215 @@ pub(crate) fn second() {
         }
     }
     if !retired.is_empty() {
-        retire_uploads(retired);
+        retire_heaps_async(Kind::Upload, retired);
     }
 }
 
-/// Releasing a 128 MiB heap may block in the driver. Keep the sweep off the
-/// presentation thread, with a bounded backlog and a synchronous fallback.
-fn retire_uploads(heaps: Vec<Heap>) {
-    use std::sync::{OnceLock, mpsc};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
-            release_card_heap(Kind::Upload, Some(heap));
+/// Maximum pending + in-flight bytes buffered on the background
+/// `larp-heap-release` thread before falling back to synchronous `drop(heap)`.
+/// Prevents 15-40 ms world-streaming frame hitches while bounding deferred
+/// VRAM/RAM teardown tightly to 256 MiB.
+const ASYNC_RELEASE_CAP_BYTES: u64 = 256 << 20;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct PendingRelease {
+    kind: Kind,
+    heap: Heap,
+}
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for PendingRelease {}
+
+struct ReleaseQueue<T = PendingRelease> {
+    items: VecDeque<T>,
+    /// Queued + currently-dropping heap bytes on `larp-heap-release`.
+    pending_bytes: u64,
+    active: bool,
+    closed: bool,
+}
+
+impl<T> ReleaseQueue<T> {
+    const fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+            pending_bytes: 0,
+            active: false,
+            closed: false,
         }
-    };
-    let worker = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("larp-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all))
-            .ok()
-            .map(|_| tx)
-    });
-    match worker {
-        Some(tx) => match tx.try_send(heaps) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => {
-                release_all(batch);
-            }
-        },
-        None => release_all(heaps),
     }
+}
+
+static RELEASE_QUEUE: Mutex<ReleaseQueue> = Mutex::new(ReleaseQueue::new());
+static RELEASE_WAKE: Condvar = Condvar::new();
+static RELEASE_DRAINED: Condvar = Condvar::new();
+static RELEASE_CLOSED: AtomicBool = AtomicBool::new(false);
+
+fn should_release_async(
+    size: u64,
+    pending_bytes: u64,
+    cap_bytes: u64,
+    under_pressure: bool,
+    closed: bool,
+) -> bool {
+    !closed && !under_pressure && pending_bytes.saturating_add(size) <= cap_bytes
+}
+
+fn under_release_pressure(kind: Kind) -> bool {
+    if PRESSURE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if kind.on_card() {
+        return crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
+    }
+    false
+}
+
+fn ensure_release_worker() -> bool {
+    static WORKER: OnceLock<bool> = OnceLock::new();
+    *WORKER.get_or_init(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-heap-release".into())
+            .spawn(|| {
+                let mut q = RELEASE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let Some(job) = q.items.pop_front() else {
+                        if q.closed {
+                            RELEASE_DRAINED.notify_all();
+                            break;
+                        }
+                        q = RELEASE_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let size = job.heap.size;
+                    q.active = true;
+                    drop(q);
+                    // Drop `ID3D12Heap` completely outside `RELEASE_QUEUE` and `POOLS`.
+                    release_card_heap(job.kind, Some(job.heap));
+                    q = RELEASE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    q.pending_bytes = q.pending_bytes.saturating_sub(size);
+                    q.active = false;
+                    if q.items.is_empty() {
+                        RELEASE_DRAINED.notify_all();
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "heaps: failed to spawn larp-heap-release thread; releasing synchronously");
+                RELEASE_CLOSED.store(true, Ordering::Release);
+                let mut q = RELEASE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                q.closed = true;
+                false
+            }
+        }
+    })
+}
+
+fn retire_items_in<T>(
+    closed_flag: &AtomicBool,
+    queue: &Mutex<ReleaseQueue<T>>,
+    wake: &Condvar,
+    pressure: bool,
+    cap_bytes: u64,
+    ensure_worker: impl FnOnce() -> bool,
+    items: Vec<(u64, T)>,
+    mut release_now: impl FnMut(T),
+) {
+    if items.is_empty() {
+        return;
+    }
+    if pressure || closed_flag.load(Ordering::Acquire) || !ensure_worker() {
+        for (_, item) in items {
+            release_now(item);
+        }
+        return;
+    }
+    let mut sync_fallback = Vec::new();
+    {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pushed = false;
+        for (size, item) in items {
+            if should_release_async(size, q.pending_bytes, cap_bytes, false, q.closed) {
+                q.pending_bytes = q.pending_bytes.saturating_add(size);
+                q.items.push_back(item);
+                pushed = true;
+            } else {
+                sync_fallback.push(item);
+            }
+        }
+        if pushed {
+            wake.notify_one();
+        }
+    }
+    for item in sync_fallback {
+        release_now(item);
+    }
+}
+
+fn shutdown_drain_in<T>(
+    closed_flag: &AtomicBool,
+    queue: &Mutex<ReleaseQueue<T>>,
+    wake: &Condvar,
+    drained: &Condvar,
+    timeout: Duration,
+) {
+    closed_flag.store(true, Ordering::Release);
+    let deadline = Instant::now() + timeout;
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    q.closed = true;
+    wake.notify_all();
+    while !q.items.is_empty() || q.active {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            tracing::warn!(
+                pending = q.items.len(),
+                active = q.active,
+                "heaps: timed out draining larp-heap-release on shutdown"
+            );
+            break;
+        }
+        let (guard, _) = drained
+            .wait_timeout(q, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        q = guard;
+    }
+}
+
+/// Offloads `ID3D12Heap` teardown to the dedicated `larp-heap-release` thread
+/// when below [`ASYNC_RELEASE_CAP_BYTES`] and not under memory pressure;
+/// otherwise releases synchronously on the calling thread.
+///
+/// Must NEVER be called while holding `POOLS`.
+fn retire_heaps_async(kind: Kind, heaps: Vec<Heap>) {
+    let items: Vec<(u64, PendingRelease)> = heaps
+        .into_iter()
+        .map(|heap| (heap.size, PendingRelease { kind, heap }))
+        .collect();
+    retire_items_in(
+        &RELEASE_CLOSED,
+        &RELEASE_QUEUE,
+        &RELEASE_WAKE,
+        under_release_pressure(kind),
+        ASYNC_RELEASE_CAP_BYTES,
+        ensure_release_worker,
+        items,
+        |job| release_card_heap(job.kind, Some(job.heap)),
+    );
+}
+
+/// Permanently closes the async heap release queue and drains any pending or
+/// active teardowns on shutdown so no `ID3D12Heap` outlives device teardown.
+/// Unconditionally marks `closed = true` even when the background worker was
+/// never spawned, preventing concurrent/late `retire_heaps_async` calls from
+/// enqueueing after shutdown begins.
+pub(crate) fn shutdown_drain() {
+    shutdown_drain_in(
+        &RELEASE_CLOSED,
+        &RELEASE_QUEUE,
+        &RELEASE_WAKE,
+        &RELEASE_DRAINED,
+        SHUTDOWN_DRAIN_TIMEOUT,
+    );
 }
 
 /// Creates a buffer-only heap with `CREATE_NOT_ZEROED` (safe because every
@@ -646,8 +824,14 @@ pub(crate) fn trim_idle_card_spare() {
             }
         }
     }
-    for h in released {
-        release_card_heap(Kind::Card, Some(h));
+    if !released.is_empty() {
+        if over_budget {
+            for h in released {
+                release_card_heap(Kind::Card, Some(h));
+            }
+        } else {
+            retire_heaps_async(Kind::Card, released);
+        }
     }
 }
 
@@ -677,13 +861,11 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    // Dropped outside the lock on `larp-heap-release` (bounded by 256 MiB cap
+    // with synchronous fallback under cap/pressure so world-streaming frees
+    // never cause 15-40 ms frame-thread stutters).
     if let Some(h) = released {
-        if retain {
-            retire_uploads(vec![h]);
-        } else {
-            release_card_heap(kind, Some(h));
-        }
+        retire_heaps_async(kind, vec![h]);
     }
 }
 
@@ -1104,5 +1286,72 @@ mod tests {
         assert!(!upload_pressure(false, [16 * gib, 15 * gib, 0, 0]));
         assert!(!upload_pressure(false, [16 * gib, 15 * gib, 16 * gib, 12 * gib]));
         assert!(upload_pressure(false, [16 * gib, 2 * gib, 16 * gib, 13 * gib]));
+    }
+
+    #[test]
+    fn async_heap_release_honors_256_mib_cap_pressure_and_shutdown_bypass() {
+        assert_eq!(ASYNC_RELEASE_CAP_BYTES, 256 << 20);
+        // Up to 256 MiB total pending+active offloads to background thread.
+        assert!(should_release_async(128 << 20, 0, ASYNC_RELEASE_CAP_BYTES, false, false));
+        assert!(should_release_async(128 << 20, 128 << 20, ASYNC_RELEASE_CAP_BYTES, false, false));
+        // Exceeding 256 MiB cap bypasses cleanly to synchronous drop.
+        assert!(!should_release_async(128 << 20, 129 << 20, ASYNC_RELEASE_CAP_BYTES, false, false));
+        assert!(!should_release_async(64 << 20, 256 << 20, ASYNC_RELEASE_CAP_BYTES, false, false));
+        // Memory pressure or shutdown immediately bypasses to synchronous drop.
+        assert!(!should_release_async(4 << 20, 0, ASYNC_RELEASE_CAP_BYTES, true, false));
+        assert!(!should_release_async(4 << 20, 0, ASYNC_RELEASE_CAP_BYTES, false, true));
+    }
+
+    #[test]
+    fn shutdown_drain_closes_queue_without_spawning_worker_and_forces_sync_fallback() {
+        let closed = AtomicBool::new(false);
+        let queue: Mutex<ReleaseQueue<u32>> = Mutex::new(ReleaseQueue::new());
+        let wake = Condvar::new();
+        let drained = Condvar::new();
+
+        // Calling shutdown_drain BEFORE any worker was ever spawned must still
+        // unconditionally mark `closed = true` and return immediately.
+        shutdown_drain_in(&closed, &queue, &wake, &drained, Duration::from_secs(1));
+        assert!(closed.load(Ordering::Acquire));
+        assert!(queue.lock().unwrap().closed);
+
+        // Subsequent retire_heaps_async must fall back to synchronous release
+        // WITHOUT spawning a worker or enqueueing anything.
+        let mut spawned = false;
+        let mut dropped_sync = Vec::new();
+        retire_items_in(
+            &closed,
+            &queue,
+            &wake,
+            false,
+            ASYNC_RELEASE_CAP_BYTES,
+            || {
+                spawned = true;
+                true
+            },
+            vec![(64 << 20, 7u32), (64 << 20, 9u32)],
+            |id| dropped_sync.push(id),
+        );
+        assert!(!spawned, "worker must never spawn after shutdown_drain");
+        assert_eq!(dropped_sync, vec![7, 9]);
+        assert!(queue.lock().unwrap().items.is_empty());
+
+        // Even if a racing thread passed the fast atomic check right before
+        // shutdown_drain locked `RELEASE_QUEUE`, the locked `q.closed` check
+        // forces synchronous drop and never enqueues behind shutdown.
+        let race_flag = AtomicBool::new(false);
+        let mut race_dropped = Vec::new();
+        retire_items_in(
+            &race_flag,
+            &queue,
+            &wake,
+            false,
+            ASYNC_RELEASE_CAP_BYTES,
+            || true,
+            vec![(64 << 20, 11u32)],
+            |id| race_dropped.push(id),
+        );
+        assert_eq!(race_dropped, vec![11]);
+        assert!(queue.lock().unwrap().items.is_empty());
     }
 }

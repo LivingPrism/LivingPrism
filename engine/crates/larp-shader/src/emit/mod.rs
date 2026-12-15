@@ -128,15 +128,26 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    AmdWave32Mode, CoherentViewsMode, amd_wave32_cache_tag, amd_wave32_mode, bvh_fences_enabled,
-    coherent_views_cache_tag, coherent_views_enabled, coherent_views_mode,
-    coherent_written_too_enabled, compute_wave32_enabled, fma_split_enabled,
-    heap_first_lane_enabled, host_float_bits,
-    host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4, host_is_rdna2, host_is_rdna4,
-    host_max_wave, host_nvidia, host_uses_wave32, plain_ints_enabled, set_host_amd,
-    set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave, set_host_min_wave, set_host_nvidia,
-    set_host_rdna2, set_host_rdna4,
+    AmdWave32Mode, CoherentViewsMode, FMA_SPLIT_TARGET_HASH, FmaSplit, amd_wave32_cache_tag,
+    amd_wave32_mode, bvh_fences_enabled, coherent_views_cache_tag, coherent_views_enabled,
+    coherent_views_mode, coherent_written_too_enabled, compute_wave32_enabled,
+    fma_split_cache_tag, fma_split_enabled, fma_split_for_hash, fma_split_mode,
+    heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4,
+    host_is_rdna2, host_is_rdna4, host_max_wave, host_nvidia, host_uses_wave32,
+    plain_ints_enabled, set_host_amd, set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave,
+    set_host_min_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
+
+/// Whether CFG-disjoint ray-query sites with identical static flags may reuse
+/// a single entry-block `allocateRayQuery` handle.
+///
+/// Kept ON on AMD (and Intel) where sharing preserves per-site register budget;
+/// gated OFF on NVIDIA where reusing an entry-allocated `RayQuery` handle
+/// across divergent `TraceRayInline` sites is a known PTX/DXIL live-range
+/// hazard on Blackwell.
+pub fn share_rayquery_enabled() -> bool {
+    !host_nvidia()
+}
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting,

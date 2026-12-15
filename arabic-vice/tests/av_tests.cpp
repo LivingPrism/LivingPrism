@@ -654,6 +654,9 @@ void testGameBinaryProloguesReadOnly() {
     CHECK(readRva(av::kRvaFindEntry, buf, sizeof(av::hooks::kPrologueFindEntry)));
     CHECK(std::memcmp(buf, av::hooks::kPrologueFindEntry, sizeof(av::hooks::kPrologueFindEntry)) == 0);
 
+    CHECK(readRva(av::kRvaTableHandleAssign, buf, sizeof(av::hooks::kPrologueTableHandleAssign)));
+    CHECK(std::memcmp(buf, av::hooks::kPrologueTableHandleAssign, sizeof(av::hooks::kPrologueTableHandleAssign)) == 0);
+
     CHECK(readRva(av::kRvaTableHandleRelease, buf, sizeof(av::hooks::kPrologueTableHandleRelease)));
     CHECK(std::memcmp(buf, av::hooks::kPrologueTableHandleRelease, sizeof(av::hooks::kPrologueTableHandleRelease)) == 0);
 
@@ -2684,20 +2687,71 @@ void testSubstitutionsAndSubRingCap() {
 // ---- 17. v0.5.1 Speech Chunk Boundaries, FindEntry Handles, Speaker Limits & Full/Delta Dumper --
 namespace handle_mock {
 
-uint32_t  g_releaseCalls   = 0u;
-uint64_t* g_lastHandlePtr  = nullptr;
+uint32_t  g_releaseCalls    = 0u;
+uint32_t  g_assignCalls     = 0u;
+uint32_t  g_addRefCalls     = 0u;
+uint64_t* g_lastHandlePtr   = nullptr;
 uint64_t  g_lastReleasedVal = 0u;
+uint64_t  g_lastAddedVal    = 0u;
+uint32_t  g_lastAssignFlags = 0xDEADBEEFu;
+
+void reset() {
+    g_releaseCalls    = 0u;
+    g_assignCalls     = 0u;
+    g_addRefCalls     = 0u;
+    g_lastHandlePtr   = nullptr;
+    g_lastReleasedVal = 0u;
+    g_lastAddedVal    = 0u;
+    g_lastAssignFlags = 0xDEADBEEFu;
+}
 
 void __fastcall mockTableHandleRelease(uint64_t* handlePtr) {
     ++g_releaseCalls;
     g_lastHandlePtr   = handlePtr;
     g_lastReleasedVal = handlePtr ? *handlePtr : 0u;
-    if (handlePtr) *handlePtr = 0xFFFFFFFF00000000ull;  // Mimics game Invalidate @ +0x009B31E0
+    if (handlePtr) *handlePtr = 0xFFFFFFFF00000000ull;  // Mimics game Invalidate @ +0x009B31F0
 }
 
 void __fastcall mockTableHandleReleaseCrash(uint64_t* /*handlePtr*/) {
     volatile uint32_t* bad = nullptr;
     *bad = 0xBADu;
+}
+
+// Mirrors GTA VI 1.0.2.1 TableHandleAssign @ +0x009B30D0 exactly:
+// no-op if *dst == newHandle; otherwise releases prior specific handle, writes *dst = newHandle,
+// and AddRefs newHandle when specific.
+uint8_t __fastcall mockTableHandleAssign(uint64_t* dst, uint64_t newHandle, uint32_t flags) {
+    ++g_assignCalls;
+    g_lastAssignFlags = flags;
+    if (!dst) return 0u;
+    const uint64_t oldHandle = *dst;
+    if (oldHandle == newHandle) {
+        return av::hooks::isValidTextTableHandle(oldHandle) ? 1u : 0u;
+    }
+    if (av::hooks::isSpecificTextTableHandle(oldHandle)) {
+        mockTableHandleRelease(dst);
+    } else {
+        *dst = 0xFFFFFFFF00000000ull;
+    }
+    *dst = newHandle;
+    if (av::hooks::isSpecificTextTableHandle(newHandle)) {
+        ++g_addRefCalls;
+        g_lastAddedVal = newHandle;
+    }
+    return av::hooks::isValidTextTableHandle(*dst) ? 1u : 0u;
+}
+
+uint8_t __fastcall mockTableHandleAssignCrash(uint64_t* /*dst*/, uint64_t /*newHandle*/, uint32_t /*flags*/) {
+    volatile uint32_t* bad = nullptr;
+    *bad = 0xBADu;
+    return 0u;
+}
+
+uint8_t __fastcall mockTableHandleAssignClearThenCrash(uint64_t* dst, uint64_t /*newHandle*/, uint32_t /*flags*/) {
+    if (dst) *dst = 0xFFFFFFFF00000000ull;
+    volatile uint32_t* bad = nullptr;
+    *bad = 0xBADu;
+    return 0u;
 }
 
 }  // namespace handle_mock
@@ -2768,8 +2822,10 @@ void testV051RootCauseFixes() {
         CHECK(visWrappedTimed.find(av::shaper::shapeVisualRtlUtf8("الثانية")) > visSl2);
     }
 
-    // 17b. hkFindEntry Handle Preservation & TableHandleRelease (SEH-guarded)
+    // 17b. hkFindEntry Handle Preservation & TableHandleAssign/Release (SEH-guarded)
     {
+        CHECK(av::hooks::kPrologueTableHandleAssign[0] == 0x41u);
+        CHECK(av::hooks::kPrologueTableHandleAssign[19] == 0xCFu);
         CHECK(av::hooks::kPrologueTableHandleRelease[0] == 0x56u);
         CHECK(av::hooks::kPrologueTableHandleRelease[17] == 0x04u);
 
@@ -2780,46 +2836,62 @@ void testV051RootCauseFixes() {
         CHECK(av::hooks::isValidTextTableHandle(av::kAnyTextTableId));
         CHECK(av::hooks::isValidTextTableHandle(0x0000000112345678ull));
 
-        // Case 1: Valid caller *tableHandleInOut MUST be preserved; prior valid *tableFoundOut MUST be released!
-        handle_mock::g_releaseCalls = 0u;
-        handle_mock::g_lastHandlePtr = nullptr;
-        handle_mock::g_lastReleasedVal = 0u;
+        // Case 1: Valid caller *tableHandleInOut MUST be preserved; different prior *tableFoundOut
+        //         MUST be swapped refcount-exact via TableHandleAssign (NEVER downgraded to kAnyTextTableId!).
+        handle_mock::reset();
         uint64_t inOutValid = 0x0000000112345678ull;
         uint64_t foundPrior = 0x00000002AABBCCDDull;
-        av::hooks::applyFindEntryHitHandles(&inOutValid, &foundPrior, &handle_mock::mockTableHandleRelease);
+        av::hooks::applyFindEntryHitHandles(&inOutValid, &foundPrior,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
         CHECK(inOutValid == 0x0000000112345678ull);
-        CHECK(foundPrior == av::kAnyTextTableId);
+        CHECK(foundPrior == 0x0000000112345678ull);
+        CHECK(handle_mock::g_assignCalls == 1u);
+        CHECK(handle_mock::g_lastAssignFlags == 0u);
         CHECK(handle_mock::g_releaseCalls == 1u);
         CHECK(handle_mock::g_lastHandlePtr == &foundPrior);
         CHECK(handle_mock::g_lastReleasedVal == 0x00000002AABBCCDDull);
+        CHECK(handle_mock::g_addRefCalls == 1u);
+        CHECK(handle_mock::g_lastAddedVal == 0x0000000112345678ull);
 
-        // Case 2: Invalid *tableHandleInOut (low32==0 or high32==0xFFFFFFFF) MUST be initialized to kAnyTextTableId!
-        //         Invalid or kAnyTextTableId *tableFoundOut MUST NOT call TableHandleRelease!
+        // Case 2: Invalid *tableHandleInOut (low32==0 or high32==0xFFFFFFFF) with non-specific *tableFoundOut
+        //         MUST be initialized to kAnyTextTableId with zero release/assign calls!
         uint64_t inOutZero = 0ull;
         uint64_t foundAny  = av::kAnyTextTableId;
-        av::hooks::applyFindEntryHitHandles(&inOutZero, &foundAny, &handle_mock::mockTableHandleRelease);
+        av::hooks::applyFindEntryHitHandles(&inOutZero, &foundAny,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
         CHECK(inOutZero == av::kAnyTextTableId);
         CHECK(foundAny == av::kAnyTextTableId);
         CHECK(handle_mock::g_releaseCalls == 1u);
+        CHECK(handle_mock::g_assignCalls == 1u);
 
         uint64_t inOutBadHi = 0xFFFFFFFF12345678ull;
         uint64_t foundInv   = 0xFFFFFFFF00000000ull;
-        av::hooks::applyFindEntryHitHandles(&inOutBadHi, &foundInv, &handle_mock::mockTableHandleRelease);
+        av::hooks::applyFindEntryHitHandles(&inOutBadHi, &foundInv,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
         CHECK(inOutBadHi == av::kAnyTextTableId);
         CHECK(foundInv == av::kAnyTextTableId);
         CHECK(handle_mock::g_releaseCalls == 1u);
+        CHECK(handle_mock::g_assignCalls == 1u);
 
         uint64_t inOutBadLo = 0x0000000500000000ull;
-        av::hooks::applyFindEntryHitHandles(&inOutBadLo, nullptr, &handle_mock::mockTableHandleRelease);
+        av::hooks::applyFindEntryHitHandles(&inOutBadLo, nullptr,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
         CHECK(inOutBadLo == av::kAnyTextTableId);
 
-        // Case 3: SEH safety when releaseFn faults or caller passes null/invalid pointers!
-        uint64_t foundFault = 0x0000000399887766ull;
-        av::hooks::applyFindEntryHitHandles(nullptr, &foundFault, &handle_mock::mockTableHandleReleaseCrash);
-        CHECK(foundFault == av::kAnyTextTableId);
+        // Case 3: SEH safety when caller passes null/invalid pointers or a faulting assignFn!
+        uint64_t foundSpecificNoIn = 0x0000000399887766ull;
+        av::hooks::applyFindEntryHitHandles(nullptr, &foundSpecificNoIn,
+                                            &handle_mock::mockTableHandleReleaseCrash,
+                                            &handle_mock::mockTableHandleAssignCrash);
+        CHECK(foundSpecificNoIn == 0x0000000399887766ull);  // Existing specific handle preserved untouched!
         av::hooks::applyFindEntryHitHandles(reinterpret_cast<uint64_t*>(0x10u),
                                             reinterpret_cast<uint64_t*>(0x20u),
-                                            &handle_mock::mockTableHandleRelease);
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
     }
 
     // 17c. formatSubtitleMatch Speaker Limits (closeTag <= 48, speaker <= 128B, case-insensitive :~S~) + Arena Interning
@@ -3664,6 +3736,212 @@ void testV052StoryCutsceneAndShaperFixes() {
     }
 }
 
+// ---- 19. v0.5.3 Subtitle Whitespace-Trim Fallback & Specific TableHandle Preservation ---------
+void testV053SubtitleTrimAndTableHandleFixes() {
+    CHECK(std::string(av::kVersion) == "0.5.3");
+
+    // 19a. [P1] TextPack::formatSubtitleMatch trims leading/trailing whitespace on exact miss
+    //      for both plain subtitles AND speaker-prefixed split chunks (VisualRtl, Logical & AVPK v2)!
+    {
+        av::TextPack visPack;
+        visPack.setShapingMode(av::shaper::ShapingMode::VisualRtl);
+        visPack.addSpeakerName("Jason", "جيسون", av::shaper::ShapingMode::VisualRtl);
+        visPack.addSubtitle("True.", "صحيح.", av::shaper::ShapingMode::VisualRtl);
+        visPack.addSubtitle("Line one~n~Line two", "سطر أول~n~سطر ثاني", av::shaper::ShapingMode::VisualRtl);
+        visPack.finalize();
+
+        const std::string expTrueVis = av::shaper::shapeVisualRtlUtf8("صحيح.");
+        const std::string expSpkTrueVis =
+            expTrueVis + " ~HC_0xFFAA00~:" + av::shaper::shapeVisualRtlUtf8("جيسون") + "~s~";
+        const std::string expSpkMultiVis =
+            av::shaper::shapeVisualRtlUtf8("سطر أول") + " ~HC_0xFFAA00~:" +
+            av::shaper::shapeVisualRtlUtf8("جيسون") + "~s~~n~" +
+            av::shaper::shapeVisualRtlUtf8("سطر ثاني");
+
+        char out[512]{};
+        // Direct plain subtitle: exact, trailing space ("True. "), leading space, tabs/CR/LF
+        CHECK(visPack.formatSubtitleMatch("True.", out, sizeof(out)));
+        CHECK(std::string(out) == expTrueVis);
+        CHECK(visPack.formatSubtitleMatch("True. ", out, sizeof(out)));
+        CHECK(std::string(out) == expTrueVis);
+        CHECK(visPack.formatSubtitleMatch(" True.", out, sizeof(out)));
+        CHECK(std::string(out) == expTrueVis);
+        CHECK(visPack.formatSubtitleMatch("  \tTrue. \r\n", out, sizeof(out)));
+        CHECK(std::string(out) == expTrueVis);
+        CHECK(!visPack.formatSubtitleMatch("   ", out, sizeof(out)));
+        CHECK(!visPack.formatSubtitleMatch("\t\r\n", out, sizeof(out)));
+
+        // Speaker-prefixed split chunks with trailing/leading whitespace on body OR before color tag!
+        CHECK(visPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~ True. ", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkTrueVis);
+        CHECK(visPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~S~   True.  ", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkTrueVis);
+        CHECK(visPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~\tTrue.\t", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkTrueVis);
+        CHECK(visPack.formatSubtitleMatch("  ~HC_0xFFAA00~Jason:~s~ True.  ", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkTrueVis);
+        CHECK(visPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~ Line one~n~Line two ", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkMultiVis);
+        CHECK(!visPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~   ", out, sizeof(out)));
+        CHECK(!visPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~ Unknown chunk ", out, sizeof(out)));
+
+        // Logical mode speaker-prefixed whitespace-padded chunk preserves exact tag & speaker order!
+        av::TextPack logPack;
+        logPack.setShapingMode(av::shaper::ShapingMode::Logical);
+        logPack.addSpeakerName("Jason", "جيسون", av::shaper::ShapingMode::Logical);
+        logPack.addSubtitle("True.", "صحيح.", av::shaper::ShapingMode::Logical);
+        logPack.finalize();
+
+        const std::string expSpkTrueLog =
+            "~HC_0xFFAA00~" + av::shaper::shapeLogicalUtf8("جيسون") + ":~s~ " +
+            av::shaper::shapeLogicalUtf8("صحيح.");
+        CHECK(logPack.formatSubtitleMatch(" True. ", out, sizeof(out)));
+        CHECK(std::string(out) == av::shaper::shapeLogicalUtf8("صحيح."));
+        CHECK(logPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~ True. ", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkTrueLog);
+
+        // AVPK v2 RAM-encrypted pack also matches trimmed plain & speaker-prefixed chunks cleanly!
+        const std::wstring v2Path = avTestTempPath(L"av_test_v053_trim_v2.bin");
+        DeleteFileW(v2Path.c_str());
+        CHECK(visPack.saveBinaryEncrypted(v2Path));
+        av::TextPack encPack;
+        CHECK(encPack.loadBinary(v2Path));
+        CHECK(encPack.isRamEncrypted());
+        CHECK(encPack.formatSubtitleMatch("True. ", out, sizeof(out)));
+        CHECK(std::string(out) == expTrueVis);
+        CHECK(encPack.formatSubtitleMatch("~HC_0xFFAA00~Jason:~s~  True. ", out, sizeof(out)));
+        CHECK(std::string(out) == expSpkTrueVis);
+        DeleteFileW(v2Path.c_str());
+    }
+
+    // 19b. [P2] applyFindEntryHitHandles preserves/copies specific loaded table handles instead of
+    //      downgrading *tableFoundOut to kAnyTextTableId, with exact refcount & SEH safety!
+    {
+        CHECK(!av::hooks::isSpecificTextTableHandle(0ull));
+        CHECK(!av::hooks::isSpecificTextTableHandle(0xFFFFFFFF00000000ull));
+        CHECK(!av::hooks::isSpecificTextTableHandle(0xFFFFFFFF12345678ull));
+        CHECK(!av::hooks::isSpecificTextTableHandle(0x0000000100000000ull));
+        CHECK(!av::hooks::isSpecificTextTableHandle(av::kAnyTextTableId));
+        CHECK(av::hooks::isSpecificTextTableHandle(0x0000000112345678ull));
+
+        constexpr uint64_t kSpecificA = 0x0000000112345678ull;
+        constexpr uint64_t kSpecificB = 0x00000002AABBCCDDull;
+
+        // 1. Primary LocalizedText::ResolveImpl path: *tableHandleInOut == *tableFoundOut == specific handle.
+        //    MUST preserve both untouched with ZERO assign/release/addRef churn (net refcount = 0)!
+        handle_mock::reset();
+        uint64_t inSame = kSpecificA;
+        uint64_t fdSame = kSpecificA;
+        av::hooks::applyFindEntryHitHandles(&inSame, &fdSame,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
+        CHECK(inSame == kSpecificA);
+        CHECK(fdSame == kSpecificA);
+        CHECK(handle_mock::g_assignCalls == 0u);
+        CHECK(handle_mock::g_releaseCalls == 0u);
+        CHECK(handle_mock::g_addRefCalls == 0u);
+
+        // 2. Specific *tableHandleInOut + invalid or kAnyTextTableId *tableFoundOut:
+        //    MUST copy specific handle via TableHandleAssign (flags=0, +1 AddRef, 0 Release)!
+        for (uint64_t initFound : {0ull, 0xFFFFFFFF00000000ull, av::kAnyTextTableId}) {
+            handle_mock::reset();
+            uint64_t inSpec = kSpecificA;
+            uint64_t fdInit = initFound;
+            av::hooks::applyFindEntryHitHandles(&inSpec, &fdInit,
+                                                &handle_mock::mockTableHandleRelease,
+                                                &handle_mock::mockTableHandleAssign);
+            CHECK(inSpec == kSpecificA);
+            CHECK(fdInit == kSpecificA);
+            CHECK(handle_mock::g_assignCalls == 1u);
+            CHECK(handle_mock::g_lastAssignFlags == 0u);
+            CHECK(handle_mock::g_releaseCalls == 0u);
+            CHECK(handle_mock::g_addRefCalls == 1u);
+            CHECK(handle_mock::g_lastAddedVal == kSpecificA);
+        }
+
+        // 3. Specific *tableFoundOut + null/invalid/kAnyTextTableId *tableHandleInOut:
+        //    MUST preserve existing specific *tableFoundOut untouched (never downgrade to kAnyTextTableId!),
+        //    and initialize invalid *tableHandleInOut to that specific handle!
+        handle_mock::reset();
+        uint64_t inInvalid = 0ull;
+        uint64_t fdKeep    = kSpecificB;
+        av::hooks::applyFindEntryHitHandles(&inInvalid, &fdKeep,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
+        CHECK(fdKeep == kSpecificB);
+        CHECK(inInvalid == kSpecificB);
+        CHECK(handle_mock::g_assignCalls == 0u);
+        CHECK(handle_mock::g_releaseCalls == 0u);
+
+        handle_mock::reset();
+        uint64_t inAny  = av::kAnyTextTableId;
+        uint64_t fdKeep2 = kSpecificB;
+        av::hooks::applyFindEntryHitHandles(&inAny, &fdKeep2,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
+        CHECK(inAny == av::kAnyTextTableId);
+        CHECK(fdKeep2 == kSpecificB);
+        CHECK(handle_mock::g_assignCalls == 0u);
+        CHECK(handle_mock::g_releaseCalls == 0u);
+
+        // 4. Fail-closed when assignFn == nullptr:
+        //    (a) Different specific handles -> preserve prior specific *tableFoundOut (0 leak, 0 under-ref!).
+        //    (b) Invalid *tableFoundOut + specific *tableHandleInOut -> fall back to kAnyTextTableId (never un-AddRef'd!).
+        handle_mock::reset();
+        uint64_t inNoAssign1 = kSpecificA;
+        uint64_t fdNoAssign1 = kSpecificB;
+        av::hooks::applyFindEntryHitHandles(&inNoAssign1, &fdNoAssign1,
+                                            &handle_mock::mockTableHandleRelease, nullptr);
+        CHECK(inNoAssign1 == kSpecificA);
+        CHECK(fdNoAssign1 == kSpecificB);
+        CHECK(handle_mock::g_releaseCalls == 0u);
+
+        uint64_t inNoAssign2 = kSpecificA;
+        uint64_t fdNoAssign2 = 0ull;
+        av::hooks::applyFindEntryHitHandles(&inNoAssign2, &fdNoAssign2,
+                                            &handle_mock::mockTableHandleRelease, nullptr);
+        CHECK(inNoAssign2 == kSpecificA);
+        CHECK(fdNoAssign2 == av::kAnyTextTableId);
+
+        // 5. Aliasing (tableHandleInOut == tableFoundOut): specific preserved, invalid -> kAnyTextTableId!
+        handle_mock::reset();
+        uint64_t aliasSpec = kSpecificA;
+        av::hooks::applyFindEntryHitHandles(&aliasSpec, &aliasSpec,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
+        CHECK(aliasSpec == kSpecificA);
+        CHECK(handle_mock::g_assignCalls == 0u && handle_mock::g_releaseCalls == 0u);
+
+        uint64_t aliasZero = 0ull;
+        av::hooks::applyFindEntryHitHandles(&aliasZero, &aliasZero,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssign);
+        CHECK(aliasZero == av::kAnyTextTableId);
+
+        // 6. SEH resilience when assignFn faults:
+        //    (a) Fault before write -> prior specific handle preserved; invalid handle falls back to kAnyTextTableId!
+        //    (b) Fault after invalidating *tableFoundOut -> safely restored to kAnyTextTableId!
+        uint64_t inCrash = kSpecificA;
+        uint64_t fdCrashKeep = kSpecificB;
+        av::hooks::applyFindEntryHitHandles(&inCrash, &fdCrashKeep,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssignCrash);
+        CHECK(fdCrashKeep == kSpecificB);
+
+        uint64_t fdCrashInv = 0ull;
+        av::hooks::applyFindEntryHitHandles(&inCrash, &fdCrashInv,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssignCrash);
+        CHECK(fdCrashInv == av::kAnyTextTableId);
+
+        uint64_t fdCrashCleared = kSpecificB;
+        av::hooks::applyFindEntryHitHandles(&inCrash, &fdCrashCleared,
+                                            &handle_mock::mockTableHandleRelease,
+                                            &handle_mock::mockTableHandleAssignClearThenCrash);
+        CHECK(fdCrashCleared == av::kAnyTextTableId);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3685,6 +3963,7 @@ int main() {
     testSubstitutionsAndSubRingCap();
     testV051RootCauseFixes();
     testV052StoryCutsceneAndShaperFixes();
+    testV053SubtitleTrimAndTableHandleFixes();
     std::printf("ArabicVice v%s unit tests: %d passed, %d failed\n", av::kVersion, g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

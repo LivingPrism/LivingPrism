@@ -64,9 +64,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    HICON, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, IMAGE_ICON, IsWindowVisible, KillTimer,
+    HICON, HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, IDYES, IMAGE_ICON, IsWindowVisible, KillTimer,
     LR_DEFAULTCOLOR, LR_SHARED, LWA_ALPHA, LoadCursorW, LoadIconW, LoadImageW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MSG, MessageBoxW, PM_REMOVE,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, MessageBoxW, PM_REMOVE,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SM_CXMAXTRACK,
     SM_CXSCREEN, SM_CYMAXTRACK,
     SM_CYSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -105,8 +105,10 @@ use crate::recommender::{
     ConsoleProfile, Preset, Recommendation, apply_recommendation, recommend,
 };
 use crate::runner::{
-    ElevatedProcessHandle, LaunchContext, finalize_game_logs,
-    launch_nvidia_shader_heap_2048_elevated, open_logs_folder, open_url, pick_folder_dialog,
+    ElevatedProcessHandle, LaunchContext, NVIDIA_RECOMMENDED_SHADER_HEAP_MB,
+    NvidiaHeapPrelaunchAction, clear_nvidia_heap_prompt_declined, decide_nvidia_heap_prelaunch,
+    finalize_game_logs, is_nvidia_heap_prompt_declined, launch_nvidia_shader_heap_2048_elevated,
+    mark_nvidia_heap_prompt_declined, open_logs_folder, open_url, pick_folder_dialog,
     probe_nvidia_shader_heap_mb, should_inject_nvidia_resident_cap,
     spawn_game_launcher_with_context,
 };
@@ -150,6 +152,7 @@ const WM_APP_NV_HEAP_PROBED: u32 = WM_APP + 103;
 const WM_APP_TDR_PROBED: u32 = WM_APP + 104;
 const WM_APP_CACHE_STATS: u32 = WM_APP + 105;
 const WM_APP_CACHE_PRUNED: u32 = WM_APP + 106;
+const WM_APP_NV_HEAP_LAUNCH_READY: u32 = WM_APP + 107;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_ANIM_MS: u32 = 16;
 
@@ -455,6 +458,8 @@ pub struct UiState {
     pub amdnr: AmdnrStatus,
     pub nv_shader_heap_mb: Option<u32>,
     pub nv_heap_probe_done: bool,
+    pub nv_heap_prompt_declined: bool,
+    pub nv_heap_launch_pending: bool,
     pub cache_pruning: bool,
     pub preset: Preset,
     pub recommendation: Recommendation,
@@ -506,6 +511,8 @@ impl UiState {
         let console_profile = recommendation.console_profile;
         let gfx = GraphicsSettings::load_read_only(&root, &specs, &amdnr);
         let nv_heap_probe_done = specs.gpu.vendor != GpuVendor::Nvidia || !health.has_engine;
+        let nv_heap_prompt_declined =
+            specs.gpu.vendor == GpuVendor::Nvidia && is_nvidia_heap_prompt_declined(&root);
         Self {
             workspace,
             root,
@@ -526,6 +533,8 @@ impl UiState {
             // Always initialized non-blocking (`None`); live GUI probes off-thread via `WM_APP_NV_HEAP_PROBED`.
             nv_shader_heap_mb: None,
             nv_heap_probe_done,
+            nv_heap_prompt_declined,
+            nv_heap_launch_pending: false,
             cache_pruning: false,
             preset,
             recommendation,
@@ -548,7 +557,18 @@ impl UiState {
                 .health
                 .missing_required_runtimes(self.specs.gpu.vendor)
                 .is_empty()
-            && self.nv_shader_heap_mb.is_none_or(|mb| mb < 2048)
+            && self
+                .nv_shader_heap_mb
+                .is_none_or(|mb| mb < NVIDIA_RECOMMENDED_SHADER_HEAP_MB)
+    }
+
+    /// Deterministic pre-launch decision for the one-time NVIDIA 2048 MiB shader-heap setup prompt.
+    pub fn nvidia_heap_prelaunch_action(&self) -> NvidiaHeapPrelaunchAction {
+        decide_nvidia_heap_prelaunch(
+            self.specs.gpu.vendor,
+            self.nv_shader_heap_mb,
+            self.nv_heap_prompt_declined,
+        )
     }
 
     fn refresh_from_disk(&mut self) {
@@ -568,6 +588,11 @@ impl UiState {
                 .min(self.save_backups.len().saturating_sub(1));
         }
         self.amdnr = inspect_amdnr(&self.root);
+        if self.specs.gpu.vendor == GpuVendor::Nvidia
+            && is_nvidia_heap_prompt_declined(&self.root)
+        {
+            self.nv_heap_prompt_declined = true;
+        }
         self.recommendation = recommend(&self.specs, self.preset, &self.amdnr);
         self.gfx = GraphicsSettings::load_read_only(&self.root, &self.specs, &self.amdnr);
         self.gfx_dirty = false;
@@ -642,23 +667,27 @@ impl UiState {
                     boxes.push(hb(
                         ControlId::BtnFixNvidiaHeap,
                         mr(l, 244.0, 232.0, 194.0, 26.0),
-                        !self.game_running,
+                        !self.game_running && !self.nv_heap_launch_pending,
                     ));
                 }
                 boxes.push(hb(
                     ControlId::BtnProfileSeriesX,
                     mr(l, 689.0, 203.0, 79.0, 38.0),
-                    !self.game_running,
+                    !self.game_running && !self.nv_heap_launch_pending,
                 ));
                 boxes.push(hb(
                     ControlId::BtnProfileSeriesS,
                     mr(l, 770.0, 203.0, 79.0, 38.0),
-                    !self.game_running,
+                    !self.game_running && !self.nv_heap_launch_pending,
                 ));
                 boxes.push(hb(
                     ControlId::BtnPlay,
                     mr(l, 866.0, 198.0, 178.0, 48.0),
-                    !self.game_running && !dl_busy && !self.cache_pruning && self.health.can_launch(),
+                    !self.game_running
+                        && !dl_busy
+                        && !self.cache_pruning
+                        && !self.nv_heap_launch_pending
+                        && self.health.can_launch(),
                 ));
                 boxes.push(hb(ControlId::BtnApplySmart, mr(l, 924.0, 280.0, 120.0, 30.0), true));
                 boxes.push(hb(ControlId::BtnPresetMaxFps, mr(l, 244.0, 320.0, 256.0, 84.0), true));
@@ -819,7 +848,7 @@ impl UiState {
                     boxes.push(hb(
                         ControlId::BtnNvidiaHeap2048,
                         mr(l, 738.0, 238.0, 168.0, 26.0),
-                        self.health.has_engine && !self.game_running,
+                        self.health.has_engine && !self.game_running && !self.nv_heap_launch_pending,
                     ));
                 }
                 // System Health & Maintenance (L1 TDR Guard + L3 Shader Cache Pruner)
@@ -858,7 +887,10 @@ impl UiState {
                 boxes.push(hb(
                     ControlId::BtnUninstall,
                     mr(l, 898.0, 584.0, 130.0, 30.0),
-                    !self.game_running && !dl_busy && !self.cache_pruning,
+                    !self.game_running
+                        && !dl_busy
+                        && !self.cache_pruning
+                        && !self.nv_heap_launch_pending,
                 ));
             }
         }
@@ -2003,7 +2035,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
             10.0,
             state.hovered == Some(ControlId::BtnFixNvidiaHeap),
-            !state.game_running,
+            !state.game_running && !state.nv_heap_launch_pending,
         );
         let warn_txt = if should_inject_nvidia_resident_cap(
             state.specs.gpu.vendor,
@@ -2111,9 +2143,15 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
 
     // Solid Warm Gold PLAY Button
     let play_rect = mr(l, 866.0, 198.0, 178.0, 48.0);
-    let can_play = !state.game_running && !state.is_downloading() && !state.cache_pruning && ready;
+    let can_play = !state.game_running
+        && !state.is_downloading()
+        && !state.cache_pruning
+        && !state.nv_heap_launch_pending
+        && ready;
     let play_lbl = if state.game_running {
         if is_ar { "قيد التشغيل" } else { "RUNNING" }
+    } else if state.nv_heap_launch_pending {
+        if is_ar { "جارٍ التجهيز" } else { "PREPARING" }
     } else if is_ar {
         "تشغيل  ◀"
     } else {
@@ -3895,7 +3933,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             },
             10.0,
             state.hovered == Some(ControlId::BtnNvidiaHeap2048),
-            state.health.has_engine && !state.game_running,
+            state.health.has_engine && !state.game_running && !state.nv_heap_launch_pending,
         );
     } else if state.specs.gpu.vendor == GpuVendor::Amd {
         c.flat_button(
@@ -4742,6 +4780,7 @@ enum PostWindowOp {
     BrowseImportSave,
     RestoreSaveBackup(String),
     ApplyNvidiaHeap2048(PathBuf),
+    PromptNvidiaHeapAndLaunch,
     ToggleTdrGuard(bool),
     OpenLogs(PathBuf),
     OpenUrl(String),
@@ -5337,6 +5376,9 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnFixNvidiaHeap | ControlId::BtnNvidiaHeap2048 => {
+                if self.state.nv_heap_launch_pending {
+                    return PostWindowOp::None;
+                }
                 PostWindowOp::ApplyNvidiaHeap2048(self.state.root.clone())
             }
             ControlId::BtnCancelDownload => {
@@ -5416,6 +5458,9 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnUninstall => {
+                if self.state.nv_heap_launch_pending {
+                    return PostWindowOp::None;
+                }
                 if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
                     self.set_toast(
                         ToastKind::Warning,
@@ -5435,7 +5480,7 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnPlay => {
-                if self.state.is_downloading() {
+                if self.state.is_downloading() || self.state.nv_heap_launch_pending {
                     return PostWindowOp::None;
                 }
                 if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
@@ -5760,6 +5805,9 @@ impl AppWindow {
     }
 
     fn launch_game(&mut self) -> PostWindowOp {
+        if self.state.nv_heap_launch_pending {
+            return PostWindowOp::None;
+        }
         if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
             self.set_toast(
                 ToastKind::Warning,
@@ -5777,6 +5825,26 @@ impl AppWindow {
             );
             return PostWindowOp::None;
         }
+
+        // L6 NVIDIA 2048 MiB Shader-Heap Auto-Probe & One-Time UAC Offer (AMD/Intel: 100% no-op).
+        // Checked strictly BEFORE acquiring ENGINE_LAUNCH_MUTEX_NAME so modal prompt / UAC never
+        // holds the launch mutex, and never nags again once applied or declined.
+        if self.state.specs.gpu.vendor == GpuVendor::Nvidia {
+            if !self.state.nv_heap_probe_done {
+                if let Some(exe) = self.state.workspace.engine_exe() {
+                    self.state.nv_shader_heap_mb = probe_nvidia_shader_heap_mb(&exe);
+                }
+                self.state.nv_heap_probe_done = true;
+            }
+            if matches!(
+                self.state.nvidia_heap_prelaunch_action(),
+                NvidiaHeapPrelaunchAction::OfferOneTimeUacSetup { .. }
+            ) && self.state.workspace.engine_exe().is_some()
+            {
+                return PostWindowOp::PromptNvidiaHeapAndLaunch;
+            }
+        }
+
         let engine_guard = match NamedMutexGuard::try_acquire(ENGINE_LAUNCH_MUTEX_NAME) {
             Ok(Some(g)) => g,
             Ok(None) => {
@@ -5808,16 +5876,6 @@ impl AppWindow {
             SaveBackupReason::PreLaunch,
             self.state.health.game_dir.as_deref(),
         );
-
-        // L6 Startup-race guard: if the async NVIDIA shader-heap probe has not finished yet,
-        // run a single bounded probe synchronously before launching so healthy >= 1024 MiB
-        // NVIDIA GPUs are NEVER falsely throttled with LARP_MAX_RESIDENT_MB=250.
-        if self.state.specs.gpu.vendor == GpuVendor::Nvidia && !self.state.nv_heap_probe_done {
-            if let Some(exe) = self.state.workspace.engine_exe() {
-                self.state.nv_shader_heap_mb = probe_nvidia_shader_heap_mb(&exe);
-            }
-            self.state.nv_heap_probe_done = true;
-        }
 
         let launch_ctx = LaunchContext {
             launcher_is_ar: self.state.lang == Lang::Ar,
@@ -6786,6 +6844,69 @@ fn spawn_nvidia_heap_probe(
         });
 }
 
+/// Non-blocking background worker for pre-launch NVIDIA 2048 MiB shader-heap setup:
+/// waits up to 15 seconds (in 100 ms teardown-aware slices) for the elevated
+/// `nv-profile --mb 2048` process to exit, re-probes the active driver heap size off the
+/// Win32 UI thread, and posts `WM_APP_NV_HEAP_LAUNCH_READY` back to `hwnd` so the UI never freezes.
+fn spawn_nvidia_heap_probe_and_launch(
+    exe: PathBuf,
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    wait_proc: Option<ElevatedProcessHandle>,
+) -> bool {
+    thread::Builder::new()
+        .name("livingprism-nv-heap-launch".to_string())
+        .spawn(move || {
+            if let Some(proc_handle) = wait_proc {
+                for _ in 0..150 {
+                    if live_hwnd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        return;
+                    }
+                    if proc_handle.wait_slice(100) {
+                        break;
+                    }
+                }
+            } else {
+                for _ in 0..5 {
+                    if live_hwnd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+
+            if live_hwnd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
+                return;
+            }
+
+            let verified_mb = probe_nvidia_shader_heap_mb(&exe);
+            let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = *guard {
+                let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target_hwnd),
+                        WM_APP_NV_HEAP_LAUNCH_READY,
+                        WPARAM(verified_mb.unwrap_or(0) as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+        })
+        .is_ok()
+}
+
 /// Non-blocking background shader cache size scanner with generation-tagged results and
 /// coalesced re-scan (`pending`) so a scan requested during/after pruning is never dropped
 /// and stale pre-prune results can never overwrite fresher post-prune numbers.
@@ -6927,6 +7048,57 @@ fn spawn_tdr_probe(
                 };
             }
         });
+}
+
+/// One-time bilingual pre-launch prompt offering to configure NVIDIA's 2048 MiB driver shader
+/// heap (`0x001ABC0F`) for `LivingPrismEngine.exe` via UAC (`nv-profile --mb 2048`).
+fn confirm_nvidia_heap_prelaunch_dialog(
+    owner: HWND,
+    is_ar: bool,
+    current_mb: Option<u32>,
+) -> bool {
+    let cur_en = match current_mb {
+        Some(mb) => format!("{mb} MiB"),
+        None => "512 MiB (driver default)".to_string(),
+    };
+    let cur_ar = match current_mb {
+        Some(mb) => format!("{mb} MiB"),
+        None => "512 MiB (افتراضي التعريف)".to_string(),
+    };
+    let (title, body) = if is_ar {
+        (
+            "إعداد ذاكرة شيدر NVIDIA (2048 MiB) — LivingPrism",
+            format!(
+                "ملف تعريف NVIDIA الحالي لـ LivingPrismEngine.exe يعمل على {cur_ar}.\n\
+                 رفع ذاكرة الشيدر إلى 2048 MiB لمرة واحدة يمنع تقطّع الشيدر وكراش 0x887A0005 بأعلى FPS.\n\n\
+                 هل تريد تطبيق ملف NVIDIA 2048 MiB الآن (طلب مسؤول UAC لمرة واحدة)؟\n\n\
+                 • نعم — تطبيق 2048 MiB مرة واحدة ثم تشغيل اللعبة فوراً.\n\
+                 • لا — حفظ اختيارك وعدم السؤال مجدداً، والتشغيل الآن مع الحماية التلقائية (250 MiB)."
+            ),
+        )
+    } else {
+        (
+            "NVIDIA Shader Heap Setup (2048 MiB) — LivingPrism",
+            format!(
+                "LivingPrismEngine.exe is currently using NVIDIA's {cur_en} shader heap.\n\
+                 Raising the NVIDIA driver profile to 2048 MiB once prevents shader-heap thrash and 0x887A0005 crashes at full FPS.\n\n\
+                 Apply the one-time 2048 MiB NVIDIA profile now (Administrator UAC prompt)?\n\n\
+                 • Yes — Configure 2048 MiB once, then launch the game.\n\
+                 • No — Remember this choice (don't ask again) and launch with the safe 250 MiB fallback cap."
+            ),
+        )
+    };
+    let h_title = HSTRING::from(title);
+    let h_body = HSTRING::from(body);
+    let res = unsafe {
+        MessageBoxW(
+            if owner.0.is_null() { None } else { Some(owner) },
+            &h_body,
+            &h_title,
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    res == IDYES
 }
 
 unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
@@ -7368,6 +7540,8 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                             .map(|exe| (exe, Arc::clone(&app.live_hwnd)))
                     }
                     Ok(ElevatedLaunchOutcome::UserCancelled) => {
+                        let _ = mark_nvidia_heap_prompt_declined(&root);
+                        app.state.nv_heap_prompt_declined = true;
                         if should_inject_nvidia_resident_cap(
                             app.state.specs.gpu.vendor,
                             app.state.nv_shader_heap_mb,
@@ -7401,6 +7575,119 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
 
             if let Some((exe, live_hwnd)) = probe_ctx {
                 spawn_nvidia_heap_probe(exe, live_hwnd, proc_handle_opt, true, true);
+            }
+        }
+        PostWindowOp::PromptNvidiaHeapAndLaunch => {
+            // Atomically claim the pending-launch slot so double-clicks / concurrent launches
+            // cannot stack while the dialog or off-thread UAC waiter is in flight.
+            let snap = unsafe {
+                with_app(hwnd, |app| {
+                    if app.state.nv_heap_launch_pending {
+                        return None;
+                    }
+                    app.state.nv_heap_launch_pending = true;
+                    Some((
+                        app.state.root.clone(),
+                        app.state.lang == Lang::Ar,
+                        app.state.nv_shader_heap_mb,
+                        app.state.workspace.engine_exe(),
+                        Arc::clone(&app.live_hwnd),
+                    ))
+                })
+            }
+            .flatten();
+            let Some((root, is_ar, current_mb, exe_opt, live_hwnd)) = snap else {
+                return;
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+
+            if let Some(exe) = exe_opt {
+                let accepted = confirm_nvidia_heap_prelaunch_dialog(hwnd, is_ar, current_mb);
+                if accepted {
+                    match launch_nvidia_shader_heap_2048_elevated(&root) {
+                        Ok(ElevatedLaunchOutcome::Started(proc_opt)) => {
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.set_toast(
+                                        ToastKind::Success,
+                                        "Applying NVIDIA 2048 MB Shader Heap — launching once complete...",
+                                        "جارٍ تطبيق ذاكرة شيدر NVIDIA 2048 MB — سيبدأ التشغيل فور الاكتمال...",
+                                    );
+                                })
+                            };
+                            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                            // Offload elevated process wait + DRS re-probe strictly off the Win32 UI thread;
+                            // completion arrives asynchronously via `WM_APP_NV_HEAP_LAUNCH_READY`.
+                            if spawn_nvidia_heap_probe_and_launch(exe, live_hwnd, proc_opt) {
+                                return;
+                            }
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.state.nv_heap_launch_pending = false;
+                                    app.state.nv_heap_prompt_declined = true;
+                                    app.set_toast(
+                                        ToastKind::Warning,
+                                        "Could not start NVIDIA heap monitor — launching with safe fallback.",
+                                        "تعذّر بدء مراقب ذاكرة الشيدر — التشغيل مع الحماية التلقائية.",
+                                    );
+                                })
+                            };
+                        }
+                        Ok(ElevatedLaunchOutcome::UserCancelled) => {
+                            let _ = mark_nvidia_heap_prompt_declined(&root);
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.state.nv_heap_launch_pending = false;
+                                    app.state.nv_heap_prompt_declined = true;
+                                    app.set_toast(
+                                        ToastKind::Warning,
+                                        "UAC declined — launching with safe LARP_MAX_RESIDENT_MB=250 fallback.",
+                                        "تم إلغاء صلاحيات المسؤول — التشغيل مع الحماية التلقائية (LARP_MAX_RESIDENT_MB=250).",
+                                    );
+                                })
+                            };
+                        }
+                        Err(e) => {
+                            let _ = unsafe {
+                                with_app(hwnd, |app| {
+                                    app.state.nv_heap_launch_pending = false;
+                                    app.state.nv_heap_prompt_declined = true;
+                                    app.set_toast(
+                                        ToastKind::Warning,
+                                        format!("NVIDIA heap setup skipped ({e}) — launching with safe fallback."),
+                                        format!("تم تخطي إعداد ذاكرة الشيدر ({e}) — التشغيل مع الحماية التلقائية."),
+                                    );
+                                })
+                            };
+                        }
+                    }
+                } else {
+                    let _ = mark_nvidia_heap_prompt_declined(&root);
+                    let _ = unsafe {
+                        with_app(hwnd, |app| {
+                            app.state.nv_heap_launch_pending = false;
+                            app.state.nv_heap_prompt_declined = true;
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "Skipped 2048 MB NVIDIA heap setup — safe LARP_MAX_RESIDENT_MB=250 fallback active.",
+                                "تم تخطي رفع ذاكرة الشيدر — الحماية التلقائية (LARP_MAX_RESIDENT_MB=250) نشطة.",
+                            );
+                        })
+                    };
+                }
+            } else {
+                let _ = unsafe {
+                    with_app(hwnd, |app| {
+                        app.state.nv_heap_launch_pending = false;
+                    })
+                };
+            }
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            let next_op = unsafe { with_app(hwnd, AppWindow::launch_game) };
+            if let Some(op) = next_op
+                && !matches!(op, PostWindowOp::PromptNvidiaHeapAndLaunch)
+            {
+                unsafe { execute_post_op(hwnd, op) };
             }
         }
         PostWindowOp::ToggleTdrGuard(enable_10s) => {
@@ -7840,19 +8127,67 @@ unsafe extern "system" fn wnd_proc(
                 with_app(hwnd, |app| {
                     app.state.nv_heap_probe_done = true;
                     app.state.nv_shader_heap_mb = mb_opt;
-                    if notify_toast
-                        && let Some(mb) = mb_opt
-                        && mb >= 2048
+                    if let Some(mb) = mb_opt
+                        && mb >= NVIDIA_RECOMMENDED_SHADER_HEAP_MB
                     {
-                        app.set_toast(
-                            ToastKind::Success,
-                            format!("NVIDIA Shader Heap verified at {mb} MB."),
-                            format!("تم تأكيد ذاكرة الشيدر لـ NVIDIA على {mb} MB."),
-                        );
+                        app.state.nv_heap_prompt_declined = false;
+                        clear_nvidia_heap_prompt_declined(&app.state.root);
+                        if notify_toast {
+                            app.set_toast(
+                                ToastKind::Success,
+                                format!("NVIDIA Shader Heap verified at {mb} MB."),
+                                format!("تم تأكيد ذاكرة الشيدر لـ NVIDIA على {mb} MB."),
+                            );
+                        }
                     }
                 })
             };
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_NV_HEAP_LAUNCH_READY => {
+            let verified_mb = if wparam.0 == 0 {
+                None
+            } else {
+                Some(wparam.0 as u32)
+            };
+            let applied = verified_mb.is_some_and(|mb| mb >= NVIDIA_RECOMMENDED_SHADER_HEAP_MB);
+            let next_op = unsafe {
+                with_app(hwnd, |app| {
+                    app.state.nv_heap_launch_pending = false;
+                    app.state.nv_heap_probe_done = true;
+                    app.state.nv_shader_heap_mb = verified_mb;
+                    if applied {
+                        app.state.nv_heap_prompt_declined = false;
+                        clear_nvidia_heap_prompt_declined(&app.state.root);
+                        app.set_toast(
+                            ToastKind::Success,
+                            format!(
+                                "NVIDIA Shader Heap set to {} MB — launching...",
+                                verified_mb.unwrap_or(NVIDIA_RECOMMENDED_SHADER_HEAP_MB)
+                            ),
+                            format!(
+                                "تم رفع ذاكرة الشيدر لـ NVIDIA إلى {} MB — جارٍ التشغيل...",
+                                verified_mb.unwrap_or(NVIDIA_RECOMMENDED_SHADER_HEAP_MB)
+                            ),
+                        );
+                    } else {
+                        app.state.nv_heap_prompt_declined = true;
+                        app.set_toast(
+                            ToastKind::Warning,
+                            "NVIDIA profile did not verify at 2048 MB — launching with safe fallback.",
+                            "لم يتم تأكيد 2048 MB بعد — جارٍ التشغيل مع الحماية التلقائية.",
+                        );
+                    }
+                    app.launch_game()
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            if let Some(op) = next_op
+                && !matches!(op, PostWindowOp::PromptNvidiaHeapAndLaunch)
+            {
+                unsafe { execute_post_op(hwnd, op) };
+            }
             LRESULT(0)
         }
         WM_APP_TDR_PROBED => {
@@ -8040,6 +8375,58 @@ mod tests {
         assert!(find_enabled(&st, ControlId::BtnUninstall), "BtnUninstall must re-enable once pruning finishes");
         assert!(find_enabled(&st, ControlId::BtnImportAmdnr), "BtnImportAmdnr must re-enable once pruning finishes");
         assert!(find_enabled(&st, ControlId::BtnCacheCap10));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_4_nv_heap_launch_pending_gates_play_heap_buttons_and_uninstall() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_nv_pending_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let mut st =
+            UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Play, false);
+        st.specs.gpu.vendor = GpuVendor::Nvidia;
+        st.health.has_engine = true;
+        st.health.has_agility_sdk = true;
+        st.health.has_fsr_runtime = true;
+        st.health.has_dlss_runtime = true;
+        st.health.has_dlss_complete = true;
+        st.health.game_dir_valid = true;
+        st.nv_shader_heap_mb = Some(512);
+        st.game_running = false;
+        st.cache_pruning = false;
+        st.nv_heap_launch_pending = false;
+
+        let find_enabled = |s: &UiState, id: ControlId| {
+            s.hit_boxes()
+                .into_iter()
+                .find(|b| b.id == id)
+                .map(|b| b.enabled)
+                .unwrap_or(false)
+        };
+
+        assert!(find_enabled(&st, ControlId::BtnPlay));
+        assert!(find_enabled(&st, ControlId::BtnFixNvidiaHeap));
+        assert!(find_enabled(&st, ControlId::BtnProfileSeriesX));
+        assert!(find_enabled(&st, ControlId::BtnProfileSeriesS));
+
+        st.nv_heap_launch_pending = true;
+        assert!(!find_enabled(&st, ControlId::BtnPlay), "BtnPlay must be disabled while nv_heap_launch_pending");
+        assert!(!find_enabled(&st, ControlId::BtnFixNvidiaHeap), "BtnFixNvidiaHeap must be disabled while pending");
+        assert!(!find_enabled(&st, ControlId::BtnProfileSeriesX));
+        assert!(!find_enabled(&st, ControlId::BtnProfileSeriesS));
+
+        st.active_tab = ActiveTab::Runtime;
+        assert!(!find_enabled(&st, ControlId::BtnNvidiaHeap2048), "BtnNvidiaHeap2048 must be disabled while pending");
+        assert!(!find_enabled(&st, ControlId::BtnUninstall), "BtnUninstall must be disabled while pending");
+
+        st.nv_heap_launch_pending = false;
+        assert!(find_enabled(&st, ControlId::BtnNvidiaHeap2048));
+        assert!(find_enabled(&st, ControlId::BtnUninstall));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -493,9 +493,9 @@ static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
-// draining a non-required background list yields at the very next chunk boundary
-// (1 chunk) so required work never waits behind multi-chunk future-frame lists.
-const WORKER_QUANTUM: usize = 1;
+// draining a non-required background list yields every 4 chunks to balance
+// preemption responsiveness against per-chunk lock/requeue churn.
+const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -573,12 +573,11 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
-///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
-///   only while translating a `required` recording for a blocked submission (or a
-///   recording a waiter is actively blocked on).
-/// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
+/// - `Normal` (default / `0` / `normal` / `off`): strictly `NORMAL` (0) at all
+///   times, preventing title-thread starvation hitches on `<= 12T` CPUs (#2486).
+/// - `Demand` (`demand` / `demand_above_normal` / `auto`): steady-state `NORMAL`
+///   with priority inheritance to `ABOVE_NORMAL` (+1) while translating a
+///   `required` recording for a blocked submission.
 /// - `AboveNormal` (`1` / `on` / `above` / `always`): permanently `ABOVE_NORMAL` (+1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
@@ -589,13 +588,10 @@ enum PriorityMode {
 
 impl PriorityMode {
     fn parse(asked: Option<&str>) -> Self {
-        match asked.map(str::trim) {
-            Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
-            Some(
-                "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE"
-                | "ABOVE_NORMAL" | "ALWAYS",
-            ) => Self::AboveNormal,
-            _ => Self::Demand,
+        match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("demand" | "demand_above_normal" | "auto") => Self::Demand,
+            Some("1" | "on" | "true" | "above" | "above_normal" | "always") => Self::AboveNormal,
+            _ => Self::Normal,
         }
     }
 
@@ -2617,18 +2613,19 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn translator_priority_preserves_the_existing_normal_overrides() {
-        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
-            assert_eq!(priority_for(asked), 1);
-            assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
+    fn translator_priority_defaults_to_normal_and_preserves_overrides() {
+        assert_eq!(WORKER_QUANTUM, 4);
+        for asked in [None, Some(""), Some("normal"), Some("NORMAL"), Some(" normal "), Some("0"), Some("off"), Some("OFF"), Some("unknown")] {
+            assert_eq!(priority_for(asked), 0, "{asked:?}");
+            assert_eq!(PriorityMode::parse(asked), PriorityMode::Normal, "{asked:?}");
         }
-        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
-            assert_eq!(priority_for(Some(asked)), 0);
-            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal);
+        for asked in ["demand", "DEMAND", "demand_above_normal", "auto", " AUTO "] {
+            assert_eq!(priority_for(Some(asked)), 1, "{asked:?}");
+            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Demand, "{asked:?}");
         }
         for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
-            assert_eq!(priority_for(Some(asked)), 1);
-            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
+            assert_eq!(priority_for(Some(asked)), 1, "{asked:?}");
+            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal, "{asked:?}");
         }
     }
 

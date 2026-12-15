@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ArabicVice VERSION 0.5.2 LANGUAGES CXX)
+project(ArabicVice VERSION 0.5.3 LANGUAGES CXX)
 
 # ArabicVice - Native GTA VI (1.0.2.1 / Build 1794606036) Arabic Localization Engine
 # Configure & Build (Release x64, static CRT /MT, zero external DLL dependencies):

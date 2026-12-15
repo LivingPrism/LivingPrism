@@ -1951,12 +1951,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if read.zeroed.is_empty() && read.copied.is_empty() {
                 list.note_title_barriers(&read.kept, &read.textures);
                 record(&list.list7, &read.kept, &read.textures);
-            } else {
-                // `zero_textures` records ClearRenderTargetView / CopyTextureRegion
-                // directly onto `list`; mark GPU work so `HostList::fold_barriers`
-                // never folds the raw title barriers into a prelude and drops them.
+            } else if zero_textures(list, read) {
+                // `zero_textures` actually recorded ClearRenderTargetView /
+                // CopyTextureRegion onto `list`; mark GPU work ONLY on lists
+                // that emitted zero-fill commands so barrier-only lists keep
+                // folding cleanly via `HostList::fold_barriers`.
                 list.noted_barrier();
-                zero_textures(list, read);
+            } else {
+                list.note_title_barriers(&read.kept, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -2152,6 +2154,7 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
         }
         let mut e = *t;
         if scratch.cleared.contains(&idx) {
+            wait_for_the_memory(&mut e);
             e.layout[1] = LAYOUT_RENDER_TARGET;
             e.access[1] = ACCESS_RENDER_TARGET;
             e.sync[1] = SYNC_RENDER_TARGET;
@@ -2207,24 +2210,42 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
 }
 
+/// Minimal GPU sync stages that can have written an alias-pool texture
+/// (render targets, depth/stencil targets, pixel/compute UAVs, copies, resolves,
+/// and UAV clears). Replaces blanket `SYNC_ALL` so ray-tracing, BVH builds,
+/// vertex shading, and indirect argument fetches are never globally stalled on
+/// 8–12 GB GPUs when zeroing an aliased pool-heap texture.
+const SYNC_ALIAS_WRITERS: u32 = SYNC_RENDER_TARGET
+    | SYNC_DEPTH_STENCIL
+    | SYNC_PIXEL_SHADING
+    | SYNC_COMPUTE_SHADING
+    | SYNC_COPY
+    | SYNC_RESOLVE
+    | SYNC_CLEAR_UAV;
+
 /// The barriers around the copies of zeros into the entries `copied`,
 /// recorded behind the title's own batch: out of the layout that batch
 /// leaves each texture in ([`chain_end`]) to where a copy writes it, and
-/// back, one pair per resource and range. The title's entry stands as it
-/// is, so its discard has made the texture's metadata valid before copies
-/// that each write a part of it ([`zero_boxes`]). The first waits for
-/// everything: what used the memory last may be any member of the pool.
-fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
-    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
+/// back, one pair per resource and range, plus the accepted source indices in
+/// `textures` whose initial discard needs [`wait_for_the_memory`].
+fn copied_batch_with_indices(
+    textures: &[Texture],
+    copied: &[usize],
+) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
+    let (mut there, mut back, mut accepted) = (Vec::<Texture>::new(), Vec::new(), Vec::new());
     for &i in copied {
         let Some(last) = chain_end(textures, i) else { continue };
         let t = textures[last];
         if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
             continue;
         }
+        accepted.push(i);
+        // No GPU work touched `t` between `first`'s discard and this transition
+        // into `COPY_DEST`, so `ACCESS_NO_ACCESS` avoids a spurious cache flush
+        // while `SYNC_ALIAS_WRITERS` orders the copy behind any prior alias writer.
         there.push(Texture {
-            sync: [SYNC_ALL, SYNC_COPY],
-            access: [t.access[1], ACCESS_COPY_DEST],
+            sync: [SYNC_ALIAS_WRITERS, SYNC_COPY],
+            access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST],
             layout: [t.layout[1], LAYOUT_COPY_DEST],
             flags: 0,
             ..t
@@ -2237,16 +2258,21 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             ..t
         });
     }
+    (there, back, accepted)
+}
+
+#[cfg(test)]
+fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
+    let (there, back, _) = copied_batch_with_indices(textures, copied);
     (there, back)
 }
 
-/// A picked entry that waits for nothing (the title waits for the memory's
-/// last use elsewhere, or not at all) waits for everything ahead of it:
-/// the zeros are a write the title does not know of, and must not run
-/// before the member that had the memory is done with it.
+/// A picked alias-pool entry that waits for nothing (the title waits for the
+/// memory's last use elsewhere, or not at all) waits for [`SYNC_ALIAS_WRITERS`]
+/// ahead of its zero-fill without globally flushing RTAS/vertex/indirect stages.
 fn wait_for_the_memory(entry: &mut Texture) {
     if entry.sync[0] == SYNC_NONE {
-        entry.sync[0] = SYNC_ALL;
+        entry.sync[0] = SYNC_ALIAS_WRITERS;
     }
 }
 
@@ -2289,14 +2315,25 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
 /// batch is recorded with nothing cleared and nothing restored, never a
 /// transition through RENDER_TARGET as though the clear had happened
 /// ([`zero_plan`]).
-fn zero_textures(list: &HostList, read: &mut Read) {
+/// Returns `true` if at least one `ClearRenderTargetView` or `CopyTextureRegion`
+/// command was actually recorded onto `list`; `false` when only the title's own
+/// barriers were emitted (allowing `HostList::fold_barriers` to remain active).
+fn zero_textures(list: &HostList, read: &mut Read) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     // One-time notices. Each flag is read before it is taken, so once set the
     // steady path only reads the flag — no shared cache-line write per call —
     // and the first event takes it, so each line is said exactly once.
     static SAID: AtomicBool = AtomicBool::new(false);
     static SKIPPED: AtomicBool = AtomicBool::new(false);
-    for &i in read.zeroed.iter().chain(&read.copied) {
+    // Plan copy-zero entries first so we only promote `sync[0]` on entries that
+    // are actually accepted for copy-zeroing (never mutating rejected entries).
+    let zeros_buf = if read.copied.is_empty() { None } else { zero_texels() };
+    let (there, back, accepted_copied) = if zeros_buf.is_some() {
+        copied_batch_with_indices(&read.textures, &read.copied)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    for &i in &accepted_copied {
         wait_for_the_memory(&mut read.textures[i]);
     }
     // The most one clear of the picked entries takes, from each one's
@@ -2306,7 +2343,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
     // The batches live in this thread's scratch across calls: no call
     // allocates for its clears, the largest a call has needed is kept
     // ([`BatchScratch`]). A call that copies zeros makes those two batches
-    // anew ([`copied_batch`]).
+    // anew ([`copied_batch_with_indices`]).
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let scratch = scratch.get_or_insert_with(BatchScratch::new);
@@ -2322,26 +2359,26 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
         record(&list.list7, &read.kept, first);
+        let mut did_work = false;
         for &i in &scratch.cleared {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
             let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
             clear_range(&list.list7, texture, t.sub);
+            did_work = true;
         }
         // (Behind the title's batch and the clears, whose textures are others.)
-        if !read.copied.is_empty()
-            && let Some(zeros) = zero_texels()
+        if let Some(zeros) = zeros_buf
+            && !there.is_empty()
         {
-            let (there, back) = copied_batch(&read.textures, &read.copied);
-            if !there.is_empty() {
-                record(&list.list7, &[], &there);
-                for t in &there {
-                    // SAFETY: as above.
-                    let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-                    copy_zeros(&list.list7, texture, t.sub, zeros);
-                }
-                scratch.then.extend(back);
+            record(&list.list7, &[], &there);
+            for t in &there {
+                // SAFETY: as above.
+                let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                copy_zeros(&list.list7, texture, t.sub, zeros);
+                did_work = true;
             }
+            scratch.then.extend(back);
         }
         if !scratch.then.is_empty() {
             record(&list.list7, &[], &scratch.then);
@@ -2357,7 +2394,8 @@ fn zero_textures(list: &HostList, read: &mut Read) {
                  console's discard leaves it (said once)"
             );
         }
-    });
+        did_work
+    })
 }
 
 // This thread's scratch for [`zeroed_batch`], kept across calls and grown
@@ -2406,6 +2444,36 @@ fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32;
         })
 }
 
+/// Computes block-aligned texel copy boxes `[dst_y, dst_z, footprint_height, depth]`
+/// from `GetCopyableFootprints`'s `(footprint_height, num_rows, depth, row_pitch)`.
+///
+/// For uncompressed formats `num_rows == footprint_height` (`block_h == 1`).
+/// For 4x4 block-compressed (BC1–BC7) formats `num_rows == footprint_height / 4`
+/// (`block_h == 4`), so partitioning in row space and scaling by `block_h`
+/// guarantees `dst_y` and `Footprint.Height` stay exact block multiples and
+/// total source bytes `rows * depth * row_pitch` never exceed [`ZERO_TEXELS`].
+fn copy_zero_boxes(
+    footprint_height: u32,
+    num_rows: u32,
+    depth: u32,
+    pitch: u32,
+) -> Vec<[u32; 4]> {
+    if num_rows == 0
+        || footprint_height == 0
+        || depth == 0
+        || pitch == 0
+        || u64::from(pitch) > ZERO_TEXELS
+        || footprint_height < num_rows
+        || !footprint_height.is_multiple_of(num_rows)
+    {
+        return Vec::new();
+    }
+    let block_h = footprint_height / num_rows;
+    zero_boxes(num_rows, depth, pitch)
+        .map(|[row_y, z, rows, slices]| [row_y * block_h, z, rows * block_h, slices])
+        .collect()
+}
+
 /// Copies zeros from `zeros` ([`zero_texels`]) into subresource range `sub`
 /// (a [`Texture::sub`]) of colour texture `texture`, in COPY_DEST.
 fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], zeros: &ID3D12Resource) {
@@ -2418,9 +2486,27 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
     let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
     for index in slice_range.flat_map(|slice| mip_range.clone().map(move |mip| mip + slice * mips)) {
         let mut whole = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut num_rows = 0u32;
         // SAFETY: a plain query of the device for one subresource.
-        unsafe { host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut whole), None, None, None) };
-        if whole.Footprint.RowPitch == 0 {
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &desc,
+                index,
+                1,
+                0,
+                Some(&mut whole),
+                Some(&mut num_rows),
+                None,
+                None,
+            );
+        }
+        let boxes = copy_zero_boxes(
+            whole.Footprint.Height,
+            num_rows,
+            whole.Footprint.Depth,
+            whole.Footprint.RowPitch,
+        );
+        if boxes.is_empty() {
             continue;
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -2429,7 +2515,7 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
         };
-        for [y, z, height, depth] in zero_boxes(whole.Footprint.Height, whole.Footprint.Depth, whole.Footprint.RowPitch) {
+        for [y, z, height, depth] in boxes {
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
                 pResource: unsafe { std::mem::transmute_copy(zeros) },
@@ -4233,22 +4319,67 @@ mod tests {
         let (there, back) = (there[0], back[0]);
         assert_eq!((there.resource as usize, back.resource as usize), (0x1000, 0x1000));
         assert_eq!((there.layout, back.layout), ([LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST], [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]));
-        assert_eq!((there.sync, back.sync), ([SYNC_ALL, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
-        assert_eq!((there.access[1], back.access), (ACCESS_COPY_DEST, [ACCESS_COPY_DEST, textures[4].access[1]]));
+        assert_eq!((there.sync, back.sync), ([SYNC_ALIAS_WRITERS, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
+        assert_eq!((there.access, back.access), ([ACCESS_NO_ACCESS, ACCESS_COPY_DEST], [ACCESS_COPY_DEST, textures[4].access[1]]));
         assert_eq!((there.flags, back.flags), (0, 0), "the zeros are not discarded");
     }
 
-    /// Zeros wait for the memory's last use where the title's entry waits
-    /// for nothing; a wait the title states stays as it is.
+    /// Zeros wait for alias-pool writer stages (not `SYNC_ALL`) where the title's
+    /// entry waits for nothing; a wait the title states stays as it is.
     #[test]
     fn zeros_wait_for_what_used_the_memory_before() {
         let mut entry = tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1);
-        for (stated, waits) in [(SYNC_NONE, SYNC_ALL), (SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING)] {
+        for (stated, waits) in [(SYNC_NONE, SYNC_ALIAS_WRITERS), (SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING)] {
             entry.sync = [stated, SYNC_COMPUTE_SHADING];
             entry.access[0] = ACCESS_NO_ACCESS;
             wait_for_the_memory(&mut entry);
             assert_eq!((entry.sync, entry.access[0]), ([waits, SYNC_COMPUTE_SHADING], ACCESS_NO_ACCESS));
         }
+        // Rejected entries inside `zeroed_batch` must NEVER get `sync[0]` promoted.
+        let mut overlapping = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        overlapping[0].sync = [SYNC_NONE, SYNC_PIXEL_SHADING];
+        let (first, then, cleared) = batch(&overlapping, &[0]);
+        assert!(cleared.is_empty() && then.is_empty());
+        assert_eq!(first[0].sync[0], SYNC_NONE, "rejected entry must keep its original SYNC_NONE");
+    }
+
+    /// `copy_zero_boxes` uses `num_rows` from `GetCopyableFootprints` so BCn
+    /// block-compressed textures stay 4-texel block-aligned and never read past `ZERO_TEXELS`.
+    #[test]
+    fn copy_zero_boxes_aligns_bcn_block_rows_and_bounds_buffer_reads() {
+        // 4096x4096 BC7: Footprint.Height = 4096, num_rows = 1024 (4x4 blocks), pitch = 16384.
+        let bc7_4k = copy_zero_boxes(4096, 1024, 1, 16384);
+        assert_eq!(bc7_4k, vec![[0, 0, 2048, 1], [2048, 0, 2048, 1]]);
+        for [y, _, h, d] in &bc7_4k {
+            assert_eq!(y % 4, 0);
+            assert_eq!(h % 4, 0);
+            assert!(u64::from(*h / 4) * u64::from(*d) * 16384 <= ZERO_TEXELS);
+        }
+
+        // Odd-pitch BC7 3000x3000: num_rows = 750, pitch = 12032 -> must split on 4-texel boundary!
+        let bc7_odd = copy_zero_boxes(3000, 750, 1, 12032);
+        assert_eq!(bc7_odd.len(), 2);
+        assert_eq!(bc7_odd[0][0], 0);
+        assert_eq!(bc7_odd[0][2] % 4, 0);
+        assert_eq!(bc7_odd[1][0], bc7_odd[0][2]);
+        assert_eq!(bc7_odd[0][2] + bc7_odd[1][2], 3000);
+        for [_, _, h, d] in &bc7_odd {
+            assert!(u64::from(*h / 4) * u64::from(*d) * 12032 <= ZERO_TEXELS);
+        }
+
+        // Tiny 2x2 BC7 mip: GetCopyableFootprints rounds Footprint.Height to 4, num_rows = 1.
+        assert_eq!(copy_zero_boxes(4, 1, 1, 256), vec![[0, 0, 4, 1]]);
+
+        // Uncompressed 1920x1080 RGBA8: Footprint.Height = num_rows = 1080, pitch = 7680.
+        assert_eq!(copy_zero_boxes(1080, 1080, 1, 7680), vec![[0, 0, 1080, 1]]);
+
+        // Invalid / oversized pitch safely yields empty instead of reading out of bounds.
+        assert!(copy_zero_boxes(4096, 0, 1, 256).is_empty());
+        assert!(copy_zero_boxes(4096, 1024, 1, (ZERO_TEXELS as u32) + 256).is_empty());
+        assert!(copy_zero_boxes(100, 30, 1, 256).is_empty());
     }
 
     /// The boxes of a subresource cover each row of each slice once, none

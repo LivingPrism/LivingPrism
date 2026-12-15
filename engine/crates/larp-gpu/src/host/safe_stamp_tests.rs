@@ -451,6 +451,7 @@ mod mock_host {
                 ],
                 submitted: Mutex::new([0; 2]),
                 graphics_turn: GraphicsTurn::default(),
+                present_turn: Mutex::new(()),
                 signalled: [const { AtomicU64::new(0) }; 2],
                 waited: Mutex::new([0; 2]),
                 ordered: [const { AtomicU64::new(0) }; 2],

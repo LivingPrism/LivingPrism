@@ -1685,46 +1685,64 @@ bool TextPack::formatSubtitleMatch(std::string_view rawSubtitle, char* dst, size
     if (!finalized_ || !dst || dstCap < 2 || rawSubtitle.empty()) return false;
 
     // 1. Direct exact subtitle hit (copied strictly under lock when encrypted!).
+    //    If exact hash misses, retry trimView(rawSubtitle): GTA VI's SpeechParse2/3 splits around
+    //    ~sl:...~ / ~rp~ verbatim without trimming chunk edges (e.g., "True. "), whereas
+    //    addSubtitle() and export_full_subtitles.py always trim keys before fnv1a64().
     size_t directLen = 0u;
     if (copySubtitleByHash(fnv1a64(rawSubtitle), dst, dstCap, directLen)) {
+        return directLen > 0u;
+    }
+    const std::string_view trimmedRaw = trimView(rawSubtitle);
+    if (trimmedRaw.empty()) return false;
+    if (trimmedRaw.size() != rawSubtitle.size() &&
+        copySubtitleByHash(fnv1a64(trimmedRaw), dst, dstCap, directLen)) {
         return directLen > 0u;
     }
 
     // 2. Speaker-prefixed dialogue line: "~HC_0x...~Speaker:~s~ Line" (or ":~S~")
     //    Limits aligned with reorderAlreadyArabicSpeakerLine: closeTag <= 48, speaker <= 128 bytes.
-    if (rawSubtitle[0] == '~') {
-        const size_t closeTag = rawSubtitle.find('~', 1);
+    const std::string_view speakerView = (rawSubtitle[0] == '~') ? rawSubtitle : trimmedRaw;
+    if (speakerView[0] == '~') {
+        const size_t closeTag = speakerView.find('~', 1);
         if (closeTag != std::string_view::npos && closeTag >= 2u && closeTag <= 48u) {
             const size_t spkStart = closeTag + 1u;
-            const size_t spkMaxEnd = (std::min)(rawSubtitle.size(), spkStart + 132u);  // up to 128B speaker + 4B ":~s~"
+            const size_t spkMaxEnd = (std::min)(speakerView.size(), spkStart + 132u);  // up to 128B speaker + 4B ":~s~"
             size_t colon = std::string_view::npos;
             for (size_t k = spkStart; k + 4u <= spkMaxEnd; ++k) {
-                if (rawSubtitle[k] == '\n' || rawSubtitle[k] == '\r') break;
-                if (rawSubtitle[k] == '~' && k + 2u < rawSubtitle.size() &&
-                    (rawSubtitle[k + 1u] == 'n' || rawSubtitle[k + 1u] == 'N') && rawSubtitle[k + 2u] == '~') {
+                if (speakerView[k] == '\n' || speakerView[k] == '\r') break;
+                if (speakerView[k] == '~' && k + 2u < speakerView.size() &&
+                    (speakerView[k + 1u] == 'n' || speakerView[k + 1u] == 'N') && speakerView[k + 2u] == '~') {
                     break;
                 }
-                if (rawSubtitle[k] == ':' && rawSubtitle[k + 1u] == '~' &&
-                    (rawSubtitle[k + 2u] == 's' || rawSubtitle[k + 2u] == 'S') && rawSubtitle[k + 3u] == '~') {
+                if (speakerView[k] == ':' && speakerView[k + 1u] == '~' &&
+                    (speakerView[k + 2u] == 's' || speakerView[k + 2u] == 'S') && speakerView[k + 3u] == '~') {
                     colon = k;
                     break;
                 }
             }
             if (colon != std::string_view::npos && colon > spkStart && (colon - spkStart) <= 128u) {
                 size_t linePos = colon + 4u;
-                if (linePos < rawSubtitle.size() && rawSubtitle[linePos] == ' ') ++linePos;
-                const std::string_view linePart = rawSubtitle.substr(linePos);
+                if (linePos < speakerView.size() && speakerView[linePos] == ' ') ++linePos;
+                const std::string_view linePart = speakerView.substr(linePos);
                 if (linePart.empty()) return false;
 
                 // Copy subtitle body & optional Arabic speaker strictly under SRWLOCK, then wipe stack buffers!
+                // If exact linePart misses, retry trimView(linePart) to match whitespace-padded speech chunks.
                 char bodyBuf[2048]{};
                 size_t bodyLen = 0u;
-                if (!copySubtitleByHash(fnv1a64(linePart), bodyBuf, sizeof(bodyBuf), bodyLen)) {
+                bool matchedBody = copySubtitleByHash(fnv1a64(linePart), bodyBuf, sizeof(bodyBuf), bodyLen);
+                if (!matchedBody) {
+                    const std::string_view trimmedLine = trimView(linePart);
+                    if (!trimmedLine.empty() && trimmedLine.size() != linePart.size()) {
+                        matchedBody = copySubtitleByHash(fnv1a64(trimmedLine), bodyBuf, sizeof(bodyBuf), bodyLen);
+                    }
+                }
+                if (!matchedBody) {
                     return false;
                 }
 
-                const std::string_view colorTag = rawSubtitle.substr(0, closeTag + 1u);
-                const std::string_view speakerEng = trimView(rawSubtitle.substr(spkStart, colon - spkStart));
+                const std::string_view colorTag = speakerView.substr(0, closeTag + 1u);
+                const std::string_view speakerEng = trimView(speakerView.substr(spkStart, colon - spkStart));
                 char spkBuf[256]{};
                 size_t spkLen = 0u;
                 const bool hasSpeakerAr = copyLabelText(joaatLower(speakerEng), spkBuf, sizeof(spkBuf), spkLen);
