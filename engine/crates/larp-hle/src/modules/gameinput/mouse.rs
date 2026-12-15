@@ -5051,11 +5051,15 @@ mod tests {
         raw_dx: i32,
         raw_dy: i32,
         wheel_accum: i32,
+        // Serializes `MENU_OPEN` mutations against `settings::*` tests;
+        // dropped after `Drop::drop` restores `menu_open`.
+        _settings_globals: std::sync::MutexGuard<'static, ()>,
     }
 
     #[cfg(windows)]
     impl CaptureStateReset {
         fn save_and_reset(install_presenter: bool) -> Self {
+            let _settings_globals = crate::settings::test_globals();
             let _ = mnk_enabled();
             let prev_presenter_handler = if install_presenter {
                 larp_gpu::on_presenter_message(Some(handle_window_message))
@@ -5079,6 +5083,7 @@ mod tests {
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                _settings_globals,
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
