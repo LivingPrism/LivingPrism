@@ -15,14 +15,15 @@ use living_prism::cache_prune::{
     is_prunable_cache_file, prune_shader_cache_if_needed, prune_shader_cache_to_bytes,
 };
 use living_prism::config::{
-    AddonState, ConfigError, MANIFEST_RESTORED, PS1_BLOCK_END, PS1_BLOCK_START, WorkspaceMode,
-    WorkspacePaths, count_cached_warm_pipelines, cycle_arabic_vice_font, inspect_addons,
-    inspect_arabic_pack, inspect_engine_tweaks, inspect_health, is_valid_upscaler_sharpening,
-    list_backups, normalize_prewarm_mode, parse_play_log_text, patch_ini_text, patch_user_ps1,
-    read_config_text_or_empty_if_missing, read_game_dir, read_ini_value, read_ps1_env_value,
-    rollback_latest, sanitize_upscaler_sharpening, set_prewarm_mode, set_shader_cache_cap,
-    sync_arabic_vice_subtitles, toggle_arabic_vice, toggle_custom_loading_screen,
-    toggle_living_vice, validate_game_dir, write_game_dir,
+    AddonState, ConfigError, MANIFEST_RESTORED, PS1_BLOCK_END, PS1_BLOCK_START,
+    PS1_MIGRATION_STAMP_V100, WorkspaceMode, WorkspacePaths, backfill_missing_sync_interval,
+    count_cached_warm_pipelines, cycle_arabic_vice_font, inspect_addons, inspect_arabic_pack,
+    inspect_engine_tweaks, inspect_health, is_valid_upscaler_sharpening, list_backups,
+    migrate_legacy_managed_settings, normalize_prewarm_mode, parse_play_log_text, patch_ini_text,
+    patch_user_ps1, read_config_text_or_empty_if_missing, read_game_dir, read_ini_value,
+    read_ps1_env_value, rollback_latest, sanitize_upscaler_sharpening, set_prewarm_mode,
+    set_shader_cache_cap, sync_arabic_vice_subtitles, toggle_arabic_vice,
+    toggle_custom_loading_screen, toggle_living_vice, validate_game_dir, write_game_dir,
 };
 use living_prism::diagnostics::{
     MutexAcquireOutcome, NamedMutexGuard, TdrProtectionState, TdrStatus,
@@ -48,10 +49,12 @@ use living_prism::runner::{
     NVIDIA_RECOMMENDED_SHADER_HEAP_MB, NvidiaHeapPrelaunchAction, Ps1EnvOp,
     apply_nvidia_shader_heap_2048, build_direct_larp_launch_plan,
     build_direct_larp_launch_plan_with_context, build_direct_larp_launch_plan_with_lang,
-    clear_nvidia_heap_prompt_declined, decide_nvidia_heap_prelaunch, finalize_game_logs,
-    is_nvidia_heap_prompt_declined, mark_nvidia_heap_prompt_declined, parse_nvidia_shader_heap_mb,
-    parse_options_ini, parse_user_ps1_larp_env, parse_user_ps1_larp_ops,
-    probe_nvidia_shader_heap_mb, should_inject_nvidia_resident_cap,
+    build_nvidia_profile_install_args, clear_nvidia_heap_prompt_declined,
+    decide_nvidia_heap_prelaunch, finalize_game_logs, format_nvidia_profile_install_params,
+    is_nvidia_heap_prompt_declined, mark_nvidia_heap_prompt_declined,
+    nvidia_resident_cap_fallback_mb, parse_nvidia_shader_heap_mb, parse_options_ini,
+    parse_user_ps1_larp_env, parse_user_ps1_larp_ops, probe_nvidia_shader_heap_mb,
+    should_inject_nvidia_resident_cap,
 };
 use living_prism::runtime_dl::{
     AGILITY_SDK_URL, AGILITY_SDK_ZIP_ENTRY, DLSS_RUNTIME_FILES, FSR_RUNTIME_FILES,
@@ -4335,7 +4338,7 @@ fn v231_nvidia_tiers_rtx_3060_12g_rtx_2060_6g_rtx_4060_rtx_5070_ti_and_gtx_10() 
     assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "reflection_quality"), Some("low"));
     assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "bvh_quality"), Some("medium"));
     assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "water_quality"), Some("medium"));
-    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "vrs_enabled"), None);
+    assert_eq!(find_ini(&r5070ti_bal.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"));
     assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_HOST_FLOAT"), None);
     assert_eq!(find_ps1(&r5070ti_bal.user_ps1_vars, "LARP_CVV"), Some("1"));
@@ -5327,13 +5330,14 @@ fn v240_l6_nvidia_512mb_heap_fallback_and_v240_all_tabs_wic_snapshots() {
     fs::write(gd.join("game_scarlett_master.exe"), "MZ").unwrap();
     write_game_dir(root, &gd).unwrap();
 
-    let get_res_cap = |vendor: GpuVendor, heap: Option<u32>| -> Option<String> {
+    let get_res_cap = |vendor: GpuVendor, heap: Option<u32>, vram_mb: u64| -> Option<String> {
         let plan = build_direct_larp_launch_plan_with_context(
             root,
             ConsoleProfile::SeriesX,
             LaunchContext {
                 launcher_is_ar: false,
                 gpu_vendor: vendor,
+                gpu_vram_mb: vram_mb,
                 nv_shader_heap_mb: heap,
             },
         )
@@ -5344,17 +5348,20 @@ fn v240_l6_nvidia_512mb_heap_fallback_and_v240_all_tabs_wic_snapshots() {
             .map(|(_, v)| v)
     };
 
-    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(512)).as_deref(), Some("250"));
-    assert_eq!(get_res_cap(GpuVendor::Nvidia, None).as_deref(), Some("250"));
-    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(1024)), None);
-    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(2048)), None);
-    assert_eq!(get_res_cap(GpuVendor::Amd, None), None);
-    assert_eq!(get_res_cap(GpuVendor::Amd, Some(512)), None);
-    assert_eq!(get_res_cap(GpuVendor::Intel, None), None);
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(512), 8_192).as_deref(), Some("250"));
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, None, 8_192).as_deref(), Some("250"));
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(512), 16_384).as_deref(), Some("400"));
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, None, 12_288).as_deref(), Some("400"));
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(1024), 16_384), None);
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(2048), 16_384), None);
+    assert_eq!(get_res_cap(GpuVendor::Amd, None, 16_384), None);
+    assert_eq!(get_res_cap(GpuVendor::Amd, Some(512), 8_192), None);
+    assert_eq!(get_res_cap(GpuVendor::Intel, None, 8_192), None);
 
     // Explicit user.ps1 override still takes precedence.
-    sb.write("user.ps1", "$env:LARP_MAX_RESIDENT_MB = '400'\r\n");
-    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(512)).as_deref(), Some("400"));
+    sb.write("user.ps1", "$env:LARP_MAX_RESIDENT_MB = '320'\r\n");
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(512), 8_192).as_deref(), Some("320"));
+    assert_eq!(get_res_cap(GpuVendor::Nvidia, Some(512), 16_384).as_deref(), Some("320"));
 
     // 3. Headless WIC offscreen PNG snapshots across ALL 4 tabs in both EN & AR.
     let snap_root = sb.path().join("SnapWs");
@@ -5864,7 +5871,7 @@ fn beta6_nvidia_rtx40_rtx50_balanced_parity_preset_k_sync_interval_and_no_forced
             assert_eq!(find_ini(&bal.settings_ini, "untested", "lighting_quality"), Some("medium"), "{gpu_name} Balanced lighting=medium");
             assert_eq!(find_ini(&bal.settings_ini, "untested", "bvh_quality"), Some("medium"), "{gpu_name} Balanced bvh=medium");
             assert_eq!(find_ini(&bal.settings_ini, "untested", "water_quality"), Some("medium"), "{gpu_name} Balanced water=medium");
-            assert_eq!(find_ini(&bal.settings_ini, "untested", "vrs_enabled"), None, "{gpu_name} Balanced must not force vrs_enabled=off");
+            assert_eq!(find_ini(&bal.settings_ini, "untested", "vrs_enabled"), Some("off"), "{gpu_name} Balanced must emit vrs_enabled=off");
 
             // Hard invariant: never pair frame_rate=60 with active frame_generation
             let fps = find_ini(&bal.settings_ini, "picture", "frame_rate").unwrap();
@@ -5878,7 +5885,7 @@ fn beta6_nvidia_rtx40_rtx50_balanced_parity_preset_k_sync_interval_and_no_forced
             assert_eq!(find_ini(&perf.settings_ini, "untested", "reflection_quality"), Some("low"));
             assert_eq!(find_ini(&perf.settings_ini, "untested", "bvh_quality"), Some("medium"));
             assert_eq!(find_ini(&perf.settings_ini, "untested", "water_quality"), Some("medium"));
-            assert_eq!(find_ini(&perf.settings_ini, "untested", "vrs_enabled"), None);
+            assert_eq!(find_ini(&perf.settings_ini, "untested", "vrs_enabled"), Some("off"));
 
             let ultra = recommend(&specs, Preset::UltraRr, &absent);
             assert_eq!(find_ps1(&ultra.user_ps1_vars, "LARP_DLSS_PRESET"), Some("K"), "{gpu_name} UltraRr Preset K");
@@ -6167,19 +6174,36 @@ fn beta6_nv_profile_prelaunch_auto_probe_decline_persistence_and_fallback() {
         }
     );
 
-    // Launch plan injects LARP_MAX_RESIDENT_MB=250 fallback when declined on NVIDIA default heap.
+    // Launch plan injects LARP_MAX_RESIDENT_MB=400 fallback on >=12 GB NVIDIA (RTX 5070 Ti 16 GB)
+    // and 250 on <=8 GB NVIDIA when declined on NVIDIA default heap.
     let plan_declined = build_direct_larp_launch_plan_with_context(
         root,
         ConsoleProfile::SeriesX,
         LaunchContext {
             launcher_is_ar: false,
             gpu_vendor: GpuVendor::Nvidia,
+            gpu_vram_mb: ui.specs.gpu.vram_mb,
             nv_shader_heap_mb: ui.nv_shader_heap_mb,
         },
     )
     .expect("build launch plan with declined NVIDIA heap");
     assert_eq!(
         find_ps1(&plan_declined.env, "LARP_MAX_RESIDENT_MB"),
+        Some("400")
+    );
+    let plan_declined_8g = build_direct_larp_launch_plan_with_context(
+        root,
+        ConsoleProfile::SeriesS,
+        LaunchContext {
+            launcher_is_ar: false,
+            gpu_vendor: GpuVendor::Nvidia,
+            gpu_vram_mb: 8_192,
+            nv_shader_heap_mb: ui.nv_shader_heap_mb,
+        },
+    )
+    .expect("build launch plan with declined 8 GB NVIDIA heap");
+    assert_eq!(
+        find_ps1(&plan_declined_8g.env, "LARP_MAX_RESIDENT_MB"),
         Some("250")
     );
 
@@ -6198,6 +6222,7 @@ fn beta6_nv_profile_prelaunch_auto_probe_decline_persistence_and_fallback() {
         LaunchContext {
             launcher_is_ar: false,
             gpu_vendor: GpuVendor::Nvidia,
+            gpu_vram_mb: ui.specs.gpu.vram_mb,
             nv_shader_heap_mb: ui.nv_shader_heap_mb,
         },
     )
@@ -6296,4 +6321,628 @@ fn beta6_p2_5_fg_60fps_cap_guard_blocks_forward_backward_stepping_and_save() {
     let ini_off = fs::read_to_string(sb_off.path().join(r"data\7952987A\settings.ini")).unwrap();
     assert_eq!(read_ini_value(&ini_off, "picture", "frame_generation").as_deref(), Some("off"));
     assert_eq!(read_ini_value(&ini_off, "picture", "frame_rate").as_deref(), Some("60"));
+}
+
+#[test]
+fn beta8_p2_3_amd_radeon_780m_16gb_carveout_uses_128mb_kept_mips() {
+    let absent = amdnr_absent_status();
+    let specs_780m_16gb = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x15BF,
+        gpu_name: "AMD Radeon 780M Graphics",
+        vram_mb: 16_384,
+        ram_total_mb: 32_768,
+        hz: 120,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    assert_eq!(specs_780m_16gb.gpu.arch, GpuArch::Rdna3);
+    assert!(
+        specs_780m_16gb.gpu.is_amd_uma_apu(),
+        "Radeon 780M (0x15BF) must be classified as AMD UMA APU"
+    );
+    for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+        let rec = recommend(&specs_780m_16gb, preset, &absent);
+        assert_eq!(
+            find_ps1(&rec.user_ps1_vars, "LARP_KEPT_MIPS_MB"),
+            Some("128"),
+            "16 GiB UMA carveout Radeon 780M ({preset:?}) must cap LARP_KEPT_MIPS_MB to 128 MiB"
+        );
+    }
+}
+
+#[test]
+fn beta8_backfill_missing_sync_interval_upgrades_losslessly_and_respects_user_choice() {
+    // 1. Fresh install with no settings.ini -> returns Ok(false) and NEVER creates settings.ini.
+    let sb_empty = TestSandbox::new("beta8_sync_interval_missing");
+    assert!(!backfill_missing_sync_interval(sb_empty.path()).unwrap());
+    assert!(!sb_empty.path().join(r"data\7952987A\settings.ini").exists());
+    assert!(!sb_empty.path().join("settings.ini").exists());
+
+    // 2. Upgrading pre-beta.6 settings.ini (BOM + CRLF + comments, no sync_interval) ->
+    //    inserts `sync_interval = 1` under [picture] losslessly and is strictly idempotent.
+    let sb_upgrade = TestSandbox::new("beta8_sync_interval_upgrade");
+    let pre_beta6 = "\u{FEFF}; Pre-beta.6 user config\r\n\
+        [picture]\r\n\
+        resolution = 2560x1440 ; keep inline comment\r\n\
+        frame_rate = 120\r\n\
+        ; sync_interval = 2\r\n\
+        upscaler = dlss\r\n\
+        \r\n\
+        [untested]\r\n\
+        vrs_enabled = off\r\n";
+    let ini_path = sb_upgrade.write(r"data\7952987A\settings.ini", pre_beta6);
+
+    assert!(backfill_missing_sync_interval(sb_upgrade.path()).unwrap());
+    let after = fs::read_to_string(&ini_path).unwrap();
+    assert!(after.starts_with('\u{FEFF}'), "UTF-8 BOM preserved");
+    assert!(after.contains("; Pre-beta.6 user config\r\n"), "top comment preserved");
+    assert!(
+        after.contains("resolution = 2560x1440 ; keep inline comment\r\n"),
+        "existing keys & inline comments preserved"
+    );
+    assert!(after.contains("; sync_interval = 2\r\n"), "commented line preserved");
+    assert_eq!(read_ini_value(&after, "picture", "sync_interval").as_deref(), Some("1"));
+    assert_eq!(read_ini_value(&after, "untested", "vrs_enabled").as_deref(), Some("off"));
+    assert!(list_backups(sb_upgrade.path()).is_empty(), "silent backfill must not pollute rollback stack");
+
+    // Second call is a zero-write no-op.
+    assert!(!backfill_missing_sync_interval(sb_upgrade.path()).unwrap());
+    assert_eq!(fs::read_to_string(&ini_path).unwrap(), after);
+
+    // 3. Explicit `0` (VSync OFF) and `1` are strictly preserved, while Xbox's half-refresh
+    //    lock values (`default` and `2`, case-insensitive) are losslessly normalized to `1`.
+    for (idx, line) in [
+        "sync_interval = 0",
+        "sync_interval = 1",
+        "SYNC_INTERVAL = 0 ; user VSync OFF",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sb_user = TestSandbox::new(&format!("beta8_sync_interval_keep_{idx}"));
+        let raw = format!("[picture]\r\nframe_rate = 120\r\n{line}\r\n");
+        let p = sb_user.write(r"data\7952987A\settings.ini", &raw);
+        assert!(
+            !backfill_missing_sync_interval(sb_user.path()).unwrap(),
+            "explicit `{line}` must never be overwritten"
+        );
+        assert_eq!(fs::read_to_string(&p).unwrap(), raw);
+    }
+    for (idx, line) in [
+        "sync_interval = 2",
+        "sync_interval = default",
+        "SYNC_INTERVAL = DEFAULT ; legacy Xbox default",
+        "SYNC_INTERVAL = 2 ; half-refresh lock",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sb_norm = TestSandbox::new(&format!("beta8_sync_interval_norm_{idx}"));
+        let raw = format!("\u{FEFF}[picture]\r\nframe_rate = 120\r\n{line}\r\n");
+        let p = sb_norm.write(r"data\7952987A\settings.ini", &raw);
+        assert!(
+            backfill_missing_sync_interval(sb_norm.path()).unwrap(),
+            "`{line}` must be normalized to sync_interval = 1"
+        );
+        let after_norm = fs::read_to_string(&p).unwrap();
+        assert!(after_norm.starts_with('\u{FEFF}'), "BOM preserved");
+        assert_eq!(
+            read_ini_value(&after_norm, "picture", "sync_interval").as_deref(),
+            Some("1")
+        );
+        if let Some((_, comment)) = line.split_once(';') {
+            assert!(
+                after_norm.contains(&format!(";{comment}")),
+                "inline comment must be preserved during normalization"
+            );
+        }
+        // Strictly idempotent on second call.
+        assert!(!backfill_missing_sync_interval(sb_norm.path()).unwrap());
+    }
+
+    // 4. Legacy root `<root>\settings.ini` without [picture] section also backfills cleanly.
+    let sb_legacy = TestSandbox::new("beta8_sync_interval_legacy_root");
+    let legacy_raw = "[untested]\r\nvrs_enabled = off\r\n";
+    let legacy_path = sb_legacy.write("settings.ini", legacy_raw);
+    assert!(backfill_missing_sync_interval(sb_legacy.path()).unwrap());
+    let legacy_after = fs::read_to_string(&legacy_path).unwrap();
+    assert_eq!(read_ini_value(&legacy_after, "picture", "sync_interval").as_deref(), Some("1"));
+    assert_eq!(read_ini_value(&legacy_after, "untested", "vrs_enabled").as_deref(), Some("off"));
+
+    // 5. Invalid non-UTF-8 bytes fail closed with InvalidEncoding and leave file untouched.
+    let sb_bad = TestSandbox::new("beta8_sync_interval_bad_utf8");
+    let raw_bad: Vec<u8> = b"[picture]\r\nframe_rate = 120 ; bad\xFF\xFEbytes\r\n".to_vec();
+    let bad_path = sb_bad.write_bytes(r"data\7952987A\settings.ini", &raw_bad);
+    let err = backfill_missing_sync_interval(sb_bad.path())
+        .expect_err("corrupt non-UTF-8 settings.ini must fail closed");
+    assert!(matches!(err, ConfigError::InvalidEncoding { .. }));
+    assert_eq!(fs::read(&bad_path).unwrap(), raw_bad);
+
+    // 6. Reparse-point / junction `data` folder fails closed with ConfigError::UnsafePath.
+    let sb_j = TestSandbox::new("beta8_sync_interval_junction");
+    let ext = TestSandbox::new("beta8_sync_interval_ext");
+    let ext_ini = ext.write(r"7952987A\settings.ini", "[picture]\r\nframe_rate = 120\r\n");
+    let junction = sb_j.path().join("data");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(ext.path())
+        .status()
+        .expect("run mklink /J");
+    assert!(status.success(), "mklink /J should succeed in temp sandbox");
+    let j_err = backfill_missing_sync_interval(sb_j.path())
+        .expect_err("junction data folder must fail closed");
+    assert!(matches!(j_err, ConfigError::UnsafePath(_)));
+    assert_eq!(
+        fs::read_to_string(&ext_ini).unwrap(),
+        "[picture]\r\nframe_rate = 120\r\n",
+        "external file behind junction must remain untouched"
+    );
+    let _ = fs::remove_dir(&junction);
+}
+
+// ============================================================================
+// 28. LivingPrism v1.0.0 — Upgrade Cleanup, NVIDIA/AMD Parity & Safety Suite
+// ============================================================================
+
+#[test]
+fn v100_patch_user_ps1_strips_retired_and_omitted_recommender_keys_inside_managed_block_only() {
+    // 1. User lines OUTSIDE the managed block (even retired or AMD/NVIDIA keys) are NEVER deleted,
+    //    while retired keys (`LARP_HOST_FLOAT`, `LARP_TRUE_ASYNC_COMPUTE`, `LARP_UI_THEME`,
+    //    `LARP_DARK_TITLE`) AND omitted recommender keys (`LARP_ALIAS_SHARE`, `LARP_PACK_COPIES`,
+    //    `LARP_MFG_UNLOCKER`) inside the managed block are stripped cleanly on preset upgrade.
+    let old_ps1 = format!(
+        "# User manual overrides outside managed block\r\n\
+         $env:LARP_HOST_FLOAT = '1' # keep outside\r\n\
+         $env:LARP_TRUE_ASYNC_COMPUTE = '1' # keep outside\r\n\
+         $env:LARP_ALIAS_SHARE = '1' # keep outside\r\n\
+         $env:MY_USER_CUSTOM = 'forever'\r\n\
+         \r\n\
+         {PS1_BLOCK_START}\r\n\
+         $env:LARP_PACK_COPIES = '1'\r\n\
+         $env:LARP_ALIAS_SHARE = '1'\r\n\
+         $env:LARP_MFG_UNLOCKER = '0'\r\n\
+         $env:LARP_HOST_FLOAT = '1'\r\n\
+         $env:LARP_TRUE_ASYNC_COMPUTE = '1'\r\n\
+         $env:LARP_UI_THEME = '0'\r\n\
+         $env:LARP_DARK_TITLE = '0'\r\n\
+         $env:LARP_CUSTOM_LOADING = '0'\r\n\
+         $env:LARP_PREWARM_MODE = 'full'\r\n\
+         $env:LP_SHADER_CACHE_CAP_GB = '15'\r\n\
+         $env:LARP_AUTO_FPS = '0'\r\n\
+         $env:LARP_KEPT_MIPS_MB = '128'\r\n\
+         {PS1_BLOCK_END}\r\n"
+    );
+
+    // Upgrade preset (e.g. 8 GB -> 16 GB or AMD -> NVIDIA) intentionally omitting
+    // LARP_PACK_COPIES / LARP_ALIAS_SHARE / LARP_MFG_UNLOCKER.
+    let new_preset = [
+        ("LARP_AUTO_FPS", "0"),
+        ("LARP_KEPT_MIPS_MB", "256"),
+        ("LARP_DLSS_PRESET", "K"),
+        ("LARP_CVV", "1"),
+    ];
+    let patched = patch_user_ps1(&old_ps1, &new_preset);
+
+    // Everything outside the managed block stays 100% intact.
+    let (outside, managed) = patched
+        .split_once(PS1_BLOCK_START)
+        .expect("managed block start present");
+    assert!(outside.contains("$env:LARP_HOST_FLOAT = '1' # keep outside"));
+    assert!(outside.contains("$env:LARP_TRUE_ASYNC_COMPUTE = '1' # keep outside"));
+    assert!(outside.contains("$env:LARP_ALIAS_SHARE = '1' # keep outside"));
+    assert!(outside.contains("$env:MY_USER_CUSTOM = 'forever'"));
+
+    // Inside the managed block: retired + omitted recommender keys are GONE.
+    assert!(managed.contains(PS1_MIGRATION_STAMP_V100));
+    assert!(!managed.contains("LARP_HOST_FLOAT"));
+    assert!(!managed.contains("LARP_TRUE_ASYNC_COMPUTE"));
+    assert!(!managed.contains("LARP_UI_THEME"));
+    assert!(!managed.contains("LARP_DARK_TITLE"));
+    assert!(!managed.contains("LARP_PACK_COPIES"));
+    assert!(!managed.contains("LARP_ALIAS_SHARE"));
+    assert!(!managed.contains("LARP_MFG_UNLOCKER"));
+
+    // Independent launcher experience toggles inside the managed block ARE preserved.
+    assert!(managed.contains("$env:LARP_CUSTOM_LOADING = '0'"));
+    assert!(managed.contains("$env:LARP_PREWARM_MODE = 'full'"));
+    assert!(managed.contains("$env:LP_SHADER_CACHE_CAP_GB = '15'"));
+    // New preset keys are written cleanly.
+    assert!(managed.contains("$env:LARP_AUTO_FPS = '0'"));
+    assert!(managed.contains("$env:LARP_KEPT_MIPS_MB = '256'"));
+    assert!(managed.contains("$env:LARP_DLSS_PRESET = 'K'"));
+    assert!(managed.contains("$env:LARP_CVV = '1'"));
+
+    // Strictly idempotent.
+    assert_eq!(patch_user_ps1(&patched, &new_preset), patched);
+
+    // 2. End-to-end GPU switch via apply_recommendation: 8 GB AMD -> 16 GB NVIDIA -> 16 GB AMD
+    //    never leaks stale cross-vendor managed keys.
+    let sb = TestSandbox::new("v100_gpu_upgrade_cleanup");
+    let absent = amdnr_absent_status();
+    let rx7600_8g = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x7480,
+        gpu_name: "AMD Radeon RX 7600",
+        vram_mb: 8_192,
+        ram_total_mb: 32_768,
+        hz: 144,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    let rtx4080_16g = mock_specs(MockRig {
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0x2704,
+        gpu_name: "NVIDIA GeForce RTX 4080",
+        vram_mb: 16_384,
+        ram_total_mb: 32_768,
+        hz: 144,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+    let rx9070xt_16g = mock_specs(MockRig {
+        vendor_id: VENDOR_AMD,
+        device_id: 0x7550,
+        gpu_name: "AMD Radeon RX 9070 XT",
+        vram_mb: 16_384,
+        ram_total_mb: 32_768,
+        hz: 240,
+        free_disk_mb: 200_000,
+        is_x3d: true,
+    });
+
+    apply_recommendation(sb.path(), &recommend(&rx7600_8g, Preset::Balanced, &absent), &absent)
+        .unwrap();
+    let ps1_amd8 = fs::read_to_string(sb.path().join("user.ps1")).unwrap();
+    assert_eq!(read_ps1_env_value(&ps1_amd8, "LARP_PACK_COPIES").as_deref(), Some("1"));
+    assert_eq!(read_ps1_env_value(&ps1_amd8, "LARP_ALIAS_SHARE").as_deref(), Some("1"));
+
+    apply_recommendation(sb.path(), &recommend(&rtx4080_16g, Preset::Balanced, &absent), &absent)
+        .unwrap();
+    let ps1_nv16 = fs::read_to_string(sb.path().join("user.ps1")).unwrap();
+    assert_eq!(read_ps1_env_value(&ps1_nv16, "LARP_PACK_COPIES"), None);
+    assert_eq!(read_ps1_env_value(&ps1_nv16, "LARP_ALIAS_SHARE"), None);
+    assert_eq!(read_ps1_env_value(&ps1_nv16, "LARP_MFG_UNLOCKER"), None);
+    assert_eq!(read_ps1_env_value(&ps1_nv16, "LARP_DLSS_PRESET").as_deref(), Some("K"));
+    assert_eq!(read_ps1_env_value(&ps1_nv16, "LARP_CVV").as_deref(), Some("1"));
+
+    apply_recommendation(sb.path(), &recommend(&rx9070xt_16g, Preset::Balanced, &absent), &absent)
+        .unwrap();
+    let ps1_amd16 = fs::read_to_string(sb.path().join("user.ps1")).unwrap();
+    assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_DLSS_PRESET"), None);
+    assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_CVV"), None);
+    assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_PACK_COPIES").as_deref(), Some("0"));
+    assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_ALIAS_SHARE").as_deref(), Some("0"));
+}
+
+#[test]
+fn v100_migrate_legacy_managed_settings_strips_retired_and_one_shot_dlss_m_to_k() {
+    // 1. Missing user.ps1 -> Ok(false) and NEVER creates user.ps1.
+    let sb_empty = TestSandbox::new("v100_migrate_missing");
+    assert!(!migrate_legacy_managed_settings(sb_empty.path()).unwrap());
+    assert!(!sb_empty.path().join("user.ps1").exists());
+
+    // 2. Hand-written user.ps1 with NO managed block -> Ok(false) and completely untouched.
+    let sb_hand = TestSandbox::new("v100_migrate_handwritten");
+    let handwritten = "$env:LARP_HOST_FLOAT = '1'\r\n\
+                       $env:LARP_TRUE_ASYNC_COMPUTE = '1'\r\n\
+                       $env:LARP_DLSS_PRESET = 'M'\r\n";
+    let hand_path = sb_hand.write("user.ps1", handwritten);
+    assert!(!migrate_legacy_managed_settings(sb_hand.path()).unwrap());
+    assert_eq!(fs::read_to_string(&hand_path).unwrap(), handwritten);
+
+    // 3. Unterminated managed block -> Ok(false) and untouched (fail-safe).
+    let sb_unterm = TestSandbox::new("v100_migrate_unterminated");
+    let unterm = format!(
+        "{PS1_BLOCK_START}\r\n\
+         $env:LARP_HOST_FLOAT = '1'\r\n\
+         $env:LARP_DLSS_PRESET = 'M'\r\n"
+    );
+    let unterm_path = sb_unterm.write("user.ps1", &unterm);
+    assert!(!migrate_legacy_managed_settings(sb_unterm.path()).unwrap());
+    assert_eq!(fs::read_to_string(&unterm_path).unwrap(), unterm);
+
+    // 4. Legacy managed block with BOM + CRLF + outside user lines + retired keys + DLSS 'M':
+    //    - Strips retired managed keys (`LARP_HOST_FLOAT`, `LARP_TRUE_ASYNC_COMPUTE`)
+    //    - Migrates managed `LARP_DLSS_PRESET = 'M'` -> `'K'` ONCE and stamps `# lp-migrated: v1.0.0`
+    //    - Preserves ALL outside user lines verbatim!
+    let sb_mig = TestSandbox::new("v100_migrate_legacy");
+    let legacy = format!(
+        "\u{FEFF}# User custom script outside\r\n\
+         $env:LARP_HOST_FLOAT = '1' # manual outside\r\n\
+         $env:LARP_TRUE_ASYNC_COMPUTE = '1' # manual outside\r\n\
+         $env:LARP_DLSS_PRESET = 'M' # manual outside\r\n\
+         \r\n\
+         {PS1_BLOCK_START}\r\n\
+         $env:LARP_AUTO_FPS = '0'\r\n\
+         $env:LARP_HOST_FLOAT = '1'\r\n\
+         $env:LARP_TRUE_ASYNC_COMPUTE = '1'\r\n\
+         $env:LARP_DLSS_PRESET = 'M' # old beta5 default\r\n\
+         $env:LARP_CVV = '1'\r\n\
+         {PS1_BLOCK_END}\r\n"
+    );
+    let mig_path = sb_mig.write("user.ps1", &legacy);
+    assert!(migrate_legacy_managed_settings(sb_mig.path()).unwrap());
+    let after = fs::read_to_string(&mig_path).unwrap();
+    assert!(after.starts_with('\u{FEFF}'), "UTF-8 BOM preserved");
+
+    let (outside, managed) = after
+        .split_once(PS1_BLOCK_START)
+        .expect("managed block preserved");
+    assert!(outside.contains("$env:LARP_HOST_FLOAT = '1' # manual outside\r\n"));
+    assert!(outside.contains("$env:LARP_TRUE_ASYNC_COMPUTE = '1' # manual outside\r\n"));
+    assert!(outside.contains("$env:LARP_DLSS_PRESET = 'M' # manual outside\r\n"));
+
+    assert!(managed.contains(PS1_MIGRATION_STAMP_V100));
+    assert!(!managed.contains("LARP_HOST_FLOAT"));
+    assert!(!managed.contains("LARP_TRUE_ASYNC_COMPUTE"));
+    assert!(managed.contains("$env:LARP_DLSS_PRESET = 'K' # old beta5 default"));
+    assert!(managed.contains("$env:LARP_AUTO_FPS = '0'"));
+    assert!(managed.contains("$env:LARP_CVV = '1'"));
+    assert_eq!(read_ps1_env_value(&after, "LARP_DLSS_PRESET").as_deref(), Some("K"));
+
+    // Second call is strictly a zero-write idempotent no-op.
+    assert!(!migrate_legacy_managed_settings(sb_mig.path()).unwrap());
+    assert_eq!(fs::read_to_string(&mig_path).unwrap(), after);
+
+    // 5. If user later explicitly opts back into `LARP_DLSS_PRESET = 'M'` inside the stamped
+    //    managed block, future launches MUST respect their choice and NEVER overwrite it!
+    let user_opt_in_m = after.replace(
+        "$env:LARP_DLSS_PRESET = 'K' # old beta5 default",
+        "$env:LARP_DLSS_PRESET = 'M' # user explicitly wants M",
+    );
+    fs::write(&mig_path, &user_opt_in_m).unwrap();
+    assert!(
+        !migrate_legacy_managed_settings(sb_mig.path()).unwrap(),
+        "stamped v1.0.0 managed block must never overwrite a later user opt-in to Preset M"
+    );
+    assert_eq!(fs::read_to_string(&mig_path).unwrap(), user_opt_in_m);
+
+    // 6. Invalid UTF-8 bytes fail closed without touching disk.
+    let sb_bad = TestSandbox::new("v100_migrate_bad_utf8");
+    let raw_bad: Vec<u8> = b"# bad\xFF\xFE\r\n".to_vec();
+    let bad_path = sb_bad.write_bytes("user.ps1", &raw_bad);
+    let err = migrate_legacy_managed_settings(sb_bad.path())
+        .expect_err("corrupt non-UTF-8 user.ps1 must fail closed");
+    assert!(matches!(err, ConfigError::InvalidEncoding { .. }));
+    assert_eq!(fs::read(&bad_path).unwrap(), raw_bad);
+
+    // 7. Reparse-point / junction root fails closed with ConfigError::UnsafePath.
+    let sb_j = TestSandbox::new("v100_migrate_junction_holder");
+    let ext = TestSandbox::new("v100_migrate_junction_target");
+    let ext_raw = format!("{PS1_BLOCK_START}\r\n$env:LARP_HOST_FLOAT = '1'\r\n{PS1_BLOCK_END}\r\n");
+    let ext_ps1 = ext.write("user.ps1", &ext_raw);
+    let junc_root = sb_j.path().join("linked_root");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junc_root)
+        .arg(ext.path())
+        .status()
+        .expect("run mklink /J");
+    assert!(status.success(), "mklink /J should succeed in temp sandbox");
+    let j_err = migrate_legacy_managed_settings(&junc_root)
+        .expect_err("junction workspace root must fail closed");
+    assert!(matches!(j_err, ConfigError::UnsafePath(_)));
+    assert_eq!(fs::read_to_string(&ext_ps1).unwrap(), ext_raw);
+    let _ = fs::remove_dir(&junc_root);
+}
+
+#[test]
+fn v100_graphics_apply_60hz_fg_guard_and_sync_interval_normalization() {
+    let absent = amdnr_absent_status();
+    let rtx4070_60hz = mock_specs(MockRig {
+        vendor_id: VENDOR_NVIDIA,
+        device_id: 0x2786,
+        gpu_name: "NVIDIA GeForce RTX 4070",
+        vram_mb: 12_288,
+        ram_total_mb: 32_768,
+        hz: 60,
+        free_disk_mb: 200_000,
+        is_x3d: false,
+    });
+
+    // 1. On a 60 Hz display, Balanced starts at 60 FPS; enabling 2x or 3x FG and saving
+    //    MUST automatically lift `frame_rate = 60` -> `120` AND write `sync_interval = 1`.
+    for fg in [FrameGenChoice::X2, FrameGenChoice::X3] {
+        let sb = TestSandbox::new("v100_gfx_60hz_fg");
+        let mut gfx = GraphicsSettings::from_preset(&rtx4070_60hz, Preset::Balanced, &absent);
+        assert_eq!(gfx.frame_rate, FrameRateChoice::Fps60);
+        gfx.frame_generation = fg;
+        apply_graphics_settings(sb.path(), &gfx, &rtx4070_60hz, &absent).unwrap();
+        let ini = fs::read_to_string(sb.path().join(r"data\7952987A\settings.ini")).unwrap();
+        assert_eq!(read_ini_value(&ini, "picture", "frame_generation").as_deref(), Some(fg.as_ini()));
+        assert_eq!(
+            read_ini_value(&ini, "picture", "frame_rate").as_deref(),
+            Some("120"),
+            "60 Hz + FG {fg:?} must lift frame_rate to 120"
+        );
+        assert_eq!(
+            read_ini_value(&ini, "picture", "sync_interval").as_deref(),
+            Some("1"),
+            "missing sync_interval must be ensured as 1 when saving graphics settings"
+        );
+    }
+
+    // 2. Existing `sync_interval = default` or `2` is normalized to `1` on save,
+    //    while explicit `sync_interval = 0` or `1` is strictly preserved!
+    for (label, initial, expected) in [
+        ("default", "default", "1"),
+        ("half_refresh_2", "2", "1"),
+        ("explicit_0", "0", "0"),
+        ("explicit_1", "1", "1"),
+    ] {
+        let sb = TestSandbox::new(&format!("v100_gfx_sync_{label}"));
+        sb.write(
+            r"data\7952987A\settings.ini",
+            &format!("[picture]\r\nsync_interval = {initial}\r\nframe_rate = 60\r\n"),
+        );
+        let gfx = GraphicsSettings::from_preset(&rtx4070_60hz, Preset::Balanced, &absent);
+        apply_graphics_settings(sb.path(), &gfx, &rtx4070_60hz, &absent).unwrap();
+        let ini = fs::read_to_string(sb.path().join(r"data\7952987A\settings.ini")).unwrap();
+        assert_eq!(
+            read_ini_value(&ini, "picture", "sync_interval").as_deref(),
+            Some(expected),
+            "sync_interval = {initial} must become {expected} after apply_graphics_settings"
+        );
+    }
+}
+
+#[test]
+fn v100_nvidia_vrs_off_all_presets_and_amd_rdna2_rdna3_uma_apu_classification() {
+    let absent = amdnr_absent_status();
+
+    // 1. ALL NVIDIA tiers across MaxFps, Balanced, UltraRr explicitly emit `vrs_enabled = off`
+    //    (eliminating distant NPC/skin VRS artifacts on RTX 4060 & sticky UltraRr->Balanced bleed).
+    for (name, did, vram) in [
+        ("NVIDIA GeForce RTX 2070 SUPER", 0x1E84u32, 8_192u64),
+        ("NVIDIA GeForce RTX 3060", 0x2504, 12_288),
+        ("NVIDIA GeForce RTX 4060", 0x2882, 8_192),
+        ("NVIDIA GeForce RTX 4070", 0x2786, 12_288),
+        ("NVIDIA GeForce RTX 4090", 0x2684, 24_576),
+        ("NVIDIA GeForce RTX 5070 Ti", 0x2C05, 16_384),
+    ] {
+        let specs = mock_specs(MockRig {
+            vendor_id: VENDOR_NVIDIA,
+            device_id: did,
+            gpu_name: name,
+            vram_mb: vram,
+            ram_total_mb: 32_768,
+            hz: 144,
+            free_disk_mb: 200_000,
+            is_x3d: false,
+        });
+        for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+            let rec = recommend(&specs, preset, &absent);
+            assert_eq!(
+                find_ini(&rec.settings_ini, "untested", "vrs_enabled"),
+                Some("off"),
+                "{name} ({preset:?}) must explicitly emit vrs_enabled = off"
+            );
+        }
+    }
+
+    // 2. RDNA 2 & RDNA 3 UMA APUs (`780M`, `760M`, `680M`, `660M`) even with 16 GiB BIOS UMA
+    //    carveout MUST receive ConsoleProfile::SeriesS + LARP_PACK_COPIES=1 + LARP_ALIAS_SHARE=1
+    //    + LARP_KEPT_MIPS_MB=128 (and never be misclassified as "RDNA 3 Desktop").
+    for (name, did, expected_arch) in [
+        ("AMD Radeon 780M Graphics", 0x15BFu32, GpuArch::Rdna3),
+        ("AMD Radeon 760M Graphics", 0x15C8, GpuArch::Rdna3),
+        ("AMD Radeon 680M Graphics", 0x1681, GpuArch::Rdna2),
+        ("AMD Radeon 660M Graphics", 0x1681, GpuArch::Rdna2),
+    ] {
+        let specs = mock_specs(MockRig {
+            vendor_id: VENDOR_AMD,
+            device_id: did,
+            gpu_name: name,
+            vram_mb: 16_384,
+            ram_total_mb: 32_768,
+            hz: 120,
+            free_disk_mb: 200_000,
+            is_x3d: false,
+        });
+        assert_eq!(specs.gpu.arch, expected_arch);
+        assert!(specs.gpu.is_amd_uma_apu(), "{name} must be detected as AMD UMA APU");
+
+        for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
+            let rec = recommend(&specs, preset, &absent);
+            assert_eq!(
+                rec.console_profile,
+                ConsoleProfile::SeriesS,
+                "{name} (16 GB UMA carveout, {preset:?}) must use Series S"
+            );
+            assert_eq!(
+                find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"),
+                Some("1"),
+                "{name} ({preset:?}) must enable LARP_PACK_COPIES=1"
+            );
+            assert_eq!(
+                find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"),
+                Some("1"),
+                "{name} ({preset:?}) must enable LARP_ALIAS_SHARE=1"
+            );
+            assert_eq!(
+                find_ps1(&rec.user_ps1_vars, "LARP_KEPT_MIPS_MB"),
+                Some("128"),
+                "{name} ({preset:?}) must cap LARP_KEPT_MIPS_MB=128"
+            );
+            assert_ne!(
+                rec.verified_profile_en.as_deref(),
+                Some("Verified Profile: RDNA 3 Desktop"),
+                "{name} UMA APU must not be mislabeled RDNA 3 Desktop"
+            );
+        }
+    }
+}
+
+#[test]
+fn v100_nvidia_resident_cap_vram_tiering_and_renamed_exe_drs_profile_args() {
+    // 1. VRAM-tiered LARP_MAX_RESIDENT_MB fallback:
+    //    >= 12 GiB (~>= 11_500 MiB DXGI) -> 400 MiB; <= 8 GiB / 10 GiB / unknown -> 250 MiB.
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, None, 0), Some("250"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, None, 8_192), Some("250"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(512), 8_192), Some("250"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(512), 10_240), Some("250"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, None, 11_500), Some("400"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, None, 12_288), Some("400"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(512), 12_288), Some("400"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(512), 16_384), Some("400"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, None, 24_576), Some("400"));
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(512), 32_768), Some("400"));
+
+    // Verified > 512 MiB DRS heap or non-NVIDIA GPUs NEVER inject LARP_MAX_RESIDENT_MB.
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(1024), 16_384), None);
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Nvidia, Some(2048), 8_192), None);
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Amd, None, 16_384), None);
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Amd, Some(512), 8_192), None);
+    assert_eq!(nvidia_resident_cap_fallback_mb(GpuVendor::Intel, None, 12_288), None);
+
+    // 2. DRS `nv-profile --mb 2048` registration ALWAYS covers BOTH `LivingPrismEngine.exe`
+    //    AND `larp.exe`, plus any renamed current engine binary filename.
+    assert_eq!(
+        build_nvidia_profile_install_args(Path::new(r"E:\LivingPrism\runtime\LivingPrismEngine.exe")),
+        vec![
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--exe",
+            "LivingPrismEngine.exe",
+            "--exe",
+            "larp.exe",
+        ]
+    );
+    assert_eq!(
+        build_nvidia_profile_install_args(Path::new(r"E:\LivingPrism\bin\larp.exe")),
+        vec![
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--exe",
+            "LivingPrismEngine.exe",
+            "--exe",
+            "larp.exe",
+        ]
+    );
+    assert_eq!(
+        build_nvidia_profile_install_args(Path::new(r"E:\LivingPrism\bin\CustomEngine.exe")),
+        vec![
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--exe",
+            "LivingPrismEngine.exe",
+            "--exe",
+            "larp.exe",
+            "--exe",
+            "CustomEngine.exe",
+        ]
+    );
+    assert_eq!(
+        format_nvidia_profile_install_params(Path::new(r"E:\LivingPrism\runtime\LivingPrismEngine.exe")),
+        "nv-profile --mb 2048 --exe LivingPrismEngine.exe --exe larp.exe"
+    );
+    assert_eq!(
+        format_nvidia_profile_install_params(Path::new(r"E:\LivingPrism\bin\My Larp Engine.exe")),
+        "nv-profile --mb 2048 --exe LivingPrismEngine.exe --exe larp.exe --exe \"My Larp Engine.exe\""
+    );
 }

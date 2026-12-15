@@ -122,6 +122,20 @@ fn without_auto_exposure() -> bool {
     })
 }
 
+/// Sanitizes `pre_exposure` before handing it to FidelityFX (`freaky-larp@9f0daa84`,
+/// GPL-3.0-or-later): honors an explicit positive override, preserves finite
+/// positive title values, and replaces `0.0` / negative / NaN / Inf with `1.0`
+/// so RDNA 2/3 never blows out to a white screen.
+fn sanitize_pre_exposure(raw: f32, override_val: Option<f32>) -> f32 {
+    if let Some(v) = override_val {
+        v
+    } else if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        1.0
+    }
+}
+
 fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
     value?
         .trim()
@@ -486,11 +500,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if runtime.library == ffx::Library::Amd {
-                if let Some(pre_exposure) = pre_exposure_override() {
-                    d.pre_exposure = pre_exposure;
-                }
-            }
+            d.pre_exposure = sanitize_pre_exposure(
+                d.pre_exposure,
+                (runtime.library == ffx::Library::Amd)
+                    .then(pre_exposure_override)
+                    .flatten(),
+            );
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -568,7 +583,19 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{parse_pre_exposure, parse_without_auto_exposure, sanitize_pre_exposure};
+
+    #[test]
+    fn pre_exposure_sanitizes_invalid_values_and_honors_override() {
+        assert_eq!(sanitize_pre_exposure(0.0, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(-0.5, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NEG_INFINITY, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.25, None), 0.25);
+        assert_eq!(sanitize_pre_exposure(0.0, Some(0.5)), 0.5);
+        assert_eq!(sanitize_pre_exposure(0.25, Some(0.5)), 0.5);
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {

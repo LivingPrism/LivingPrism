@@ -139,6 +139,8 @@ pub(crate) struct Shadow {
     /// uploads from subsequent-submission in-place overwrites with zero mutex
     /// and zero side-table leak (auto-freed when `Shadow` drops).
     first_dispatched: AtomicU64,
+    /// Frame index when this host shadow was created (`crate::frame::current()`).
+    born_frame: u64,
     /// Frame stamp (`frame + 1`) when an unwatched copy was last refreshed
     /// whole by `draw::State::heap_buffers`; `0` means never refreshed
     /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
@@ -2656,6 +2658,12 @@ impl Shadow {
         self.id
     }
 
+    /// Frame index when this host shadow was created (`crate::frame::current()`).
+    #[inline]
+    pub(crate) fn born_frame(&self) -> u64 {
+        self.born_frame
+    }
+
     /// Records `submission` as this shadow's first `OwnedSend` dispatch if unset,
     /// returning `true` iff this shadow was already dispatched in a strictly
     /// earlier submission (in-place overwrite requiring FIFO WAR ordering).
@@ -2835,6 +2843,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             first_dispatched: AtomicU64::new(0),
+            born_frame: crate::frame::current(),
             whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),

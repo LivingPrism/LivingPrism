@@ -108,6 +108,10 @@ impl Heap {
                     let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
                     heaps.retain(|(_, heap)| heap.strong_count() != 0);
                     heaps.push((self.start, std::sync::Arc::downgrade(&h)));
+                } else {
+                    let mut heaps = SAMPLER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+                    heaps.retain(|heap| heap.strong_count() != 0);
+                    heaps.push(std::sync::Arc::downgrade(&h));
                 }
                 Some(h)
             })
@@ -160,6 +164,38 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// holding a registry lock while waiting for individual slots.
 static VIEW_HEAPS: std::sync::Mutex<Vec<(u64, std::sync::Weak<host::HostHeap>)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Live shader-visible sampler heaps, parallel to [`VIEW_HEAPS`], so
+/// [`remirror_samplers`] can refresh boot-created world samplers whenever
+/// `crate::mip_bias::set_scale` changes the active upscaler ratio.
+static SAMPLER_HEAPS: std::sync::Mutex<Vec<std::sync::Weak<host::HostHeap>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Re-mirrors populated slots in every live shader-visible sampler heap with
+/// the current `crate::mip_bias` scale (at pre-submission boot or live `F10`
+/// frame reset). Callers MUST guarantee the GPU is idle (`host::started() == 0`
+/// or right after `host::drain_for_frame_reset()`) so live shader-visible heap
+/// descriptors are never rewritten while GPU work may reference them.
+/// Upgrades `Weak<HostHeap>` handles, releases `SAMPLER_HEAPS`, and rebuilds
+/// slots from their `VIEWS` table entries under per-slot stripe locks (never
+/// dereferencing title heap memory).
+pub(crate) fn remirror_samplers() -> u32 {
+    let heaps: Vec<_> = {
+        let mut list = SAMPLER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|heap| heap.strong_count() != 0);
+        list.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let count = heaps.len();
+    let remade: u32 = heaps.into_iter().map(|heap| heap.remirror_samplers()).sum();
+    if remade > 0 {
+        tracing::debug!(
+            remade,
+            heaps = count,
+            "samplers: re-mirrored shader-visible sampler slots for active mip bias"
+        );
+    }
+    remade
+}
 
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     let heaps: Vec<_> = VIEW_HEAPS
@@ -1442,10 +1478,14 @@ fn write_record(handle: u64, view: View) -> bool {
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     // A view made straight into a persistent table in a rewrite.
-    crate::tablefill::will_write(handle, 1);
+    let span = if carried.is_some() {
+        crate::tablefill::will_write(handle, 32)
+    } else {
+        crate::tablefill::WriteSpan::default()
+    };
     write_words_in_table(handle, i, generation, carried);
     if carried.is_some() {
-        crate::tablefill::written(handle, 32);
+        crate::tablefill::written(span);
     }
 }
 
@@ -2009,12 +2049,12 @@ fn event_record(handle: u64, view: View) {
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A persistent table's lock, if this is one's slot in a rewrite, before
     // the host heap's lock below, not under it.
-    crate::tablefill::will_write(handle, 1);
+    let span = crate::tablefill::will_write(handle, 32);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words_in_table(handle, i, generation, Some(carried));
     });
-    crate::tablefill::written(handle, 32);
+    crate::tablefill::written(span);
     crate::texevents::slot_written(handle);
 }
 
@@ -2111,9 +2151,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
         // Before the first slot changes (`crate::list::thin`).
-        if kind == VIEWS_KIND {
-            crate::tablefill::will_write(dst, len);
-        }
+        let span = if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len)
+        } else {
+            crate::tablefill::WriteSpan::default()
+        };
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);
@@ -2125,7 +2167,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
+            crate::tablefill::written(span);
         }
     }
 }
@@ -2489,5 +2531,46 @@ mod tests {
             !views.is_forgotten_key(evicted_key),
             "earlier free_ownerless() generation on the same index must STILL not be matched"
         );
+    }
+
+    #[test]
+    fn read_record_spin_budget_and_concurrent_reads_never_tear() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+        assert_eq!(super::READ_SPINS, 2048);
+
+        #[repr(align(32))]
+        struct AlignedSlot([AtomicU32; 8]);
+        let slot = AlignedSlot([super::VIEW_TAG, 1, 1, 1, 1, 1, 1, 1].map(AtomicU32::new));
+        let handle = slot.0.as_ptr() as u64;
+        let overlap = Barrier::new(2);
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                overlap.wait();
+                for n in 2..=4000u32 {
+                    let _guard = super::writing(handle);
+                    for word in &slot.0[1..] {
+                        word.store(n, Relaxed);
+                    }
+                }
+                done.store(true, Relaxed);
+            });
+            overlap.wait();
+            let mut reads = 0u32;
+            while !done.load(Relaxed) || reads < 64 {
+                let words = super::read_record::<8>(handle);
+                assert_eq!(words[0], super::VIEW_TAG);
+                let expected = words[1];
+                assert!(
+                    words[1..].iter().all(|&w| w == expected),
+                    "torn striped descriptor read: {words:?}"
+                );
+                reads = reads.saturating_add(1);
+            }
+            writer.join().unwrap();
+        });
     }
 }

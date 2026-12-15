@@ -11,6 +11,7 @@ use crate::config::{
     ConfigError, WorkspacePaths, atomic_write_bytes, backup_configs, is_valid_upscaler_sharpening,
     patch_ini_text, patch_user_ps1, read_config_text, read_config_text_or_empty_if_missing,
     read_ini_value, read_ps1_env_value, resolve_settings_ini_path, sanitize_upscaler_sharpening,
+    sync_interval_needs_normalization,
 };
 use crate::hardware::{GpuArch, GpuVendor, SystemSpecs};
 use crate::recommender::{ApplyReport, Preset, guard_frame_rate_for_fg, recommend};
@@ -1111,6 +1112,13 @@ pub fn apply_graphics_settings(
             _ => "fsr",
         };
         settings_updates.push(("picture", "frame_generator", fg_backend));
+    }
+
+    // Preserve explicit `sync_interval = 0` or `1`, while normalizing missing / `default` / `2`
+    // (Xbox's 24/30 FPS half-refresh lock) cleanly to `sync_interval = 1`.
+    let existing_sync = read_ini_value(&settings_orig, "picture", "sync_interval");
+    if sync_interval_needs_normalization(existing_sync.as_deref()) {
+        settings_updates.push(("picture", "sync_interval", "1"));
     }
 
     // Sanitize any invalid `upscaler_sharpening` value (e.g. `0.15` -> `0.2`, `0.25` -> `0.3`).

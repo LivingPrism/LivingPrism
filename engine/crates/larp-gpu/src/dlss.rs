@@ -190,12 +190,23 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Syncs `crate::mip_bias` with the active upscaler ratio encoded in `packed`.
+/// `allow_remirror` must only be `true` when the GPU is proven idle (pre-boot
+/// `host::started() == 0` or right after `host::drain_for_frame_reset()`).
+fn sync_mip_bias(packed: u64, allow_remirror: bool) {
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(packed) != OWN;
+    let _ = crate::mip_bias::set_scale(active.then(|| f32::from_bits(packed as u32)), allow_remirror);
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    if TAKEN.load(Relaxed) == NOT_TAKEN {
+        sync_mip_bias(asked_for(), crate::host::started() == 0);
+    }
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -216,6 +227,9 @@ pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
 /// reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    if TAKEN.load(Relaxed) == NOT_TAKEN {
+        sync_mip_bias(asked_for(), crate::host::started() == 0);
+    }
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -288,7 +302,10 @@ pub fn status() -> String {
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            sync_mip_bias(asked, crate::host::started() == 0);
+            asked
+        }
         Err(taken) => taken,
     }
 }
@@ -343,8 +360,9 @@ pub fn resetting() {
     }
     crate::slotfree::frame_reset();
     let asked = asked_for();
-    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
-    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
+    // GPU is proven completely idle right after `drain_for_frame_reset()`, so
+    // live shader-visible sampler heaps can be safely re-mirrored here.
+    sync_mip_bias(asked, true);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -361,16 +379,38 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
-pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's. At a scale of 1 (native)
+/// returns the output's own size, on the grid or not: the upscaler then only
+/// anti-aliases, and the grid line below a 1080-line output would leave it
+/// 8 lines short (`larpcity/larp#6803`, GPL-3.0-or-later).
+pub fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if scale >= 1.0 {
+        return (width.max(1), height.max(1));
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+/// The render size on the path DLSS or FSR answers for an output of `width` x
+/// `height`: exact output size at native (`scale >= 1.0`), else each side
+/// `scale` of the output's to the nearest line of the title's grid ([`GRID`])
+/// that is not past the output's.
+pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+    let t = taken();
+    let scale = f64::from(f32::from_bits(t as u32));
+    let (w, h) = scaled_size(width, height, scale);
+    if width > 0 {
+        let active = wanted() && NOT_USED.get().is_none() && upscaler_of(t) != OWN;
+        let _ = crate::mip_bias::set_scale(
+            active.then_some(w as f32 / width as f32),
+            crate::host::started() == 0,
+        );
+    }
+    (w, h)
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -782,6 +822,53 @@ impl Map {
 
     pub(crate) fn get_u32(&self, name: &std::ffi::CStr) -> Option<u32> {
         self.get(self.layout.get_u32, name).map(|v| v as u32)
+    }
+
+    /// Common creation keys for every NGX feature (SR, RR, FG): single-GPU node
+    /// masks plus `FreeMemOnReleaseFeature = 1` so NGX releases its VRAM pool
+    /// immediately on feature destruction (`Voidopcode/Vilocity@cb65fab0`,
+    /// GPL-3.0-or-later).
+    pub(crate) fn set_creation_keys(&self) {
+        self.set_u32(c"CreationNodeMask", 1);
+        self.set_u32(c"VisibilityNodeMask", 1);
+        self.set_i32(c"FreeMemOnReleaseFeature", 1);
+    }
+}
+
+#[cfg(test)]
+mod creation_keys {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local!(static SET: RefCell<Vec<(String, i64)>> = const { RefCell::new(Vec::new()) });
+
+    fn record(name: *const u8, value: i64) {
+        // SAFETY: `Map` passes NUL-terminated static names.
+        let name = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
+        SET.with(|s| s.borrow_mut().push((name, value)));
+    }
+    unsafe extern "C" fn set_u32(_: *mut Params, name: *const u8, value: u32) {
+        record(name, i64::from(value));
+    }
+    unsafe extern "C" fn set_i32(_: *mut Params, name: *const u8, value: i32) {
+        record(name, i64::from(value));
+    }
+    unsafe extern "C" fn unused() {}
+
+    #[test]
+    fn every_feature_is_made_to_free_its_memory_on_release() {
+        for layout in LAYOUTS {
+            SET.with(|s| s.borrow_mut().clear());
+            let mut table = [unused as unsafe extern "C" fn() as usize; 17];
+            table[layout.set_u32] = set_u32 as unsafe extern "C" fn(*mut Params, *const u8, u32) as usize;
+            table[layout.set_i32] = set_i32 as unsafe extern "C" fn(*mut Params, *const u8, i32) as usize;
+            let mut params = Params { vtable: table.as_ptr() };
+            Map { params: &mut params, layout }.set_creation_keys();
+            let set = SET.with(|s| s.borrow().clone());
+            assert!(set.contains(&("FreeMemOnReleaseFeature".to_owned(), 1)), "{}: {set:?}", layout.name);
+            assert!(set.contains(&("CreationNodeMask".to_owned(), 1)), "{}: {set:?}", layout.name);
+            assert!(set.contains(&("VisibilityNodeMask".to_owned(), 1)), "{}: {set:?}", layout.name);
+        }
     }
 }
 
@@ -1768,8 +1855,7 @@ fn make_feature(
     if auto_exposure {
         flags |= DLSS_AUTO_EXPOSURE;
     }
-    map.set_u32(c"CreationNodeMask", 1);
-    map.set_u32(c"VisibilityNodeMask", 1);
+    map.set_creation_keys();
     map.set_u32(c"Width", render[0]);
     map.set_u32(c"Height", render[1]);
     map.set_u32(c"OutWidth", output[0]);
@@ -1777,7 +1863,6 @@ fn make_feature(
     map.set_i32(c"PerfQualityValue", quality);
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
-    map.set_i32(c"FreeMemOnReleaseFeature", 1);
     let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
@@ -2175,7 +2260,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         SIZES[i].store(*v, Relaxed);
     }
     if upscale[0] > 0 {
-        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+        // Mid-frame / dynamic-resolution dispatch: update `RENDER_RATIO` for newly
+        // created samplers WITHOUT mutating in-flight shader-visible sampler heaps.
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32), false);
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2259,7 +2346,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         list.mark_gpu_work();
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure, packed: None };
         let mut final_reset = reset;
@@ -2712,6 +2799,43 @@ mod tests {
         assert_eq!(inv[2][3], -1.0);
         assert!(inv[3][2] > 0.0 && std[3][2] < 0.0);
     }
+
+    #[test]
+    fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+        use super::feature_render;
+        // Usual case: context's largest render size, under output.
+        assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+        // Context declared larger than output: clamped to output (#6894).
+        assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+        // Dispatch past context's largest: dispatch size.
+        assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+        // Native: output.
+        assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+    }
+
+    #[test]
+    fn native_scaled_size_keeps_exact_output_lines_and_scaled_stays_on_grid() {
+        use super::scaled_size;
+        // #6803: 1080 and 936 lines are not multiples of 16, yet native renders every line.
+        assert_eq!(scaled_size(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(scaled_size(1664, 936, 1.0), (1664, 936));
+        assert_eq!(scaled_size(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(scaled_size(3440, 1440, 1.0), (3440, 1440));
+        // Non-native scaled modes stay on the 16-pixel grid and never exceed output.
+        assert_eq!(scaled_size(1920, 1100, 0.999), (1920, 1088));
+        assert_eq!(scaled_size(1920, 1080, 0.5), (960, 544));
+        assert_eq!(scaled_size(1920, 1080, 2.0 / 3.0), (1280, 720));
+        assert_eq!(scaled_size(1920, 1080, f64::from(0.77f32)), (1472, 832));
+        assert_eq!(scaled_size(1920, 16, 0.99), (1904, 16));
+    }
+}
+
+/// The render size a DLSS feature is made for: the context's largest render
+/// size, held to the output (an upscaler never renders more than it shows, and
+/// NGX refuses a feature whose render size exceeds its output), and never
+/// smaller than this dispatch's render size (`larpcity/larp#6894`, GPL-3.0-or-later).
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
 }
 
 /// The report's line (diagnostics builds): what was counted since the last.

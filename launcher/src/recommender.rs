@@ -255,7 +255,10 @@ pub fn detect_verified_profile(specs: &SystemSpecs) -> (Option<String>, Option<S
         );
     }
 
-    if specs.gpu.arch == GpuArch::Rdna3 && specs.gpu.vram_mb >= 12_000 {
+    if specs.gpu.arch == GpuArch::Rdna3
+        && specs.gpu.vram_mb >= 12_000
+        && !specs.gpu.is_amd_uma_apu()
+    {
         return (
             Some("Verified Profile: RDNA 3 Desktop".to_string()),
             Some("ملف موثّق: RDNA 3".to_string()),
@@ -329,16 +332,28 @@ pub fn guard_frame_rate_for_fg<'a>(frame_rate: &'a str, frame_generation: &str) 
     }
 }
 
-/// Default AMD Anti-Lag 2 policy: `off` when Frame Generation is `off`
-/// (live RX 9070 XT A/B proved Anti-Lag 2's pre-input CPU sleep costs ~1.5 FPS
-/// on non-FG gameplay when the translation layer already has ~4.5 ms prep),
-/// and `on` whenever Frame Generation is active (`frame_generation != "off"`).
-pub fn default_amd_antilag2(frame_generation: &str) -> &'static str {
-    if frame_generation.trim().eq_ignore_ascii_case("off") {
-        "off"
+/// Recommended `LARP_KEPT_MIPS_MB` budget by GPU VRAM tier and class:
+/// - `> 10 GB` (`> 10_240 MiB`) discrete GPUs (12 GB / 16 GB+ / 24 GB) or unknown discrete probe (`vram_mb == 0`): `"256"` (`dropped=0` on 16 GB RX 9070 XT while saving ~685 MB VRAM and gaining `+1.5–2.0 FPS` vs `512`).
+/// - `<= 10 GB` (`<= 10_240 MiB`) discrete GPUs or AMD UMA APUs (including RDNA 3 780M/760M/740M & RDNA 3.5 handhelds): `"128"`.
+fn recommended_kept_mips_mb(vram_mb: u64, is_uma_apu: bool) -> &'static str {
+    if is_uma_apu || (vram_mb > 0 && vram_mb <= 10_240) {
+        "128"
     } else {
-        "on"
+        "256"
     }
+}
+
+/// Default AMD Anti-Lag 2 policy: always `off`.
+/// Live RX 9070 XT testing proved:
+/// 1. When Frame Generation is active, `antilag.rs` already yields to FG's own
+///    low-latency pacing (so setting `antilag2 = on` has no benefit while FG is on).
+/// 2. Writing `antilag2 = on` creates a latent trap if the player toggles FG off
+///    in-game, causing Anti-Lag 2's pre-input CPU sleep to arm on non-FG gameplay
+///    (~1.5 FPS loss and period-2 sawtooth pacing with `frame.rs::wait()`).
+///
+/// Players can still opt in explicitly via the in-game menu or `settings.ini`.
+pub fn default_amd_antilag2(_frame_generation: &str) -> &'static str {
+    "off"
 }
 
 /// Compute tailored settings and bilingual explanations for the detected hardware & preset.
@@ -357,10 +372,11 @@ pub fn recommend(
     let is_nvidia_midrange =
         specs.gpu.vendor == GpuVendor::Nvidia && is_midrange_series_s_nvidia(&gpu_up);
 
-    // 10 GiB or less (e.g. 8 GB / 10 GB cards), handheld APUs, and compute-midrange NVIDIA
-    // GPUs (including RTX 3060 12 GB / 3050 / 2060 / 2070 / 4050 / 5050) use Series S.
+    // 10 GiB or less (e.g. 8 GB / 10 GB cards), AMD UMA APUs (RDNA 3.5 / RDNA 3 / RDNA 2),
+    // and compute-midrange NVIDIA GPUs (including RTX 3060 12 GB / 3050 / 2060 / 2070 / 4050 / 5050)
+    // use Series S.
     let console_profile = if (vram_mb > 0 && vram_mb <= 10_240)
-        || specs.gpu.arch.is_handheld_apu()
+        || specs.gpu.is_amd_uma_apu()
         || is_nvidia_midrange
     {
         ConsoleProfile::SeriesS
@@ -387,6 +403,7 @@ pub fn recommend(
     };
 
     let staging_mb = if ram_mb >= 31_000 { "64" } else { "32" };
+    let kept_mips_mb = recommended_kept_mips_mb(vram_mb, specs.gpu.is_amd_uma_apu());
     // Valid larp `texture_detail` enum values: "full", "1 level down", "2 levels down".
     let texture_detail = if vram_mb > 0 && vram_mb <= 6_500 {
         "2 levels down"
@@ -473,7 +490,7 @@ pub fn recommend(
             // probes use `0` so each resource keeps its own dedicated host copy (avoiding
             // 256 KiB slab overhead, live FSR/FG switch faults, and aliased-pool hangs).
             let tight_vram_amd =
-                specs.gpu.arch.is_handheld_apu() || (vram_mb > 0 && vram_mb < 14_000);
+                specs.gpu.is_amd_uma_apu() || (vram_mb > 0 && vram_mb < 14_000);
             let pack_copies = if tight_vram_amd { "1" } else { "0" };
             let alias_share = if tight_vram_amd { "1" } else { "0" };
 
@@ -483,14 +500,13 @@ pub fn recommend(
             ps1.push(kv("LARP_AUTO_FPS", "0"));
             ps1.push(kv("LARP_MFG_UNLOCKER", "0"));
             ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
-            ps1.push(kv("LARP_KEPT_MIPS_MB", "256"));
+            ps1.push(kv("LARP_KEPT_MIPS_MB", kept_mips_mb));
             ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
             ps1.push(kv("LARP_PROMPTS", "auto"));
             ps1.push(kv("LARP_DS_TRIGGERS", "1"));
             // Leave LARP_TRUE_ASYNC_COMPUTE unset by default so subrender::default_workers()
             // scales recording threads to 6-8 on desktop CPUs (live RX 9070 XT Downtown A/B:
             // +3.5 to +5.0 FPS & -7.5 ms p99 vs ACE=1's 5-worker cap; also safe on RDNA 2 & UMA).
-            let _ = specs.gpu.is_amd_uma_apu();
 
             // HARD SAFETY INVARIANT: NEVER spoof DXGI on AMD.
             opti.push(s("Spoofing", "Dxgi", "false"));
@@ -659,11 +675,6 @@ pub fn recommend(
         GpuVendor::Nvidia => {
             let is_small_vram = console_profile == ConsoleProfile::SeriesS;
             let nvidia_supported = specs.gpu.arch.is_supported();
-            let kept_mips_mb = if vram_mb > 0 && vram_mb <= 10_240 {
-                "128"
-            } else {
-                "256"
-            };
             ps1.push(kv("LARP_AUTO_FPS", "0"));
             ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
             ps1.push(kv("LARP_KEPT_MIPS_MB", kept_mips_mb));
@@ -802,7 +813,7 @@ pub fn recommend(
         GpuVendor::Intel | GpuVendor::Other(_) => {
             ps1.push(kv("LARP_AUTO_FPS", "0"));
             ps1.push(kv("LARP_DSTORAGE_STAGING_MB", staging_mb));
-            ps1.push(kv("LARP_KEPT_MIPS_MB", "256"));
+            ps1.push(kv("LARP_KEPT_MIPS_MB", kept_mips_mb));
             ps1.push(kv("LARP_DISPLAY_MODE", "borderless"));
             ps1.push(kv("LARP_PROMPTS", "auto"));
             ps1.push(kv("LARP_DS_TRIGGERS", "1"));
@@ -909,13 +920,16 @@ fn push_verified_rdna4_x3d_quality(settings: &mut Vec<(String, String, String)>)
 }
 
 /// Console-balanced quality tiers tailored for NVIDIA GPUs:
+/// - ALWAYS explicitly emit `vrs_enabled = off` across all presets (`MaxFps`, `Balanced`, `UltraRr`),
+///   matching AMD's zero-visual-loss policy (eliminates distant NPC/skin VRS artifacts on RTX 4060
+///   and eliminates sticky `UltraRr -> Balanced` state bleed).
 /// - `MaxFps` / `Balanced`: match clean console defaults (`lighting=medium`, `GI=medium`,
-///   `reflection=low`, `bvh=medium`, `water=medium`, NO forced `vrs_enabled=off`) so RTX 20/30/40/50
-///   never pay a silent -15% to -30% GPU FPS tax vs VODKA's console-default Balanced.
-/// - `UltraRr`: moves `High` Lighting/GI/Reflections/BVH/Water + `vrs_enabled=off` cleanly here.
+///   `reflection=low`, `bvh=medium`, `water=medium`) so RTX 20/30/40/50 avoid a silent GPU FPS tax.
+/// - `UltraRr`: moves `High` Lighting/GI/Reflections/BVH/Water cleanly here.
 fn push_nvidia_quality_tier(settings: &mut Vec<(String, String, String)>, preset: Preset) {
     match preset {
         Preset::MaxFps => {
+            upsert_setting(settings, "untested", "vrs_enabled", "off");
             upsert_setting(settings, "untested", "lighting_quality", "medium");
             upsert_setting(settings, "untested", "global_illumination_quality", "medium");
             upsert_setting(settings, "untested", "volumetrics_quality", "low");
@@ -926,6 +940,7 @@ fn push_nvidia_quality_tier(settings: &mut Vec<(String, String, String)>, preset
             upsert_setting(settings, "untested", "water_quality", "medium");
         }
         Preset::Balanced => {
+            upsert_setting(settings, "untested", "vrs_enabled", "off");
             upsert_setting(settings, "untested", "lighting_quality", "medium");
             upsert_setting(settings, "untested", "global_illumination_quality", "medium");
             upsert_setting(settings, "untested", "volumetrics_quality", "medium");
@@ -1197,6 +1212,13 @@ mod tests {
         let rec_hh16 = recommend(&handheld_16gb, Preset::Balanced, &amdnr);
         assert_eq!(ps1_val(&rec_hh16, "LARP_PACK_COPIES"), Some("1"));
         assert_eq!(ps1_val(&rec_hh16, "LARP_ALIAS_SHARE"), Some("1"));
+        assert_eq!(ps1_val(&rec_hh16, "LARP_KEPT_MIPS_MB"), Some("128"));
+        assert_eq!(ps1_val(&rec_hh8, "LARP_KEPT_MIPS_MB"), Some("128"));
+        assert_eq!(ps1_val(&rec_8gb, "LARP_KEPT_MIPS_MB"), Some("128"));
+        assert_eq!(ps1_val(&rec_12288, "LARP_KEPT_MIPS_MB"), Some("256"));
+        assert_eq!(ps1_val(&rec_below_14k, "LARP_KEPT_MIPS_MB"), Some("256"));
+        assert_eq!(ps1_val(&rec_at_14k, "LARP_KEPT_MIPS_MB"), Some("256"));
+        assert_eq!(ps1_val(&rec_unknown, "LARP_KEPT_MIPS_MB"), Some("256"));
 
         // >= 16 GB discrete AMD GPUs (e.g. 16_191 MiB RX 9070 XT) disable both copy-packing and alias-sharing (0),
         // keep VRS OFF across all 3 presets (including verified RDNA 4 X3D Balanced), and never contradict in reasons.
@@ -1234,12 +1256,12 @@ mod tests {
     }
 
     #[test]
-    fn amd_antilag2_defaults_off_without_fg_and_on_with_fg() {
+    fn amd_antilag2_always_defaults_off() {
         assert_eq!(default_amd_antilag2("off"), "off");
         assert_eq!(default_amd_antilag2(" OFF "), "off");
-        assert_eq!(default_amd_antilag2("on"), "on");
-        assert_eq!(default_amd_antilag2("2x"), "on");
-        assert_eq!(default_amd_antilag2("3x"), "on");
+        assert_eq!(default_amd_antilag2("on"), "off");
+        assert_eq!(default_amd_antilag2("2x"), "off");
+        assert_eq!(default_amd_antilag2("3x"), "off");
 
         let amdnr = absent_amdnr();
         let rx9070xt = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 16_384);
@@ -1312,9 +1334,13 @@ mod tests {
             assert_eq!(ini_val(&bal, "untested", "lighting_quality"), Some("medium"), "{name} Balanced lighting");
             assert_eq!(ini_val(&bal, "untested", "bvh_quality"), Some("medium"), "{name} Balanced bvh");
             assert_eq!(ini_val(&bal, "untested", "water_quality"), Some("medium"), "{name} Balanced water");
-            assert_eq!(ini_val(&bal, "untested", "vrs_enabled"), None, "{name} Balanced must not force vrs_enabled=off");
+            assert_eq!(ini_val(&bal, "untested", "vrs_enabled"), Some("off"), "{name} Balanced must emit vrs_enabled=off");
+
+            let perf = recommend(&specs, Preset::MaxFps, &amdnr);
+            assert_eq!(ini_val(&perf, "untested", "vrs_enabled"), Some("off"), "{name} MaxFps must emit vrs_enabled=off");
 
             let ultra = recommend(&specs, Preset::UltraRr, &amdnr);
+            assert_eq!(ini_val(&ultra, "untested", "vrs_enabled"), Some("off"), "{name} UltraRr must emit vrs_enabled=off");
             assert_eq!(ps1_val(&ultra, "LARP_DLSS_PRESET"), Some("K"), "{name} UltraRr DLSS preset");
             assert_eq!(ini_val(&ultra, "picture", "sync_interval"), Some("1"), "{name} UltraRr sync_interval");
             assert_eq!(ini_val(&ultra, "picture", "ray_reconstruction"), Some("on"), "{name} UltraRr RR");

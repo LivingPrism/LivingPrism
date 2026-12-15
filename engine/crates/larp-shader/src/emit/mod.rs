@@ -137,7 +137,7 @@ pub use lower::{
     heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4,
     host_is_rdna2, host_is_rdna4, host_max_wave, host_nvidia, host_uses_wave32,
     plain_ints_enabled, set_host_amd, set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave,
-    set_host_min_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
+    set_host_min_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4, uav_fences_enabled,
 };
 
 /// Whether CFG-disjoint ray-query sites with identical static flags may reuse
@@ -217,17 +217,106 @@ thread_local! {
     /// For tests on this thread: overrides `LARP_W32_BARRIER_OPT` without racing on env vars.
     pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_OPT_SPLIT_EFFECTS`.
+    pub(crate) static TEST_OPT_SPLIT_EFFECTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_PROMOTE_RAW_ALIGN`.
+    pub(crate) static TEST_PROMOTE_RAW_ALIGN: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_LICM_SRV_LOADS`.
+    pub(crate) static TEST_LICM_SRV_LOADS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_COALESCE_STORES`.
+    pub(crate) static TEST_COALESCE_STORES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_SKIP_GATES`.
+    pub(crate) static TEST_SKIP_GATES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Parses `LARP_W32_BARRIER_OPT`: default ON (`true`) on NVIDIA Wave32 hosts;
+/// Parses a boolean toggle that defaults to ON (`true`);
 /// `0`/`off`/`false`/`no` (case and whitespace insensitive) disables it.
-fn w32_requested(value: Option<&std::ffi::OsStr>) -> bool {
+fn bool_switch_default_on(value: Option<&std::ffi::OsStr>) -> bool {
     !value.and_then(|v| v.to_str()).is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
             "0" | "off" | "false" | "no"
         )
     })
+}
+
+/// Parses `LARP_W32_BARRIER_OPT`: default ON (`true`) on NVIDIA Wave32 hosts;
+/// `0`/`off`/`false`/`no` (case and whitespace insensitive) disables it.
+fn w32_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    bool_switch_default_on(value)
+}
+
+/// `LARP_OPT_SPLIT_EFFECTS`: separates LDS (`addrspace(3)`) stores/atomics
+/// (`WritesLds`) and texture stores (`WritesTex`) from global buffer UAV writes
+/// (`WritesMem`), keeping `dx.op.barrier` as a full barrier across all domains.
+/// Default ON; set `0`/`off`/`false`/`no` to revert to a single global write effect.
+pub fn opt_split_effects_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_SPLIT_EFFECTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bool_switch_default_on(std::env::var_os("LARP_OPT_SPLIT_EFFECTS").as_deref())
+    })
+}
+
+/// `LARP_PROMOTE_RAW_ALIGN`: promotes standalone and coalesced raw-buffer
+/// `rawBufferLoad`/`rawBufferStore` alignment (`align=4 -> 8/16`) using
+/// `known_align(addr, 12)` capped at natural vector width (`8` for v2, `16` for v3/v4).
+/// Default ON; set `0`/`off`/`false`/`no` to disable.
+pub fn promote_raw_align_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PROMOTE_RAW_ALIGN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bool_switch_default_on(std::env::var_os("LARP_PROMOTE_RAW_ALIGN").as_deref())
+    })
+}
+
+/// `LARP_LICM_SRV_LOADS`: hoists loop-invariant header-resident read-only SRV
+/// `rawBufferLoad`s (including table-CBV loads) out of natural loops containing
+/// zero global buffer writes and zero barriers, respecting `MAX_LOOP_LIVE_INS`.
+/// Default ON; set `0`/`off`/`false`/`no` to disable.
+pub fn licm_srv_loads_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LICM_SRV_LOADS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bool_switch_default_on(std::env::var_os("LARP_LICM_SRV_LOADS").as_deref()))
+}
+
+/// `LARP_COALESCE_STORES`: vectorizes contiguous non-wrapping plain-UAV
+/// `dx.op.rawBufferStore.{i32,f32}` sequences into single `mask=3/7/15` stores
+/// with promoted alignment (`8`/`16`) when no intervening reads/writes/barriers exist.
+/// Default ON; set `0`/`off`/`false`/`no` to disable.
+pub fn coalesce_stores_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COALESCE_STORES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bool_switch_default_on(std::env::var_os("LARP_COALESCE_STORES").as_deref()))
+}
+
+/// `LARP_SKIP_GATES`: gates pure select-only cones behind `WaveActiveAnyTrue`
+/// branches in non-pixel shaders (`bitcode::opt::GATES`, bit 512 of `LARP_SHADER_OPT`).
+/// Never runs on pixel shaders. Default ON; set `0`/`off`/`false`/`no` to disable.
+pub fn skip_gates_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_GATES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bool_switch_default_on(std::env::var_os("LARP_SKIP_GATES").as_deref()))
 }
 
 /// Reads the `LARP_W32_BARRIER_OPT` toggle (default ON unless `0`/`off`/`false`/`no`).
@@ -346,7 +435,13 @@ pub fn join_edges() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let mut bits = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+        if !bool_switch_default_on(std::env::var_os("LARP_SKIP_GATES").as_deref()) {
+            bits &= !bitcode::opt::GATES;
+        }
+        bits
+    })
 }
 
 #[cfg(test)]
@@ -356,6 +451,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// For tests on this thread: overrides `LARP_AMD_FAST_FP` without racing on env vars.
     pub(super) static TEST_AMD_FAST_FP: std::cell::Cell<Option<Option<bool>>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_NVIDIA_STRICT_FP` without racing on env vars.
+    pub(super) static TEST_NVIDIA_STRICT_FP: std::cell::Cell<Option<Option<bool>>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -419,6 +517,57 @@ pub fn amd_strict_fp() -> bool {
         *ASKED.get_or_init(|| read_amd_fast_fp(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()))
     };
     strict_fp_for(lower::host_is_amd(), lower::host_is_amd_rdna4(), asked)
+}
+
+/// `LARP_NVIDIA_STRICT_FP` as read: `Some(true)` for `1`/`on`/`true`/`yes`,
+/// `Some(false)` for `0`/`off`/`false`/`no`, `None` unset or anything else (host default).
+fn read_nvidia_strict_fp(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// [`nvidia_strict_fp`] of a host (`is_amd`) and `LARP_NVIDIA_STRICT_FP` as read:
+/// default ON on non-AMD hosts (`!is_amd`), OFF on AMD hosts (which use [`amd_strict_fp`]).
+fn nvidia_strict_fp_for(is_amd: bool, override_val: Option<bool>) -> bool {
+    !is_amd && override_val.unwrap_or(true)
+}
+
+/// Whether a non-AMD (NVIDIA / Intel / WARP) host uses NaN/Inf-safe fast float math
+/// (`0x18` = `nsz | arcp`, omitting `UnsafeAlgebra`/`nnan`/`ninf`, instead of full `0x1f`)
+/// in [`bitcode::Module::write`].
+///
+/// Default ON on non-AMD hosts (`LARP_NVIDIA_STRICT_FP` unset or `1`): prevents
+/// `ptxas`/`nvwgf2umx` from stripping NaN guards (distant NPC dark spots on RTX 4060
+/// and Blackwell `610.88` miscompiles). Set `LARP_NVIDIA_STRICT_FP=0` to opt out.
+/// Always returns `false` on AMD hosts (which are controlled by [`amd_strict_fp`]).
+pub fn nvidia_strict_fp() -> bool {
+    #[cfg(test)]
+    let asked = match TEST_NVIDIA_STRICT_FP.get() {
+        Some(v) => v,
+        None => {
+            static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            *ASKED.get_or_init(|| {
+                read_nvidia_strict_fp(std::env::var("LARP_NVIDIA_STRICT_FP").ok().as_deref())
+            })
+        }
+    };
+    #[cfg(not(test))]
+    let asked = {
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            read_nvidia_strict_fp(std::env::var("LARP_NVIDIA_STRICT_FP").ok().as_deref())
+        })
+    };
+    nvidia_strict_fp_for(lower::host_is_amd(), asked)
+}
+
+/// Whether [`bitcode::Module::write`] emits safe `0x18` (`nsz | arcp`, without
+/// `UnsafeAlgebra`/`nnan`/`ninf`) for fast float arithmetic on this host.
+pub(super) fn safe_fast_fp() -> bool {
+    amd_strict_fp() || nvidia_strict_fp()
 }
 
 pub(super) fn parse_selective_fast_fp(value: Option<&str>) -> bool {
@@ -1933,6 +2082,29 @@ mod no_live_quads_tests {
         assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
         assert_eq!(read_amd_fast_fp(Some("yes")), None);
         assert_eq!(read_amd_fast_fp(None), None);
+    }
+
+    /// Safe NVIDIA FP (`0x18` = `nsz | arcp`) is active by default on non-AMD hosts,
+    /// registered in `crate::SWITCHES`, overrideable via `LARP_NVIDIA_STRICT_FP=0`/`1`,
+    /// and always false on AMD (which is governed by `amd_strict_fp`).
+    #[test]
+    fn nvidia_strict_fp_defaults_on_non_amd_and_is_in_switches() {
+        use super::{nvidia_strict_fp_for, read_nvidia_strict_fp};
+        assert!(crate::SWITCHES.contains(&"LARP_NVIDIA_STRICT_FP"));
+        assert!(crate::SWITCHES.contains(&"LARP_UAV_FENCES"));
+        assert!(nvidia_strict_fp_for(false, None));
+        assert!(nvidia_strict_fp_for(false, Some(true)));
+        assert!(!nvidia_strict_fp_for(false, Some(false)));
+        assert!(!nvidia_strict_fp_for(true, None));
+        assert!(!nvidia_strict_fp_for(true, Some(true)));
+        assert!(!nvidia_strict_fp_for(true, Some(false)));
+        assert_eq!(read_nvidia_strict_fp(Some(" 1 ")), Some(true));
+        assert_eq!(read_nvidia_strict_fp(Some("on")), Some(true));
+        assert_eq!(read_nvidia_strict_fp(Some("0")), Some(false));
+        assert_eq!(read_nvidia_strict_fp(Some("OFF")), Some(false));
+        assert_eq!(read_nvidia_strict_fp(Some("false")), Some(false));
+        assert_eq!(read_nvidia_strict_fp(Some("maybe")), None);
+        assert_eq!(read_nvidia_strict_fp(None), None);
     }
 
     #[test]

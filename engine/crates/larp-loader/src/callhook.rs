@@ -13,7 +13,9 @@
 //! ([`Regs`]), restores everything, runs the bytes it replaced (an entry
 //! hook's prologue; nothing for a call site) and jumps on to the original
 //! code: the title sees the same registers, flags and stack as without it.
-//! The routine runs on a 16-byte aligned stack with its shadow space.
+//! The routine runs on a 16-byte aligned stack with its shadow space, also
+//! when the hooked place is inside a function body (the thunk aligns it;
+//! ported from `gimzzy/GimzzyLarp@48e884ba`, GPL-3.0-or-later).
 //!
 //! A routine may replace [`Regs::ret`] (the return address of the call
 //! being made) with an [`after_stub`]: the function then returns there,
@@ -60,19 +62,28 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    // pushfq; push rax, rcx, rdx, r8, r9, r10, r11: `Regs` at rsp.
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
-    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    c.extend([0x48, 0x89, 0xE1]); // mov rcx, rsp: the saved registers
+    // Align rsp to 16 bytes regardless of entry alignment (rsp = 8 mod 16 at
+    // function entry, or any alignment inside a function body such as
+    // `joinwake::ended` inside `TaskGraph_WaitAndReset`). Callee-saved `rbx`
+    // holds the unaligned rsp; flags altered by `and` were saved above.
+    c.extend([0x53]); // push rbx
+    c.extend([0x48, 0x89, 0xE3]); // mov rbx, rsp
+    c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80 (xmm0-5 + 32-byte shadow space; rsp = 0 mod 16 at call)
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
     }
-    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
     }
-    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
+    c.extend([0x48, 0x89, 0xDC]); // mov rsp, rbx
+    c.extend([0x5B]); // pop rbx
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
@@ -340,5 +351,51 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn routine_entry_is_abi_aligned_at_an_entry_and_inside_a_body() {
+        use std::sync::atomic::AtomicU64;
+
+        static ALIGN_SEEN: AtomicU64 = AtomicU64::new(99);
+        static RCX_SEEN: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn routine(regs: *mut Regs) {
+            RCX_SEEN.store(regs as u64, Ordering::Relaxed);
+        }
+
+        let run = |extra: u8| -> u64 {
+            // Probe: record rsp mod 16 into ALIGN_SEEN, then tail-jump to routine.
+            let mut probe = vec![0x48, 0x89, 0xE0, 0x83, 0xE0, 0x0F]; // mov rax,rsp; and eax,15
+            probe.extend([0x48, 0xBA]); // mov rdx, &ALIGN_SEEN
+            probe.extend((&ALIGN_SEEN as *const AtomicU64 as u64).to_le_bytes());
+            probe.extend([0x48, 0x89, 0x02]); // mov [rdx], rax
+            probe.extend([0x48, 0xB8]); // mov rax, routine
+            probe.extend((routine as *const () as usize as u64).to_le_bytes());
+            probe.extend([0xFF, 0xE0]); // jmp rax (tail call preserves rsp)
+            let probe_at = place(&ALIGN_SEEN as *const AtomicU64 as usize, &probe).expect("probe");
+            let ret_at = place(&ALIGN_SEEN as *const AtomicU64 as usize, &[0xC3]).expect("ret");
+            let thunk_at =
+                place(&ALIGN_SEEN as *const AtomicU64 as usize, &before_thunk(probe_at, &[], ret_at)).expect("thunk");
+            let mut caller = vec![0x48, 0x83, 0xEC, extra]; // sub rsp, extra
+            caller.extend([0x48, 0xB8]);
+            caller.extend((thunk_at as u64).to_le_bytes()); // mov rax, thunk
+            caller.extend([0xFF, 0xD0]); // call rax
+            caller.extend([0x48, 0x83, 0xC4, extra, 0xC3]); // add rsp, extra; ret
+            let caller_at = place(&ALIGN_SEEN as *const AtomicU64 as usize, &caller).expect("caller");
+            // SAFETY: generated code preserves all callee-saved registers.
+            let f: extern "C" fn() = unsafe { std::mem::transmute::<usize, extern "C" fn()>(caller_at) };
+            ALIGN_SEEN.store(99, Ordering::Relaxed);
+            f();
+            ALIGN_SEEN.load(Ordering::Relaxed)
+        };
+
+        // At routine entry Win64 ABI requires rsp == 8 mod 16 (return address pushed).
+        // `extra = 8` mimics a function entry (rsp == 8 mod 16 entering thunk);
+        // `extra = 0` mimics an interior hook (rsp == 0 mod 16 entering thunk, e.g. joinwake::ended).
+        assert_eq!(run(8), 8, "function entry");
+        assert_eq!(run(0), 8, "inside a function body");
+        assert_ne!(RCX_SEEN.load(Ordering::Relaxed), 0);
     }
 }

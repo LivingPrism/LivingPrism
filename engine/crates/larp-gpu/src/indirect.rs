@@ -119,8 +119,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (id.x < eff_count) {
             uint stride_words = stride / 4u;
             uint src_at = (args_offset / 4u) + id.x * stride_words;
-            uint vcount = (src_args[src_at] / 3u) * 6u;
-            uint icount = src_args[src_at + 1u];
+            uint raw_v = src_args[src_at];
+            uint raw_i = src_args[src_at + 1u];
+            uint vcount = (raw_v >= MOST_DRAW || raw_i >= MOST_DRAW) ? 0u : ((raw_v / 3u) * 6u);
+            uint icount = (vcount == 0u) ? 0u : min(raw_i, (1u << 26) / max(vcount, 1u));
             if ((has_count & 32u) != 0) {
                 int start_idx = max(0, int(src_args[src_at + 2u]) + asint(src_args[src_at + 3u]));
                 uint svert = (uint(start_idx) / 3u) * 6u;
@@ -169,11 +171,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
         orig = uint3(want.x, want.y, 0u);
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (a window checker found 90 records of 2^24
-        // vertices in one list).
-        if (want.x >= MOST_DRAW) {
+        // A record of MOST_DRAW vertices/indices OR instances (or more) is
+        // no draw of the title's (an uninitialized/garbage slot such as
+        // 0xCDCDCDCD or 2^24 vertices at world entry in
+        // VS_DistantWindowEmissivesDeferred): it runs empty and charges nothing.
+        if (want.x >= MOST_DRAW || want.y >= MOST_DRAW) {
             want = uint2(0, 0);
         }
         uint count = want.x;
@@ -491,6 +493,134 @@ fn validate_layout(
 pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+
+/// Records, in `list`, the non-destructive clamp of `records` indirect draw
+/// records (`kind` 0 = `DRAW` or 1 = `INDEXED`, stride `stride` bytes) at
+/// `src` (and optional `count` buffer) into device-local scratch memory
+/// followed by [`crate::barriers::Wait::ClampAfter`]. Guards against
+/// uninitialized/garbage draw counts (`>= 2^23` vertices/indices or instances,
+/// `> 2^26` vertex-instances/record, `> 2^27`/list) such as world-entry
+/// `VS_DistantWindowEmissivesDeferred` (`81749e9de9a48b7b`) stalls that
+/// otherwise trigger Windows 2s TDR (`0x887A0006`).
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (kind, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
+/// Policy for GPU clamping of non-rect `DRAW`/`INDEXED` indirect executions
+/// (`LARP_CLAMP_INDIRECT_DRAWS=auto|1|0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawClampMode {
+    /// `0`/`off`/`false`/`no`: run raw (unsafe at world entry / newly created buffers).
+    Off,
+    /// `auto` (default): clamp ALL `DRAW`/`INDEXED` indirect draws during the
+    /// 180-frame 3D world-entry & frame-reset window, on any newly-created
+    /// shadow buffer (`born_frame` within 16 frames), and unconditionally on
+    /// `VS_DistantWindowEmissivesDeferred` (`81749e9de9a48b7b`). Zero
+    /// steady-state FPS cost while maintaining 100% world-entry TDR immunity.
+    Auto,
+    /// `1`/`on`/`true`/`yes`/`all`: clamp every `DRAW`/`INDEXED` indirect draw.
+    All,
+}
+
+fn parse_draw_clamp_mode(raw: Option<&str>) -> DrawClampMode {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DrawClampMode::Auto;
+    };
+    if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        DrawClampMode::Off
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("all")
+    {
+        DrawClampMode::All
+    } else {
+        DrawClampMode::Auto
+    }
+}
+
+/// Frames after first 3D world entry or a frame reset during which ALL
+/// `DRAW`/`INDEXED` indirect draws are clamped.
+const DRAW_CLAMP_WINDOW_FRAMES: u64 = 180;
+/// Frames after a `Shadow` buffer's creation during which any `DRAW`/`INDEXED`
+/// indirect draw reading it is clamped.
+const NEW_SHADOW_CLAMP_FRAMES: u64 = 16;
+
+static CLAMP_UNTIL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FIRST_3D_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arms a [`DRAW_CLAMP_WINDOW_FRAMES`]-frame window during which all
+/// `DRAW`/`INDEXED` indirect draws are clamped (called on frame resets and
+/// first 3D world entry).
+pub(crate) fn arm_draw_clamp_window() {
+    let until = crate::frame::current().saturating_add(DRAW_CLAMP_WINDOW_FRAMES);
+    CLAMP_UNTIL_FRAME.fetch_max(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn draw_clamp_mode() -> DrawClampMode {
+    static MODE: std::sync::OnceLock<DrawClampMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_draw_clamp_mode(std::env::var("LARP_CLAMP_INDIRECT_DRAWS").ok().as_deref());
+        tracing::info!(?mode, "indirect draws: GPU argument clamp policy (LARP_CLAMP_INDIRECT_DRAWS)");
+        mode
+    })
+}
+
+/// Pure decision helper for whether a non-rect `DRAW`/`INDEXED` indirect draw
+/// should run through [`bound`].
+#[inline]
+fn should_clamp_draw_with(
+    mode: DrawClampMode,
+    frame: u64,
+    clamp_until: u64,
+    shadow_born: u64,
+    first_stage_hash: Option<&str>,
+) -> bool {
+    match mode {
+        DrawClampMode::Off => false,
+        DrawClampMode::All => true,
+        DrawClampMode::Auto => {
+            first_stage_hash == Some("81749e9de9a48b7b")
+                || frame <= clamp_until
+                || frame.saturating_sub(shadow_born) <= NEW_SHADOW_CLAMP_FRAMES
+        }
+    }
+}
+
+/// Whether this non-rect `DRAW`/`INDEXED` indirect execution should run through
+/// [`bound`].
+pub(crate) fn should_clamp_draw(shadow_born: u64, first_stage_hash: Option<&str>) -> bool {
+    let mode = draw_clamp_mode();
+    if mode != DrawClampMode::Auto {
+        return mode == DrawClampMode::All;
+    }
+    if crate::pipeline::is_active_3d()
+        && !FIRST_3D_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+        && !FIRST_3D_ARMED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        arm_draw_clamp_window();
+    }
+    let frame = crate::frame::current();
+    let clamp_until = CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    should_clamp_draw_with(mode, frame, clamp_until, shadow_born, first_stage_hash)
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -815,6 +945,11 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // Flush any buffered enhanced barriers strictly BEFORE dispatching the
+    // clamp compute shader so widened producer UAV->SRV barriers execute
+    // before `record_clamp_at` reads `src`/`count` (fixes `0x887A0006` race on
+    // clamps #2..#N in the same HostList under `LARP_COALESCE_LIST_BARRIERS`).
+    list.flush_pending_barriers();
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         list.mark_gpu_work();
@@ -1444,6 +1579,29 @@ mod tests {
         assert_eq!(validate_layout((1, 16, 1), 0, None), None);
         assert_eq!(validate_layout((0, 16, 1), 2, None), None);
         assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+    }
+
+    #[test]
+    fn draw_clamp_policy_covers_world_entry_new_buffers_and_window_emissives() {
+        use super::{DrawClampMode, parse_draw_clamp_mode, should_clamp_draw_with};
+        assert_eq!(parse_draw_clamp_mode(None), DrawClampMode::Auto);
+        assert_eq!(parse_draw_clamp_mode(Some("auto")), DrawClampMode::Auto);
+        assert_eq!(parse_draw_clamp_mode(Some("0")), DrawClampMode::Off);
+        assert_eq!(parse_draw_clamp_mode(Some("off")), DrawClampMode::Off);
+        assert_eq!(parse_draw_clamp_mode(Some("1")), DrawClampMode::All);
+        assert_eq!(parse_draw_clamp_mode(Some("all")), DrawClampMode::All);
+
+        // Auto: steady-state old buffer on ordinary draw stays raw (zero FPS cost).
+        assert!(!should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, 500, Some("1111111111111111")));
+        // Auto: inside world-entry/reset window clamps ALL indirect draws.
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 850, 900, 500, Some("1111111111111111")));
+        // Auto: newly created shadow buffer (<= 16 frames old) clamps even in steady state.
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, 990, Some("1111111111111111")));
+        // Auto: VS_DistantWindowEmissivesDeferred always clamps.
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, 10, Some("81749e9de9a48b7b")));
+        // Explicit Off/All overrides.
+        assert!(!should_clamp_draw_with(DrawClampMode::Off, 10, 900, 10, Some("81749e9de9a48b7b")));
+        assert!(should_clamp_draw_with(DrawClampMode::All, 5000, 0, 0, Some("1111111111111111")));
     }
 
     #[test]

@@ -216,6 +216,33 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COALESCE_LIST_BARRIERS",
     "LARP_SMART_TIER1_REPS",
     "LARP_DEFER_CACHED_COMPUTE",
+    // Beta 8 runtime-only performance / scheduling / barrier / HLE switches:
+    "LARP_KEEP_SRV_LAYOUT",
+    "LARP_BARRIER_RAR_WAR",
+    "LARP_FUSE_TAIL_BARRIERS",
+    "LARP_COPY_EARLY_MIN_KB",
+    "LARP_HEAPFEED_GAP",
+    "LARP_THIN_YIELD_TO_DUE",
+    "LARP_THIN_DUE_LARGEST",
+    "LARP_JOIN_WAKE",
+    "LARP_WAIT_SPIN_US",
+    // Beta 8 frame stability & zero-oscillation pacer switches:
+    "LARP_TIMER_RES_US",
+    "LARP_PROCESS_PRIORITY",
+    "LARP_PRECISE_SLEEP",
+    "LARP_GPU_HIGH_PRIORITY",
+    "LARP_LATE_MOST",
+    "LARP_WAITABLE_SWAPCHAIN",
+    "LARP_ASYNC_PRESENT",
+    "LARP_EVEN_PACING",
+    "LARP_PRESENT_PACE_FPS",
+    // Beta 8 sharp roads, sampler bias/anisotropy, mip drain & selfie readback switches:
+    "LARP_SECONDARY_BIAS",
+    "LARP_ANISOTROPY",
+    "LARP_DRAIN_BUDGET_MB",
+    "LARP_WHOLE_LEVELS_STAY",
+    "LARP_READBACKS_WHOLE",
+    "LARP_RT_REHYDRATE_DEDUP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];
@@ -1265,5 +1292,51 @@ mod tests {
             affects_blobs(OsStr::new("LARP_FMA_SPLIT")),
             "LARP_FMA_SPLIT changes DXIL translation and must affect manifest identity"
         );
+    }
+
+    #[test]
+    fn beta8_frame_stability_knobs_do_not_change_manifest_identity() {
+        for var in [
+            "LARP_TIMER_RES_US",
+            "LARP_PROCESS_PRIORITY",
+            "LARP_PRECISE_SLEEP",
+            "LARP_GPU_HIGH_PRIORITY",
+            "LARP_LATE_MOST",
+            "LARP_WAITABLE_SWAPCHAIN",
+            "LARP_ASYNC_PRESENT",
+            "LARP_EVEN_PACING",
+            "LARP_PRESENT_PACE_FPS",
+        ] {
+            assert!(
+                RUNTIME_ONLY.contains(&var),
+                "{var} must be listed in RUNTIME_ONLY"
+            );
+            assert!(
+                !affects_blobs(OsStr::new(var)),
+                "{var} must not invalidate warm-manifest-v1.bin"
+            );
+        }
+    }
+
+    #[test]
+    fn beta8_sharp_roads_and_readback_knobs_do_not_change_manifest_identity() {
+        for var in [
+            "LARP_MIP_BIAS",
+            "LARP_SECONDARY_BIAS",
+            "LARP_ANISOTROPY",
+            "LARP_DRAIN_BUDGET_MB",
+            "LARP_WHOLE_LEVELS_STAY",
+            "LARP_READBACKS_WHOLE",
+            "LARP_RT_REHYDRATE_DEDUP",
+        ] {
+            assert!(
+                RUNTIME_ONLY.contains(&var),
+                "{var} must be listed in RUNTIME_ONLY"
+            );
+            assert!(
+                !affects_blobs(OsStr::new(var)),
+                "{var} must not invalidate warm-manifest-v1.bin"
+            );
+        }
     }
 }

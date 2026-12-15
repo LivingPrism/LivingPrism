@@ -421,7 +421,14 @@ impl Pending {
             }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            if let Some(pso) = made {
+                // Never drop a warmed/COLD_BG driver PSO inline while GPU flights
+                // are active: `host::retire` drops immediately when the GPU is idle
+                // (startup prewarm) and defers past in-flight fences during active
+                // rendering so `amdxc64` never tears down PSO state concurrently
+                // with live submissions.
+                crate::host::retire(ReleasedPipeline(pso));
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
         }
         notify_done();
@@ -711,7 +718,7 @@ const DEFAULT_RESIDENT_PIPELINE_BYTES: u64 = 256 << 10;
 /// Idle grace frames before LRU evicts a resident graphics pipeline under cap.
 const EVICT_IDLE_FRAMES: u64 = 60;
 /// Tighter idle floor used only if the 60-frame pass still exceeds `cap`.
-const EVICT_PRESSURE_IDLE_FRAMES: u64 = 4;
+const EVICT_PRESSURE_IDLE_FRAMES: u64 = 30;
 /// Frames an evicted raw `*mut HostPipeline` waits in CPU quarantine before GPU
 /// fence retirement (`crate::host::retire`), guaranteeing no recording thread
 /// (even if preempted across several frames) still holds a `&HostPipeline`
@@ -745,6 +752,12 @@ struct ResidentEntry {
     pending: Weak<Pending>,
     bytes: u64,
 }
+
+/// Released warmup/`COLD_BG` [`HostPipeline`] passed to `crate::host::retire`
+/// so driver PSO teardown never runs inline while GPU submissions are in flight.
+struct ReleasedPipeline(#[allow(dead_code)] HostPipeline);
+// SAFETY: D3D12 PSO and root-signature COM interfaces are free-threaded.
+unsafe impl Send for ReleasedPipeline {}
 
 /// Evicted [`HostPipeline`] held as a raw pointer in quarantine and then passed
 /// to `crate::host::retire` for post-fence GPU release.
@@ -1624,20 +1637,76 @@ fn bg_prewarm_enabled() -> bool {
     bg_prewarm_mode() != BgPrewarmMode::Off
 }
 
-/// True while the host is rendering active 3D gameplay (`>= 400` draws/frame),
-/// false in menus, pause screens, and loading screens (`< 250` draws/frame).
-static ACTIVE_3D_GAMEPLAY: AtomicBool = AtomicBool::new(false);
+/// Packed 3D-gameplay activity state for `BgPrewarmMode::IdleOnly`:
+/// - `STATE_IDLE (0)`: menus/pause; `COLD_BG` may warm deferred blobs.
+/// - `STATE_ACTIVE_3D (1)`: active 3D gameplay (or initial loading-to-world transition),
+///   0 consecutive low-draw windows.
+/// - `STATE_ACTIVE_3D_LOW1 (2)`: active 3D gameplay with 1 low-draw (`< 100` draws/frame)
+///   meter window; requires a 2nd consecutive low-draw window before resuming `COLD_BG`.
+///
+/// Packing the active flag and low-draw streak into one atomic lets the `2 -> 0`
+/// idle transition use a single CAS so a concurrent [`note_3d_activity`] store of `1`
+/// can never be overwritten back to `STATE_IDLE`.
+static ACTIVE_3D_STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
+const STATE_IDLE: u8 = 0;
+const STATE_ACTIVE_3D: u8 = 1;
+const STATE_ACTIVE_3D_LOW1: u8 = 2;
+const COLD_BG_PAUSE_DRAWS: f64 = 400.0;
+const COLD_BG_IDLE_DRAWS: f64 = 100.0;
 
-/// Updates active-3D-gameplay detection from the host's 1-second draw-rate meter
-/// so `BgPrewarmMode::IdleOnly` pauses `COLD_BG` during 3D gameplay and resumes
-/// immediately on pause/menus/loading screens.
+#[inline]
+fn active_3d_gameplay() -> bool {
+    ACTIVE_3D_STATE.load(Ordering::Acquire) != STATE_IDLE
+}
+
+/// Lock-free check whether 3D gameplay is already active (`STATE_ACTIVE_3D`).
+/// Allows hot per-list draw counters to bypass cross-core `FRAME_DRAWS_COUNT`
+/// atomics during steady-state 3D rendering.
+#[inline]
+pub(crate) fn is_active_3d() -> bool {
+    ACTIVE_3D_STATE.load(Ordering::Relaxed) == STATE_ACTIVE_3D
+}
+
+/// Fast lock-free signal that 3D world rendering (an RT build, high-draw 3D frame,
+/// or render-phase completion entering the 3D world) is active. Immediately pauses
+/// `BgPrewarmMode::IdleOnly` `COLD_BG` with zero 5-second `Meter::second` blind window.
+pub(crate) fn note_3d_activity() {
+    if ACTIVE_3D_STATE.load(Ordering::Relaxed) != STATE_ACTIVE_3D {
+        ACTIVE_3D_STATE.store(STATE_ACTIVE_3D, Ordering::Release);
+    }
+}
+
+/// Updates active-3D-gameplay detection from the host's draw-rate meter (or an
+/// immediate `note_3d_activity` trigger with `draws_per_frame >= 400.0`) so
+/// `BgPrewarmMode::IdleOnly` pauses `COLD_BG` immediately on 3D activity and
+/// only resumes after 2 consecutive low-draw (`< 100` draws/frame) windows.
 pub(crate) fn note_frame_draws(draws_per_frame: f64) {
-    if draws_per_frame >= 400.0 {
-        ACTIVE_3D_GAMEPLAY.store(true, Ordering::Relaxed);
-    } else if draws_per_frame < 250.0 {
-        if ACTIVE_3D_GAMEPLAY.swap(false, Ordering::Relaxed) {
+    if draws_per_frame >= COLD_BG_PAUSE_DRAWS {
+        note_3d_activity();
+    } else if draws_per_frame < COLD_BG_IDLE_DRAWS {
+        let cur = ACTIVE_3D_STATE.load(Ordering::Acquire);
+        if cur == STATE_ACTIVE_3D {
+            let _ = ACTIVE_3D_STATE.compare_exchange(
+                STATE_ACTIVE_3D,
+                STATE_ACTIVE_3D_LOW1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        } else if cur >= STATE_ACTIVE_3D_LOW1
+            && ACTIVE_3D_STATE
+                .compare_exchange(cur, STATE_IDLE, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             InWorldWork::Any.signal().notify_all();
         }
+    } else if ACTIVE_3D_STATE.load(Ordering::Acquire) == STATE_ACTIVE_3D_LOW1 {
+        // Mid-range draw rate [100, 400): stay paused and reset any partial idle streak.
+        let _ = ACTIVE_3D_STATE.compare_exchange(
+            STATE_ACTIVE_3D_LOW1,
+            STATE_ACTIVE_3D,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -2848,13 +2917,21 @@ fn world_load_admits(p: &Pending) -> bool {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked, WORLD_LOAD_MAX) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+/// Whether [`world_load_admits`] should refresh the commit guard at `marked`
+/// creations (`larpcity/larp` #6845): only below `cap` and on each
+/// [`DRAWN_COMMIT_CHECK_STRIDE`] boundary, so once the world load reaches
+/// `cap` subsequent pipeline creations never poll `system_commit()`.
+fn world_load_reads_commit(marked: u64, cap: u64) -> bool {
+    marked < cap && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
@@ -3135,6 +3212,12 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
+    // Pause `IdleOnly` `COLD_BG` BEFORE lifting the render-phase gate so the
+    // initial loading-to-world transition never launches concurrent `amdxc64`
+    // background PSO builds on top of the first 3D / RT frames; `COLD_BG` only
+    // resumes once the player later sits in a genuine low-draw menu (`>= 2`
+    // consecutive `< 100` draws/frame windows).
+    note_3d_activity();
     PHASES_DONE.store(true, Ordering::Release);
     wake_workers();
     super::shed_dxil();
@@ -3806,8 +3889,8 @@ fn next(worker: usize, hold_role: Option<(usize, usize)>) -> Option<(Arc<Pending
                     return Some(item);
                 }
                 if can_cold_bg && !queue.cold_bg.is_empty() {
-                    let paused_for_3d = bg_prewarm_mode() == BgPrewarmMode::IdleOnly
-                        && ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed);
+                    let paused_for_3d =
+                        bg_prewarm_mode() == BgPrewarmMode::IdleOnly && active_3d_gameplay();
                     let fast_pause = !bg_cold_live_gameplay_ready(
                         bulk_compiling(),
                         PHASES_HOOKED.load(Ordering::Relaxed),
@@ -3841,7 +3924,9 @@ fn next(worker: usize, hold_role: Option<(usize, usize)>) -> Option<(Arc<Pending
                     if let Some(item) = queue.pop_foreground(worker) {
                         return Some(item);
                     }
-                    if mem_low {
+                    let paused_now =
+                        bg_prewarm_mode() == BgPrewarmMode::IdleOnly && active_3d_gameplay();
+                    if mem_low || paused_now || IN_WAIT.load(Ordering::Relaxed) > 0 {
                         queue = mode
                             .signal()
                             .wait_timeout(queue, Duration::from_millis(250))
@@ -5243,6 +5328,15 @@ mod tests {
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
         assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
         assert!(!world_load_may_mark(0, true));
+
+        // Commit guard is polled on stride boundaries ONLY while below cap (`#6845`).
+        assert!(world_load_reads_commit(0, WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(1, WORLD_LOAD_MAX));
+        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE, WORLD_LOAD_MAX));
+        assert!(world_load_reads_commit(WORLD_LOAD_MAX - DRAWN_COMMIT_CHECK_STRIDE, WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX - 1, WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX, WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX + DRAWN_COMMIT_CHECK_STRIDE, WORLD_LOAD_MAX));
     }
 
     #[test]
@@ -6535,18 +6629,47 @@ mod tests {
         assert_eq!(parse_bg_prewarm_mode(Some("gameplay")), BgPrewarmMode::Always);
         assert_eq!(parse_bg_prewarm_mode(Some("0")), BgPrewarmMode::Off);
         assert_eq!(parse_bg_prewarm_mode(Some("off")), BgPrewarmMode::Off);
-        // Active-3D-gameplay hysteresis: pauses >= 400 draws/frame, holds in [250, 400), resumes < 250.
-        ACTIVE_3D_GAMEPLAY.store(false, Ordering::Relaxed);
+        // Active-3D-gameplay hysteresis & instant pause:
+        // - `note_3d_activity()` and `note_frame_draws(>= 400.0)` pause immediately.
+        // - Resuming requires 2 consecutive `< 100.0` draws/frame windows; any
+        //   mid-range `[100, 400)` sample or `note_3d_activity()` resets the streak.
+        ACTIVE_3D_STATE.store(STATE_IDLE, Ordering::SeqCst);
+        assert!(!is_active_3d());
         note_frame_draws(12.0);
-        assert!(!ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
+        assert!(!active_3d_gameplay());
+        assert!(!is_active_3d());
         note_frame_draws(320.0);
-        assert!(!ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
-        note_frame_draws(450.0);
-        assert!(ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
-        note_frame_draws(320.0);
-        assert!(ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
-        note_frame_draws(100.0);
-        assert!(!ACTIVE_3D_GAMEPLAY.load(Ordering::Relaxed));
+        assert!(!active_3d_gameplay());
+        assert!(!is_active_3d());
+        // Instant 3D pause via `note_3d_activity()` (e.g. render-phase exit).
+        note_3d_activity();
+        assert!(active_3d_gameplay());
+        assert!(is_active_3d());
+        // Single low-draw window (< 100) must NOT resume `COLD_BG` yet, and transitions to LOW1.
+        note_frame_draws(50.0);
+        assert!(active_3d_gameplay());
+        assert!(!is_active_3d());
+        // Mid-range window [100, 400) resets the partial idle streak back to STATE_ACTIVE_3D.
+        note_frame_draws(200.0);
+        assert!(active_3d_gameplay());
+        assert!(is_active_3d());
+        note_frame_draws(50.0);
+        assert!(active_3d_gameplay());
+        assert!(!is_active_3d());
+        // `note_3d_activity()` also resets the partial idle streak.
+        note_3d_activity();
+        assert!(is_active_3d());
+        note_frame_draws(50.0);
+        assert!(active_3d_gameplay());
+        // Second consecutive `< 100` window finally resumes `COLD_BG`.
+        note_frame_draws(40.0);
+        assert!(!active_3d_gameplay());
+        assert!(!is_active_3d());
+        // Immediate RT / high-draw signal via `note_frame_draws(f64::INFINITY)` pauses at once.
+        note_frame_draws(f64::INFINITY);
+        assert!(active_3d_gameplay());
+        assert!(is_active_3d());
+        ACTIVE_3D_STATE.store(STATE_IDLE, Ordering::SeqCst);
         assert!(!bg_cold_live_gameplay_ready(true, true, false));
         assert!(!bg_cold_live_gameplay_ready(false, true, false));
         assert!(bg_cold_live_gameplay_ready(false, true, true));
@@ -6751,7 +6874,8 @@ mod leave_out_tests {
         assert_eq!(picked, vec![0]);
 
         // Under burst pressure where no entry has >= EVICT_IDLE_FRAMES (60) idle,
-        // falls back to EVICT_PRESSURE_IDLE_FRAMES (4) without touching hot (< 4 frame) pipelines.
+        // falls back to EVICT_PRESSURE_IDLE_FRAMES (30) without touching hot (< 30 frame) pipelines.
+        assert_eq!(EVICT_PRESSURE_IDLE_FRAMES, 30);
         let burst = [
             (200 - EVICT_PRESSURE_IDLE_FRAMES, 100 * MIB),
             (200 - 1, 100 * MIB),

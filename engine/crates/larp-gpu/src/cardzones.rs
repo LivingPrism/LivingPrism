@@ -567,15 +567,25 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// For an asynchronous texture residency paging fence (`crate::residency::gate`).
+pub(crate) const WAIT_RESIDENCY: u8 = 8;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
 static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
-/// next submission sent to it stands behind it. With the sums on only.
+/// next submission sent to it stands behind it, or if this thread already
+/// recorded [`sending`] for an in-progress submission on `queue`, that
+/// submission stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if !times() {
+        return;
+    }
+    let cur = SENT.get();
+    if cur.submission != 0 && cur.queue == queue as u8 {
+        SENT.set(Sending { behind: cur.behind | what, ..cur });
+    } else {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -588,18 +598,20 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_COPY => "behind a wait for the copy queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
+        WAIT_RESIDENCY => "behind a wait for texture residency",
         _ => "behind waits of several kinds",
     }
 }
 
 /// How lists came to their queue: the submission they were sent as, by a
 /// number of its own (0: none taken); what the queue's clock read before
-/// the call that sent its first lists (0: not read); and the waits put on
-/// the queue ahead of them (`WAIT_` bits).
+/// the call that sent its first lists (0: not read); which host queue it
+/// went to; and the waits put on the queue ahead of them (`WAIT_` bits).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Sending {
     submission: u64,
     clock: u64,
+    queue: u8,
     behind: u8,
 }
 
@@ -610,6 +622,7 @@ impl Sending {
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            queue: queue as u8,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
@@ -618,7 +631,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, queue: 0, behind: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -862,14 +875,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; 16],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; 16],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; 16],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -917,7 +930,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
+                let behind = usize::from(s.sent.behind & 15);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -1134,6 +1147,16 @@ mod name_tests {
         ];
         assert_eq!(names, wanted);
     }
+
+    #[test]
+    fn residency_wait_is_attributed_separately_from_no_wait() {
+        assert_eq!(super::behind_name(0), "no wait put on the queue");
+        assert_eq!(super::behind_name(super::WAIT_RESIDENCY), "behind a wait for texture residency");
+        assert_eq!(
+            super::behind_name(super::WAIT_COPY | super::WAIT_RESIDENCY),
+            "behind waits of several kinds"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1239,7 +1262,7 @@ mod owner_landed_tests {
         let run = |value: u64| {
             // SAFETY: an open list, closed before it runs; our fence.
             unsafe { list.Close().unwrap() };
-            host.run_own(&list, &fence, value).unwrap();
+            host.run_own(&list, &fence, value, None).unwrap();
             let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
             // SAFETY: our fence.
             while unsafe { fence.GetCompletedValue() } < value {

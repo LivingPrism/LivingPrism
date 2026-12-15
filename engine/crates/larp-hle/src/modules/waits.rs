@@ -3,21 +3,109 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
-//! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
-//! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
+//! The `LARP_WAIT_SPIN_US` setting lets title-imported non-alertable single-object waits poll briefly
+//! before blocking; defaults to `0` (disabled; set `LARP_WAIT_SPIN_US=<us>` up to `200` to opt in).
+//! Ported from MrEikka/jaxe & VictoryX-dev/Revive#106 (GPL-3.0-or-later).
 #![allow(non_snake_case)]
 
+use std::cell::OnceCell;
 use std::hint::spin_loop;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    WaitForSingleObject as host_wait_for_single_object,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject as host_wait_for_single_object,
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
 use crate::{HleModule, hle_export, runtime};
+
+/// Reusable thread-local high-resolution waitable timer handle, closed on thread exit.
+struct HighResTimer(HANDLE);
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        // SAFETY: unnamed high-resolution synchronization timer owned by this wrapper.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if handle.is_null() { None } else { Some(Self(handle)) }
+    }
+
+    fn wait_100ns(&self, due_100ns: i64) -> bool {
+        // SAFETY: `self.0` is a valid timer handle owned exclusively by this thread-local.
+        unsafe {
+            if SetWaitableTimer(self.0, &raw const due_100ns, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            host_wait_for_single_object(self.0, INFINITE) == WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `CreateWaitableTimerExW` and is owned by this wrapper.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static HI_RES_TIMER: OnceCell<Option<HighResTimer>> = const { OnceCell::new() };
+}
+
+/// Parses `LARP_PRECISE_SLEEP` (default OFF; `1`/`on`/`true`/`yes` enables).
+fn parse_precise_sleep(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn precise_sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_precise_sleep(std::env::var("LARP_PRECISE_SLEEP").ok().as_deref());
+        tracing::info!(
+            on,
+            "waits: high-resolution Sleep(1)/Sleep(2) waitable timer (LARP_PRECISE_SLEEP={})",
+            if on { "1" } else { "0" }
+        );
+        on
+    })
+}
+
+/// Relative 100-ns waitable-timer due time for short title `Sleep(1)` / `Sleep(2)`
+/// calls so Windows never oversleeps past 1 ms / 2 ms (e.g. 5.9 ms `Sleep(1)` spikes)
+/// while still yielding cleanly with zero busy-spin waste.
+const fn precise_sleep_due_100ns(ms: u32) -> Option<i64> {
+    match ms {
+        1 => Some(-8_000),  // 0.8 ms
+        2 => Some(-18_000), // 1.8 ms
+        _ => None,
+    }
+}
+
+fn wait_high_res_timer(due_100ns: i64) -> bool {
+    HI_RES_TIMER
+        .try_with(|cell| {
+            cell.get_or_init(HighResTimer::new)
+                .as_ref()
+                .is_some_and(|timer| timer.wait_100ns(due_100ns))
+        })
+        .unwrap_or(false)
+}
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
@@ -33,9 +121,15 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        if precise_sleep_enabled()
+            && let Some(due) = precise_sleep_due_100ns(ms)
+            && wait_high_res_timer(due)
+        {
+            return;
+        }
+        // SAFETY: plain wait.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
     });
 }
 
@@ -46,22 +140,36 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
-/// Parse the opt-in spin window, keeping malformed values and unset values off.
-fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+/// Default spin window: `0` (disabled by default; opt in with `LARP_WAIT_SPIN_US`).
+fn default_wait_spin_us(_logical_threads: usize) -> u32 {
+    0
+}
+
+/// Parse the spin window, falling back to `default_us` when unset/empty and 0 on malformed values.
+fn parse_wait_spin_us(raw: Option<&str>, default_us: u32) -> u32 {
+    match raw {
+        None => default_us.min(MAX_WAIT_SPIN_US),
+        Some(value) if value.trim().is_empty() => default_us.min(MAX_WAIT_SPIN_US),
+        Some(value) => value
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0)
+            .min(MAX_WAIT_SPIN_US),
+    }
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
 fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
+        let logical = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(0);
+        let default_us = default_wait_spin_us(logical);
         let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
-        let requested = raw
-            .as_deref()
-            .and_then(|value| value.trim().parse::<u32>().ok());
-        let spin_us = parse_wait_spin_us(raw.as_deref());
+        let trimmed = raw.as_deref().map(str::trim);
+        let requested = trimmed.and_then(|value| value.parse::<u32>().ok());
+        let spin_us = parse_wait_spin_us(raw.as_deref(), default_us);
 
         if let Some(requested) = requested {
             if requested > MAX_WAIT_SPIN_US {
@@ -71,14 +179,15 @@ fn wait_spin_us() -> u32 {
                     "LARP_WAIT_SPIN_US was clamped"
                 );
             }
-        } else if raw.is_some() {
+        } else if trimmed.is_some_and(|v| !v.is_empty()) {
             tracing::warn!("invalid LARP_WAIT_SPIN_US; wait polling remains disabled");
         }
 
         if spin_us != 0 {
             tracing::info!(
                 spin_us,
-                "opt-in title wait polling enabled (non-alertable single-object waits)"
+                logical_threads = logical,
+                "title wait polling enabled (non-alertable single-object waits; LARP_WAIT_SPIN_US=0 disables)"
             );
         }
         spin_us
@@ -188,13 +297,20 @@ mod tests {
     };
 
     #[test]
-    fn spin_setting_is_off_by_default_and_bounded() {
-        assert_eq!(parse_wait_spin_us(None), 0);
-        assert_eq!(parse_wait_spin_us(Some("0")), 0);
-        assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
-        assert_eq!(parse_wait_spin_us(Some("200")), 200);
-        assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
-        assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+    fn spin_setting_defaults_to_zero_and_is_bounded() {
+        assert_eq!(default_wait_spin_us(4), 0);
+        assert_eq!(default_wait_spin_us(8), 0);
+        assert_eq!(default_wait_spin_us(9), 0);
+        assert_eq!(default_wait_spin_us(12), 0);
+        assert_eq!(default_wait_spin_us(32), 0);
+
+        assert_eq!(parse_wait_spin_us(None, 0), 0);
+        assert_eq!(parse_wait_spin_us(Some(""), 0), 0);
+        assert_eq!(parse_wait_spin_us(Some("0"), 50), 0);
+        assert_eq!(parse_wait_spin_us(Some(" 50 "), 0), 50);
+        assert_eq!(parse_wait_spin_us(Some("200"), 0), 200);
+        assert_eq!(parse_wait_spin_us(Some("201"), 0), MAX_WAIT_SPIN_US);
+        assert_eq!(parse_wait_spin_us(Some("not-a-number"), 0), 0);
     }
 
     #[test]
@@ -355,5 +471,33 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn precise_sleep_defaults_off_targets_1ms_and_2ms_only_and_waits_cleanly() {
+        assert!(!parse_precise_sleep(None));
+        assert!(!parse_precise_sleep(Some("")));
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES"] {
+            assert!(parse_precise_sleep(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_precise_sleep(Some(off)), "{off:?}");
+        }
+
+        assert_eq!(precise_sleep_due_100ns(0), None);
+        assert_eq!(precise_sleep_due_100ns(1), Some(-8_000));
+        assert_eq!(precise_sleep_due_100ns(2), Some(-18_000));
+        assert_eq!(precise_sleep_due_100ns(3), None);
+        assert_eq!(precise_sleep_due_100ns(16), None);
+
+        // Exercise the thread-local high-res waitable timer and Drop cleanup on a worker thread.
+        std::thread::spawn(|| {
+            let started = Instant::now();
+            let ok = wait_high_res_timer(-8_000);
+            assert!(ok, "high-resolution waitable timer should succeed on Windows 10 1803+");
+            assert!(started.elapsed() < Duration::from_millis(50));
+        })
+        .join()
+        .expect("high-res timer thread");
     }
 }

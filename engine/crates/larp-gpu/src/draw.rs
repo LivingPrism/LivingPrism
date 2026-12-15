@@ -709,6 +709,48 @@ impl StageListsCache {
     }
 }
 
+/// Testable core of [`persistent_table_writes_guarded`]: checks lock-free
+/// active-rewrite bitmask (`is_rewriting`) and seqlock generation (`read_writes`)
+/// on the 99.99% fast path with ZERO `table_reading(id)` SRWLock acquisition.
+/// Falls back to `read_lock(id)` ONLY when a rewrite or concurrent descriptor
+/// copy is actively in progress on table `id`.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+#[inline]
+fn persistent_table_writes_guarded_with<G>(
+    id: u32,
+    is_rewriting: impl FnOnce(u32) -> bool,
+    read_writes: impl Fn(u32) -> u64,
+    read_lock: impl FnOnce(u32) -> G,
+) -> u64 {
+    let w = read_writes(id);
+    if crate::tablefill::is_writes_quiescent(w) && !is_rewriting(id) {
+        return w;
+    }
+    let _guard = read_lock(id);
+    let w = read_writes(id);
+    if crate::tablefill::is_writes_quiescent(w) {
+        w
+    } else {
+        // Non-Rewriting copy still mid-flight: return a non-quiescent sentinel
+        // so `StageListsCache::lookup` misses and `State::stand` rebuilds safely.
+        u64::MAX
+    }
+}
+
+/// Reads persistent table `id`'s write generation lock-free when quiescent
+/// (zero SRWLock), falling back to `crate::list::table_reading(id)` only when a
+/// concurrent rewrite or copy is active on table `id`.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+#[inline]
+fn persistent_table_writes_guarded(id: u32) -> u64 {
+    persistent_table_writes_guarded_with(
+        id,
+        crate::list::table_is_rewriting,
+        crate::tablefill::writes,
+        crate::list::table_reading,
+    )
+}
+
 /// Whether any entry that `reads` accesses in `built` still has `OWED` set
 /// (i.e. an unsteady view that must be re-validated on every draw and therefore
 /// must NOT be served from [`StageListsCache`]).
@@ -2030,6 +2072,33 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// Per-frame draw burst tracker for immediate 3D-gameplay detection: pauses
+/// `BgPrewarmMode::IdleOnly` `COLD_BG` as soon as a frame hits 400 draws
+/// (closing the 5-second `Meter::second` blind window on world entry).
+static FRAME_DRAWS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static FRAME_DRAWS_COUNT: AtomicU64 = AtomicU64::new(0);
+const IMMEDIATE_3D_DRAW_THRESHOLD: u64 = 400;
+
+fn note_frame_draw_burst_in(
+    frame_slot: &AtomicU64,
+    count_slot: &AtomicU64,
+    frame: u64,
+    drawn: u64,
+) -> bool {
+    if drawn == 0 {
+        return false;
+    }
+    let total = if frame_slot.load(Ordering::Relaxed) != frame
+        && frame_slot.swap(frame, Ordering::Relaxed) != frame
+    {
+        count_slot.store(drawn, Ordering::Relaxed);
+        drawn
+    } else {
+        count_slot.fetch_add(drawn, Ordering::Relaxed).saturating_add(drawn)
+    };
+    total >= IMMEDIATE_3D_DRAW_THRESHOLD
+}
+
 /// One list's draws, dispatches and drops since its last close, added into
 /// the totals ([`drawn`], [`dispatched`], [`take_dropped`]) when it closes (#6453).
 #[repr(align(64))]
@@ -2051,7 +2120,16 @@ impl ListDrawCounts {
 
     #[inline]
     pub(crate) fn drew(&self) {
-        Self::bump(&self.drawn);
+        self.drew_with(crate::pipeline::is_active_3d, || crate::pipeline::note_frame_draws(f64::INFINITY));
+    }
+
+    #[inline]
+    fn drew_with(&self, is_active_3d: impl FnOnce() -> bool, on_burst: impl FnOnce()) {
+        let next = self.drawn.load(Ordering::Relaxed) + 1;
+        self.drawn.store(next, Ordering::Relaxed);
+        if next == IMMEDIATE_3D_DRAW_THRESHOLD && !is_active_3d() {
+            on_burst();
+        }
     }
 
     #[inline]
@@ -2068,16 +2146,40 @@ impl ListDrawCounts {
         [&self.drawn, &self.dispatched, &self.dropped].map(|c| c.swap(0, Ordering::Relaxed))
     }
 
-    fn flush_into(&self, totals: [&AtomicU64; 3]) {
-        for (total, n) in totals.into_iter().zip(self.take()) {
+    fn flush_into(&self, totals: [&AtomicU64; 3]) -> [u64; 3] {
+        let taken = self.take();
+        for (total, n) in totals.into_iter().zip(taken) {
             if n != 0 {
                 total.fetch_add(n, Ordering::Relaxed);
             }
         }
+        taken
     }
 
     pub(crate) fn flush(&self) {
-        self.flush_into([&DRAWN, &DISPATCHED, &DROPPED]);
+        self.flush_with(
+            [&DRAWN, &DISPATCHED, &DROPPED],
+            &FRAME_DRAWS_FRAME,
+            &FRAME_DRAWS_COUNT,
+            crate::frame::current(),
+            crate::pipeline::is_active_3d,
+            || crate::pipeline::note_frame_draws(f64::INFINITY),
+        );
+    }
+
+    fn flush_with(
+        &self,
+        totals: [&AtomicU64; 3],
+        frame_slot: &AtomicU64,
+        count_slot: &AtomicU64,
+        frame: u64,
+        is_active_3d: impl FnOnce() -> bool,
+        on_burst: impl FnOnce(),
+    ) {
+        let [drawn, _, _] = self.flush_into(totals);
+        if drawn != 0 && !is_active_3d() && note_frame_draw_burst_in(frame_slot, count_slot, frame, drawn) {
+            on_burst();
+        }
     }
 }
 
@@ -6619,7 +6721,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         if let Some(hit_idx) = self.stage_lists_cache[usize::from(compute)].lookup(
             &key,
-            crate::tablefill::writes,
+            persistent_table_writes_guarded,
             |slot, dword| self.user_value(compute, slot, RootType::Constants, dword),
         ) {
             if !t.host.half_views.is_empty() {
@@ -7009,6 +7111,7 @@ impl State {
         }
         let gpu_handle = host.gpu_handle(view);
         if cacheable
+            && persistent_writes.iter().all(|&(_, w)| crate::tablefill::is_writes_quiescent(w))
             && crate::descriptor::stage::moved() == now.moved
             && list.refresh_key().1 == self.seen.refresh
             && list.texture_writes() == self.seen.textures
@@ -8519,12 +8622,13 @@ impl State {
         let parts = based.zip(split_n).and_then(|(base, n_parts)| {
             host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (base, n_parts, sig))
         });
-        let (bounded, at, exec_kind, exec_stride) = {
+        let (bounded, at, exec_kind, exec_stride, _clamped_draw) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             let mut ran_compute = false;
+            let mut clamped_draw = false;
             let resolved = if expand_rects {
                 let list_id = list.id();
                 let epoch = list.indirect_epoch();
@@ -8574,6 +8678,19 @@ impl State {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset))
                     .map(|(b, o)| (b, o, kind, stride))
+            } else if matches!(kind, DRAW | INDEXED)
+                && crate::indirect::should_clamp_draw(
+                    args.born_frame(),
+                    p.stages.first().map(|s| s.shader.hash.as_str()),
+                )
+            {
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                if max > 0 {
+                    ran_compute = true;
+                    clamped_draw = true;
+                }
+                crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, stride, max))
+                    .map(|(b, o)| (b, o, kind, stride))
             } else {
                 Some((args.buffer.clone(), offset, kind, stride))
             };
@@ -8599,7 +8716,7 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at, exec_kind, exec_stride)
+            (bounded, at, exec_kind, exec_stride, clamped_draw)
         };
         let Some(signature) = matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(exec_kind, exec_stride))
@@ -8645,7 +8762,7 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() || expand_rects {
+                host: if parts.is_some() || expand_rects || _clamped_draw {
                     Err("rewritten into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
@@ -10582,5 +10699,171 @@ mod table_snapshot_tests {
         assert!(!reads_has_owed(&built, Reads { named: &named_0, bits: &[0b01], picks: &[], slot_bits: None }));
         assert!(reads_has_owed(&built, Reads { named: &named_1, bits: &[0b11], picks: &[], slot_bits: None }));
         assert!(reads_has_owed(&built, Reads { named: &named_0, bits: &[0b01], picks: &[1], slot_bits: None }));
+
+        // Verify `lookup` checks every persistent table ID under read-guard sequencing and
+        // immediately misses if any table's write count advances under the guard.
+        let mut multi_cache = StageListsCache::default();
+        multi_cache.store(vs_key, 0xDEAD_0003, &[(0, 64)], &[(3, 42), (7, 11)], &[], &[]);
+        let mut guarded_ids = Vec::new();
+        let hit_multi = multi_cache.lookup(
+            &vs_key,
+            |id| {
+                guarded_ids.push(id);
+                if id == 3 { 42 } else { 11 }
+            },
+            |_, _| 0,
+        );
+        assert_eq!(hit_multi, Some(0));
+        assert_eq!(guarded_ids, vec![3, 7], "every persistent table ID must be checked through writes_of");
+        // Concurrent rewrite completing on table 7 bumps writes(7) 11 -> 12 and MUST miss!
+        assert_eq!(
+            multi_cache.lookup(&vs_key, |id| if id == 3 { 42 } else { 12 }, |_, _| 0),
+            None
+        );
+        // `persistent_table_writes_guarded` executes cleanly with no thin-list lock active.
+        assert_eq!(persistent_table_writes_guarded(0), crate::tablefill::writes(0));
+
+        // Verify immediate 3D draw-burst detector crosses threshold within a frame and resets next frame.
+        let frame_slot = AtomicU64::new(u64::MAX);
+        let count_slot = AtomicU64::new(0);
+        assert!(!note_frame_draw_burst_in(&frame_slot, &count_slot, 1, 0));
+        assert!(!note_frame_draw_burst_in(&frame_slot, &count_slot, 1, 250));
+        assert!(note_frame_draw_burst_in(&frame_slot, &count_slot, 1, 150));
+        // Next frame resets cumulative draw count cleanly (low menu frame does not false-trigger).
+        assert!(!note_frame_draw_burst_in(&frame_slot, &count_slot, 2, 12));
+        assert!(note_frame_draw_burst_in(&frame_slot, &count_slot, 2, 400));
+    }
+
+    #[test]
+    fn persistent_table_seqlock_fast_path_skips_lock_and_excludes_active_rewrite() {
+        use std::sync::{
+            Arc, Barrier, RwLock,
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        };
+
+        // 1. Quiescent fast path: ZERO read-lock acquisition.
+        let lock_calls = AtomicUsize::new(0);
+        let quiescent_gen = 7u64 << 16;
+        let got = persistent_table_writes_guarded_with(
+            3,
+            |_| false,
+            |_| quiescent_gen,
+            |_| {
+                lock_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(got, quiescent_gen);
+        assert_eq!(lock_calls.load(Ordering::SeqCst), 0, "quiescent fast path must not touch SRWLock");
+
+        // 2. Non-quiescent non-Rewriting copy mid-flight returns sentinel u64::MAX so cache misses.
+        let got_mid = persistent_table_writes_guarded_with(
+            3,
+            |_| false,
+            |_| quiescent_gen | 1,
+            |_| {
+                lock_calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(got_mid, u64::MAX);
+        assert_eq!(lock_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Multi-threaded exclusion during an active rewrite:
+        //    writer holds exclusive write lock + sets rewriting bit + marks seqlock active;
+        //    reader MUST block on `read_lock` until writer publishes final quiescent generation
+        //    and releases the write lock, never observing torn/mid-rewrite state.
+        let table_lock = Arc::new(RwLock::new(()));
+        let rewriting = Arc::new(AtomicBool::new(false));
+        let writes_word = Arc::new(AtomicU64::new(1u64 << 16));
+        let rewrite_finished = Arc::new(AtomicBool::new(false));
+        let entered_rewrite = Arc::new(Barrier::new(2));
+
+        let w_lock = Arc::clone(&table_lock);
+        let w_rewriting = Arc::clone(&rewriting);
+        let w_writes = Arc::clone(&writes_word);
+        let w_finished = Arc::clone(&rewrite_finished);
+        let w_barrier = Arc::clone(&entered_rewrite);
+
+        let writer = std::thread::spawn(move || {
+            let guard = w_lock.write().unwrap();
+            w_rewriting.store(true, Ordering::Release);
+            // Begin descriptor copy (active writer count = 1, non-quiescent).
+            w_writes.fetch_add(1, Ordering::AcqRel);
+            w_barrier.wait();
+            // Hold the rewrite open briefly so the reader definitely hits the slow path.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            // Finish descriptor copy: advance generation to 2, active writers -> 0.
+            w_writes.fetch_add((1u64 << 16) - 1, Ordering::Release);
+            w_finished.store(true, Ordering::Release);
+            w_rewriting.store(false, Ordering::Release);
+            drop(guard);
+        });
+
+        entered_rewrite.wait();
+        let slow_lock_hits = AtomicUsize::new(0);
+        let observed = persistent_table_writes_guarded_with(
+            3,
+            |_| rewriting.load(Ordering::Acquire),
+            |_| writes_word.load(Ordering::Acquire),
+            |_| {
+                slow_lock_hits.fetch_add(1, Ordering::SeqCst);
+                table_lock.read().unwrap()
+            },
+        );
+        assert!(
+            rewrite_finished.load(Ordering::Acquire),
+            "reader must block until writer finishes the active rewrite"
+        );
+        assert_eq!(slow_lock_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(observed, 2u64 << 16, "reader must observe post-rewrite quiescent generation");
+        assert!(crate::tablefill::is_writes_quiescent(observed));
+
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn list_draw_counts_flush_skips_frame_draws_burst_when_active_3d() {
+        use std::sync::atomic::Ordering;
+
+        let totals = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        let frame_slot = AtomicU64::new(u64::MAX);
+        let count_slot = AtomicU64::new(0);
+        let mut bursts = 0usize;
+
+        // While already active 3D, neither `drew_with` nor `flush_with` touches
+        // the shared `FRAME_DRAWS_*` burst slots or triggers `on_burst`.
+        let counts = ListDrawCounts::new();
+        for _ in 0..IMMEDIATE_3D_DRAW_THRESHOLD {
+            counts.drew_with(|| true, || bursts += 1);
+        }
+        assert_eq!(bursts, 0);
+        counts.flush_with(
+            [&totals[0], &totals[1], &totals[2]],
+            &frame_slot,
+            &count_slot,
+            1,
+            || true,
+            || bursts += 1,
+        );
+        assert_eq!(totals[0].load(Ordering::Relaxed), IMMEDIATE_3D_DRAW_THRESHOLD);
+        assert_eq!(frame_slot.load(Ordering::Relaxed), u64::MAX, "active 3D flush must skip FRAME_DRAWS_FRAME");
+        assert_eq!(count_slot.load(Ordering::Relaxed), 0, "active 3D flush must skip FRAME_DRAWS_COUNT");
+        assert_eq!(bursts, 0);
+
+        // When NOT active 3D, flush accumulates into `count_slot` and triggers burst at threshold.
+        for _ in 0..IMMEDIATE_3D_DRAW_THRESHOLD {
+            counts.drew_with(|| false, || bursts += 1);
+        }
+        assert_eq!(bursts, 1);
+        counts.flush_with(
+            [&totals[0], &totals[1], &totals[2]],
+            &frame_slot,
+            &count_slot,
+            2,
+            || false,
+            || bursts += 1,
+        );
+        assert_eq!(frame_slot.load(Ordering::Relaxed), 2);
+        assert_eq!(count_slot.load(Ordering::Relaxed), IMMEDIATE_3D_DRAW_THRESHOLD);
+        assert_eq!(bursts, 2);
     }
 }

@@ -478,7 +478,7 @@ fn writes_uav(fields: &Fields, name: &str) -> bool {
     let uav = match fields {
         Fields::Image { .. } | Fields::Buffer { .. } => true,
         Fields::Smem { .. } => !name.starts_with("s_scratch_"),
-        Fields::Flat { lds: false, .. } => {
+        Fields::Flat { .. } => {
             name.starts_with("global_") || name.starts_with("flat_")
         }
         _ => false,
@@ -489,9 +489,10 @@ fn writes_uav(fields: &Fields, name: &str) -> bool {
 /// Whether an instruction reads or writes a UAV or memory view (so a preceding
 /// UAV write must be fenced before this instruction runs after a barrier, and a
 /// preceding UAV read must be fenced before a subsequent UAV write).
-/// Includes `Fields::Smem` `s_buffer_load*`, non-LDS `global_`/`flat_` memory
-/// ops, and `Fields::Image` `image_sample*` / `image_gather*` so both RDNA
-/// split-L0 WGP coherence and NVIDIA non-coherent UAV ordering stay sound.
+/// Includes `Fields::Smem` `s_buffer_load*`, `global_`/`flat_` memory ops
+/// (including `lds: true` direct global-to-LDS loads), and `Fields::Image`
+/// `image_sample*` / `image_gather*` so both RDNA split-L0 WGP coherence and
+/// NVIDIA non-coherent UAV ordering stay sound.
 fn accesses_uav(fields: &Fields, name: &str) -> bool {
     match fields {
         Fields::Image { .. } => {
@@ -505,7 +506,7 @@ fn accesses_uav(fields: &Fields, name: &str) -> bool {
         Fields::Buffer { .. } => {
             name.contains("load") || name.contains("store") || name.contains("atomic")
         }
-        Fields::Flat { lds: false, .. } => {
+        Fields::Flat { .. } => {
             (name.starts_with("global_") || name.starts_with("flat_"))
                 && (name.contains("load") || name.contains("store") || name.contains("atomic"))
         }
@@ -562,16 +563,18 @@ fn leaf_is_provably_cbv(
             }
             if addr.dynamic.is_none() {
                 let dword = (addr.offset / 4).wrapping_add(u32::from(*first));
-                native
-                    .used
-                    .iter()
-                    .filter(|u| {
-                        u.root == RootType::Table
-                            && u.user_data == rp.user_data
-                            && u.table_offset_dwords <= dword
-                    })
-                    .max_by_key(|u| u.table_offset_dwords)
-                    .is_some_and(|u| u.kind == ResourceType::Cbv)
+                let mut matched = false;
+                for u in native.used.iter().filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords == dword
+                }) {
+                    matched = true;
+                    if u.kind != ResourceType::Cbv {
+                        return false;
+                    }
+                }
+                matched
             } else {
                 let mut any = false;
                 for u in native
@@ -606,6 +609,27 @@ fn source_is_provably_cbv(
 /// DXIL barrier mode: group synchronization, plus a UAV memory fence when needed.
 const fn barrier_mode(needs_uav_fence: bool) -> u32 {
     if needs_uav_fence { 1 | 2 | 8 } else { 1 | 8 }
+}
+
+/// Conservative whole-program fallback (`beta.3` semantics): when any instruction
+/// in `p` writes a UAV, every `s_barrier` gets a UAV fence (`barrier(11)`).
+fn uav_fences_whole_program(p: &Program) -> HashSet<Site> {
+    let any_write = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| writes_uav(&i.fields, i.name()));
+    let mut fences = HashSet::new();
+    if any_write {
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, inst) in blk.insts.iter().enumerate() {
+                if matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" {
+                    fences.insert((b, i));
+                }
+            }
+        }
+    }
+    fences
 }
 
 /// Sites `(block, inst)` of `s_barrier` instructions that need a UAV fence:
@@ -646,22 +670,7 @@ fn uav_fences_with(
         return HashSet::new();
     }
     if p.blocks.iter().any(|blk| matches!(blk.exit, Exit::Indirect)) {
-        let any_write = p
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| writes_uav(&i.fields, i.name()));
-        let mut fences = HashSet::new();
-        if any_write {
-            for (b, blk) in p.blocks.iter().enumerate() {
-                for (i, inst) in blk.insts.iter().enumerate() {
-                    if is_barrier(inst) {
-                        fences.insert((b, i));
-                    }
-                }
-            }
-        }
-        return fences;
+        return uav_fences_whole_program(p);
     }
 
     let n = p.blocks.len();
@@ -925,7 +934,11 @@ impl<'a> Fixed<'a> {
             .iter()
             .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
             .collect();
-        let uav_fences = uav_fences_with(p, &scalar, Some((&descriptors, x.native)));
+        let uav_fences = if uav_fences_enabled() {
+            uav_fences_with(p, &scalar, Some((&descriptors, x.native)))
+        } else {
+            uav_fences_whole_program(p)
+        };
         Fixed {
             phi_at,
             readers: Readers::of(p, x.res),
@@ -6337,6 +6350,54 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: overrides `LARP_UAV_FENCES` without racing on env vars.
+    pub(crate) static TEST_UAV_FENCES: std::cell::Cell<Option<Option<bool>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn parse_uav_fences_env(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn uav_fences_for(is_amd: bool, override_val: Option<bool>) -> bool {
+    override_val.unwrap_or(is_amd)
+}
+
+/// `LARP_UAV_FENCES`: CFG-guided UAV fence pruning on `s_barrier` (`barrier(11)` ->
+/// `barrier(9)` when no RAW/WAW/WAR UAV hazard crosses the barrier).
+///
+/// Default ON on AMD (`host_is_amd()`) with exact-offset CBV proof and `Fields::Flat`
+/// LDS-target coverage for maximum AMD FPS.
+/// Default OFF on NVIDIA / non-AMD (`!host_is_amd()`) so every `s_barrier` in a
+/// UAV-writing shader keeps `barrier(11)` (`UAVFenceGlobal` / `MEMBAR.GL`), preventing
+/// RTX 50 Blackwell `128x128` tile glitches. Explicit `LARP_UAV_FENCES=1`/`0` overrides.
+pub fn uav_fences_enabled() -> bool {
+    #[cfg(test)]
+    let asked = match TEST_UAV_FENCES.get() {
+        Some(v) => v,
+        None => {
+            static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            *ASKED.get_or_init(|| {
+                parse_uav_fences_env(std::env::var("LARP_UAV_FENCES").ok().as_deref())
+            })
+        }
+    };
+    #[cfg(not(test))]
+    let asked = {
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            parse_uav_fences_env(std::env::var("LARP_UAV_FENCES").ok().as_deref())
+        })
+    };
+    uav_fences_for(host_is_amd(), asked)
+}
+
 /// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
 /// scalarize non-constant indices with `dx.op.waveReadLaneFirst.i32` before
 /// the view/sampler heap clamp: on by default on Windows AMD GPUs
@@ -7491,6 +7552,35 @@ impl<'a> Lower<'a> {
         } else {
             Default::default()
         };
+        // VictoryX#146 (`2c0e142a`): on Wave64-capable hosts (AMD RDNA 2/3/4), declare
+        // the console's wave size upfront for compute shaders with surviving non-waterfall
+        // `v_readfirstlane_b32` so `amdxc64` never widens an 8x8 Wave32 CS into Wave64
+        // (and RDNA 4 `amd_w32` never narrows a Wave64 CS with non-uniform RFL into Wave32).
+        if let StageIo::Cs(_) = x.native.io
+            && !host_uses_wave32()
+            && !console_lanes
+        {
+            let any_surviving_rfl = p.blocks.iter().enumerate().any(|(b, blk)| {
+                blk.insts.iter().enumerate().any(|(ii, inst)| {
+                    inst.name() == "v_readfirstlane_b32"
+                        && !inst
+                            .writes
+                            .first()
+                            .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                        && !uniform_rfl.demoted.contains(&(b, ii))
+                        && !uniform_rfl.free_reads.contains(&(b, ii))
+                })
+            });
+            if any_surviving_rfl {
+                let wave = if x.native.wave64 { 64 } else { 32 };
+                if s.wave_size != Some(wave) {
+                    s.wave_size = Some(wave);
+                    if super::on_wine() {
+                        s.need_flat_group = true;
+                    }
+                }
+            }
+        }
         Lower {
             s,
             x,
@@ -9522,6 +9612,19 @@ impl<'a> Lower<'a> {
                             return Err("a lane mask read as data in a half-wave");
                         }
                         xy = self.exchange_halves(at, xy.0);
+                    } else if !self.x.native.wave64
+                        && self.s.wave_size != Some(32)
+                        && !host_uses_wave32()
+                    {
+                        // VictoryX#146 (`2c0e142a`): console Wave32 shader running on a
+                        // Wave64-capable host without `[WaveSize(32)]` (e.g. PS/VS on AMD
+                        // RDNA 2/3/4). Lanes 0..31 see ballot dword 0 (`x`), while lanes
+                        // 32..63 form a second console Wave32 and must see dword 1 (`y`).
+                        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                        let k32 = self.s.m.i32(32);
+                        let upper = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                        let half = self.s.m.select(at, upper, xy.1, xy.0);
+                        xy = (half, self.s.m.i32(0));
                     }
                     xy
                 };
@@ -16769,7 +16872,7 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, mut lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -16816,6 +16919,18 @@ impl<'a> Lower<'a> {
                     let r = self.s.m.load(c2, ptr);
                     self.group_sync(c2);
                     return int(self, r);
+                }
+                if !self.x.native.wave64
+                    && self.s.wave_size != Some(32)
+                    && !host_uses_wave32()
+                {
+                    // VictoryX#146 (`2c0e142a`): console Wave32 running in a Wave64-capable
+                    // host wave without `[WaveSize(32)]` (PS/VS on AMD). Lanes 32..63 are
+                    // the upper console Wave32 and must OR bit 5 (`me & 32`) into `lane`.
+                    let me = self.lane_index();
+                    let k32 = self.s.m.i32(32);
+                    let half_base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    lane = self.s.m.bin(self.cur, Bin::Or, lane, half_base);
                 }
                 let r = self.read_lane(a, lane);
                 int(self, r)
@@ -18105,19 +18220,16 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let mut lane = self.console_lane();
-                if every_lane && !self.x.native.wave64 {
+                if !self.x.native.wave64
+                    && self.s.wave_size != Some(32)
+                    && (every_lane || !host_uses_wave32())
+                {
                     // The lane's own number in a wave32 program is 0 to 31, and a
                     // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
-                    // 31 of the second. Left as the host's lane, the count below
-                    // stopped at 32 in the whole upper half of a host wave. A pixel
-                    // program dithers with the number (the glass program
-                    // `b37565055f2f7d3b` adds a frame counter to it at 0x574c and
-                    // takes the sum's low three bits as the corner of the light
-                    // grid's cell it reads): on RADV, whose pixel waves are 64
-                    // lanes, the upper half of each wave, 4 rows of every 8, read
-                    // one corner in every pixel, another each frame, and windows
-                    // showed bands that flickered. Nothing changes in a host wave
-                    // of 32.
+                    // 31 of the second. Left as the host's lane, both `v_mbcnt_lo(-1)`
+                    // and `v_mbcnt_lo(ballot)` saturate at 32 in the upper half of a
+                    // 64-lane host wave (VictoryX#146 `2c0e142a`, glass shader
+                    // `b37565055f2f7d3b`). Nothing changes in a host wave of 32.
                     lane = m31(self, lane);
                 }
                 if self
@@ -22162,9 +22274,24 @@ mod int_image_load_tests {
         let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
         let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
         // The correction's own binary operations (`(ab >> 23) & 255` folds to `Ubfe`).
+        // With `LARP_SKIP_GATES` on, the false-side `rcp_rounded` cone behind `sel` is
+        // gated behind `WaveActiveAnyTrue(xor(vcc, true))`, adding 1 `Bin::Xor` binop.
         const CORRECTION: usize = 19;
         assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
-        assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
+        assert_eq!(
+            selected - sel_plain,
+            CORRECTION + 1,
+            "rcp, select, mul, select, ceil (gated false-side cone adds 1 Xor for WaveActiveAnyTrue)"
+        );
+        let prev_gates = crate::emit::TEST_SKIP_GATES.replace(Some(false));
+        let selected_ungated = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
+        let sel_plain_ungated = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
+        crate::emit::TEST_SKIP_GATES.set(prev_gates);
+        assert_eq!(
+            selected_ungated - sel_plain_ungated,
+            CORRECTION,
+            "rcp, select, mul, select, ceil without skip gates"
+        );
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
         let k = madak - madak_plain;
@@ -22911,11 +23038,11 @@ mod v4_rdna4_compiler_tests {
         assert!(names.iter().any(|n| n == "dx.op.unary.f32"), "med3 -> Saturate expected: {names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.binary.f32"), "FMin/FMax should collapse to Saturate");
 
-        // Count strict float binops (len 3, no 0x1f) vs fast float binops (len 4, flags == 0x1f).
+        // Count strict float binops (len 3, no FMF) vs fast float binops (len 4, safe 0x18 on non-AMD default).
         let (mut strict_bins, mut fast_bins) = (0usize, 0usize);
         dxil_records(&dxil, |blk, code, ops| {
             if blk == Some(12) && code == 2 {
-                if ops.len() == 4 && ops[3] == 0x1f {
+                if ops.len() == 4 && ops[3] == 0x18 {
                     fast_bins += 1;
                 } else {
                     strict_bins += 1;
@@ -22923,7 +23050,7 @@ mod v4_rdna4_compiler_tests {
             }
         });
         assert_eq!(strict_bins, 4, "SV_Position (mul+add) + SV_Depth (mul+add) must remain 4 strict binops");
-        assert_eq!(fast_bins, 1, "non-strict col_sum fadd must carry LLVM 0x1f fast flag");
+        assert_eq!(fast_bins, 1, "non-strict col_sum fadd must carry safe 0x18 fast flag on non-AMD default");
 
         // 2) Lower::f16_bits emits 1-op legacyF32ToF16 when LARP_SELECTIVE_FAST_FP is ON,
         //    and falls back away from legacyF32ToF16 when LARP_SELECTIVE_FAST_FP=0.
@@ -24325,8 +24452,21 @@ mod uav_fence_tests {
     }
 
     #[test]
-    fn lds_backed_flat_store_does_not_request_uav_fence() {
-        assert!(!writes_uav(&flat(true), "global_store_dword"));
+    fn lds_backed_flat_load_and_store_request_uav_fence() {
+        // In GFX10 ISA, `lds: true` on `Fields::Flat` (`global_load_*_lds` / `flat_load_*_lds`)
+        // still reads/writes global memory (routing data directly to/from LDS), so it MUST
+        // count as a UAV access/write for barrier fence placement.
+        assert!(writes_uav(&flat(true), "global_store_dword"));
+        assert!(accesses_uav(&flat(true), "global_load_dword"));
+        let p = program(vec![
+            (vec![global_store_inst()], Exit::Jump(1)),
+            (vec![barrier_inst()], Exit::Jump(2)),
+            (vec![synthetic_inst(Encoding::Global, 0x00C, flat(true))], Exit::End),
+        ]);
+        assert!(
+            uav_fences(&p, &HashMap::new()).contains(&(1, 0)),
+            "global_store -> s_barrier -> global_load(lds=true) MUST emit UAV fence"
+        );
     }
 
     #[test]
@@ -24403,8 +24543,8 @@ mod uav_fence_tests {
         assert!(accesses_uav(&flat(false), "flat_load_dword"));
         assert!(accesses_uav(&flat(false), "flat_store_dword"));
         assert!(accesses_uav(&flat(false), "flat_atomic_add"));
-        assert!(!writes_uav(&flat(true), "flat_store_dword"));
-        assert!(!accesses_uav(&flat(true), "flat_load_dword"));
+        assert!(writes_uav(&flat(true), "flat_store_dword"));
+        assert!(accesses_uav(&flat(true), "flat_load_dword"));
         assert!(!writes_uav(&flat(false), "scratch_store_dword"));
         assert!(!accesses_uav(&flat(false), "scratch_load_dword"));
         assert!(!writes_uav(&smem(), "s_scratch_store_dword"));
@@ -24586,6 +24726,209 @@ mod uav_fence_tests {
             !uav_fences(&p_table_sload, &HashMap::new()).contains(&(1, 0)),
             "non-MEMORY s_load_dword after barrier should not force a UAV fence"
         );
+    }
+
+    #[test]
+    fn unlisted_srv_after_cbv_in_table_is_not_misclassified_as_cbv() {
+        use super::uav_fences_with;
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        use crate::resource::{Address, Source};
+
+        // Table has a CBV listed at table_offset_dwords=0, and an UNLISTED SRV/UAV at
+        // byte offset 32 (dword 8). Exact offset match MUST classify offset 0 as CBV
+        // (no extra WAR fence) and offset 32 as non-CBV (MUST emit UAV fence!).
+        let p = program(vec![(
+            vec![
+                s_buffer_load_inst(),
+                ds_write_inst(),
+                barrier_inst(),
+                ds_read_inst(),
+                global_store_inst(),
+            ],
+            Exit::End,
+        )]);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 16,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: Vec::new(),
+        };
+        let load_site = (0, 0);
+        let src = Source::Loaded {
+            load: load_site,
+            first: 0,
+        };
+        let mut descs = HashMap::new();
+        descs.insert(((0, 0), false), &src);
+
+        let mut scalar_exact = HashMap::new();
+        scalar_exact.insert(
+            load_site,
+            Address {
+                param: 0,
+                offset: 0,
+                dynamic: None,
+            },
+        );
+        assert!(
+            !uav_fences_with(&p, &scalar_exact, Some((&descs, &native))).contains(&(0, 2)),
+            "exact table_offset_dwords=0 CBV match stays barrier(9)"
+        );
+
+        let mut scalar_after = HashMap::new();
+        scalar_after.insert(
+            load_site,
+            Address {
+                param: 0,
+                offset: 32,
+                dynamic: None,
+            },
+        );
+        assert!(
+            uav_fences_with(&p, &scalar_after, Some((&descs, &native))).contains(&(0, 2)),
+            "unlisted descriptor at dword=8 after CBV at dword=0 MUST NOT be misclassified as CBV"
+        );
+    }
+
+    #[test]
+    fn uav_fences_switch_defaults_on_amd_and_off_on_nvidia_restoring_beta3_barriers() {
+        use super::{TEST_HOST_AMD, TEST_UAV_FENCES, uav_fences_enabled, uav_fences_for};
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        use crate::{io, ir, resource, structure};
+
+        assert!(
+            crate::SWITCHES.contains(&"LARP_UAV_FENCES"),
+            "LARP_UAV_FENCES must be registered in crate::SWITCHES"
+        );
+        assert!(uav_fences_for(true, None));
+        assert!(!uav_fences_for(false, None));
+        assert!(uav_fences_for(false, Some(true)));
+        assert!(!uav_fences_for(true, Some(false)));
+
+        // Minimal UAV-writing CS with a trailing `s_barrier` (no UAV access after it):
+        // - Under NVIDIA default (`LARP_UAV_FENCES` OFF): barrier gets mode 11 (beta.3).
+        // - Under AMD default (`LARP_UAV_FENCES` ON): trailing barrier prunes to mode 9.
+        let words: Vec<u32> = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0 (high half of table pointer s[0:1])
+            0x3D << 26 | 0x02 << 18 | (8u32 << 6) | 0, // s_load_dwordx4 s[8:11], s[0:1], 0
+            125u32 << 25,
+            0x7E00_0281, // v_mov_b32 v0, 1
+            0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0x8002_0000,
+            0xBF8A_0000, // s_barrier
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let parts = super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let run = |amd: bool, env_override: Option<bool>| -> (bool, Vec<u8>) {
+            struct Guard(Option<bool>, Option<Option<bool>>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    TEST_HOST_AMD.set(self.0);
+                    TEST_UAV_FENCES.set(self.1);
+                }
+            }
+            let _g = Guard(
+                TEST_HOST_AMD.replace(Some(amd)),
+                TEST_UAV_FENCES.replace(Some(env_override)),
+            );
+            let enabled = uav_fences_enabled();
+            let fixed = super::Fixed::new(&parts);
+            let has_fence = fixed.uav_fences.contains(&(0, 4));
+            let lowered = super::lower(&parts).expect("lower");
+            (enabled && !has_fence, lowered.dxil)
+        };
+
+        // NVIDIA default (OFF): `fixed.uav_fences` MUST contain the trailing barrier (mode 11).
+        let (nv_pruned, mut nv_dxil) = run(false, None);
+        assert!(!nv_pruned, "NVIDIA default must keep beta.3 barrier(11) on UAV-writing shaders");
+        // AMD default (ON): trailing barrier has no UAV access after -> pruned to mode 9.
+        let (amd_pruned, mut amd_dxil) = run(true, None);
+        assert!(amd_pruned, "AMD default must prune trailing barrier to barrier(9)");
+        // Explicit overrides work on both vendors.
+        let (nv_forced_on, _) = run(false, Some(true));
+        assert!(nv_forced_on, "LARP_UAV_FENCES=1 enables pruning on NVIDIA");
+        let (amd_forced_off, _) = run(true, Some(false));
+        assert!(!amd_forced_off, "LARP_UAV_FENCES=0 forces barrier(11) on AMD");
+
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut nv_dxil).expect("NVIDIA UAV barrier DXIL validation");
+            v.validate(&mut amd_dxil).expect("AMD UAV barrier DXIL validation");
+        }
     }
 }
 
@@ -25245,14 +25588,18 @@ mod fma_split_tests {
             });
             names
         };
-        let fast_bin_count = |dxil: &[u8]| -> usize {
-            let mut n = 0usize;
+        let fast_bin_count = |dxil: &[u8]| -> (usize, usize) {
+            let (mut safe_n, mut full_n) = (0usize, 0usize);
             super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
-                if blk == Some(12) && code == 2 && ops.len() == 4 && ops[3] == 0x1f {
-                    n += 1;
+                if blk == Some(12) && code == 2 && ops.len() == 4 {
+                    if ops[3] == 0x18 {
+                        safe_n += 1;
+                    } else if ops[3] == 0x1f {
+                        full_n += 1;
+                    }
                 }
             });
-            n
+            (safe_n, full_n)
         };
 
         assert!(
@@ -25271,12 +25618,219 @@ mod fma_split_tests {
             !names_of(&dxil_other_all).iter().any(|n| n == "dx.op.tertiary.f32"),
             "under explicit LARP_FMA_SPLIT=1/all override, non-target shaders split too"
         );
-        // The separate non-FMA v_add_f32 still carries 0x1f fast math, while the
-        // two split FMA ops (fmul + fadd) stay strictly IEEE-exact (no 0x1f).
+        // On NVIDIA (`LARP_NVIDIA_STRICT_FP` default ON), the separate non-FMA v_add_f32
+        // carries safe 0x18 (`nsz | arcp`), never 0x1f, while the two split FMA ops stay strict.
         assert_eq!(
             fast_bin_count(&dxil_target_targeted),
-            1,
-            "only the separate non-FMA add should carry 0x1f; split fmul+fadd must stay strict"
+            (1, 0),
+            "only the separate non-FMA add should carry safe 0x18 on NVIDIA; split fmul+fadd must stay strict"
         );
+    }
+
+    #[test]
+    fn victoryx146_wave32_on_wave64_host_ballot_mbcnt_readlane_and_compute_rfl() {
+        use super::{
+            AmdWave32Mode, TEST_AMD_WAVE32_MODE, TEST_HOST_AMD, TEST_HOST_WAVE32,
+        };
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        use crate::{io, ir, resource, structure};
+
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const fn vop1(op: u32, vdst: u8, src0: u16) -> u32 {
+            0x7E00_0000 | (vdst as u32) << 17 | (op << 9) | (src0 as u32 & 0x1FF)
+        }
+        const fn vopc(op: u32, src0: u16, vsrc1: u8) -> u32 {
+            0x7C00_0000 | (op << 17) | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+        }
+        const fn sop1(op: u32, sdst: u8, ssrc0: u8) -> u32 {
+            0xBE80_0000 | (sdst as u32) << 16 | (op << 8) | (ssrc0 as u32)
+        }
+        // VOP3 2-src helper: `v_mbcnt_lo_u32_b32 vdst, src0, src1` (op 0x365 -> 0xD765)
+        // and `v_readlane_b32 sdst, src0, src1` (op 0x360 -> 0xD760).
+        const fn vop3_2(op: u32, dst: u8, src0: u16, src1: u16) -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | dst as u32,
+                (src0 as u32 & 0x1FF) | ((src1 as u32 & 0x1FF) << 9),
+            ]
+        }
+
+        // 1. Wave32 Pixel Shader reading a ballot via `v_mbcnt_lo_u32_b32(ballot, 0)` AND
+        //    `s_ff1_i32_b32(ballot)` -> `v_readlane_b32(v0, lane)`:
+        //    - On Wave64-capable host (`!host_uses_wave32()`): emits extra `select` for ballot
+        //      dword 1 (`lane >= 32`), masks `lane &= 31` in `v_mbcnt_lo`, and ORs `me & 32`
+        //      into `v_readlane_b32`, validating cleanly with `dxil.dll`.
+        //    - On Wave32-only host (`host_uses_wave32()`): omits those Wave64-half ops.
+        // Feed a non-constant pixel position input (`input_addr` bit 8 = SV_Position.x in v0)
+        // so `v_cmp_eq_u32` ballot & `s_ff1_i32_b32` stay live (never constant-folded to 0).
+        let mut ps_words: Vec<u32> = Vec::new();
+        ps_words.push(vopc(0xC2, 128, 0)); // v_cmp_eq_u32 vcc_lo, 0, v0
+        ps_words.extend(vop3_2(0x365, 1, 106, 128)); // v_mbcnt_lo_u32_b32 v1, vcc_lo, 0
+        ps_words.push(sop1(0x13, 4, 106)); // s_ff1_i32_b32 s4, vcc_lo
+        ps_words.extend(vop3_2(0x360, 5, 256, 4)); // v_readlane_b32 s5, v0, s4
+        ps_words.push(vop1(0x01, 2, 5)); // v_mov_b32 v2, s5
+        ps_words.extend([0xF800_180F, 0x0201_0201, S_ENDPGM]); // exp mrt0 v1, v2, v1, v2 done vm
+        let ps_code: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 8,
+                db_shader_control: 0,
+                cb_shader_mask: 0xF,
+                patches: Vec::new(),
+            },
+            code: ps_code,
+        };
+        let pos_in = crate::emit::container::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let ps_p = ir::build(&ps_native.code, false, 4).expect("ir::build ps");
+        let ps_st = structure::structure(&ps_p).expect("structure ps");
+        let ps_res = resource::track(&ps_p, &ps_native.layout, HwStage::Ps, Some(&ps_st))
+            .expect("resource::track ps");
+        let ps_io = io::raise(&ps_p, &ps_native).expect("io::raise ps");
+        let target = crate::emit::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lower_ps = |w32_host: bool| -> Vec<u8> {
+            let prev_w32 = TEST_HOST_WAVE32.replace(Some(w32_host));
+            let lowered = super::lower(&super::Parts {
+                native: &ps_native,
+                p: &ps_p,
+                st: &ps_st,
+                io: &ps_io,
+                res: &ps_res,
+                inputs: vec![pos_in.clone()],
+                outputs: vec![target.clone()],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower ps");
+            TEST_HOST_WAVE32.set(prev_w32);
+            lowered.dxil
+        };
+        let mut ps_w64 = lower_ps(false);
+        let mut ps_w32 = lower_ps(true);
+        let count_op = |dxil: &[u8], blk_id: u64, rec: u64, op_filter: Option<u64>| -> usize {
+            let mut n = 0usize;
+            super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+                if blk == Some(blk_id)
+                    && code == rec
+                    && op_filter.is_none_or(|op| ops.get(2) == Some(&op))
+                {
+                    n += 1;
+                }
+            });
+            n
+        };
+        // Wave64 host must emit extra selects (dword-1 ballot select) and extra ANDs (`lane & 31`, `me & 32`)
+        // and OR (`lane | half_base`) compared to Wave32-only host!
+        assert!(
+            count_op(&ps_w64, 12, 29, None) > count_op(&ps_w32, 12, 29, None),
+            "Wave64 host must select ballot dword 1 for lanes 32..63"
+        );
+        assert!(
+            count_op(&ps_w64, 12, 2, Some(10)) > count_op(&ps_w32, 12, 2, Some(10)),
+            "Wave64 host must mask lane&=31 in v_mbcnt_lo and extract me&32 for v_readlane_b32"
+        );
+        assert!(
+            count_op(&ps_w64, 12, 2, Some(11)) > count_op(&ps_w32, 12, 2, Some(11)),
+            "Wave64 host must OR bit 5 (me&32) into v_readlane_b32"
+        );
+
+        // 2. Compute shader `[8, 8, 1]` with surviving non-uniform `v_readfirstlane_b32`
+        //    on a Wave64-capable host:
+        //    - Console Wave32 (`!wave64`) with `amd_w32=Off` MUST declare `s.wave_size = Some(32)`
+        //      so `amdxc64` never widens 8x8 Wave32 CS into Wave64.
+        //    - Console Wave64 (`wave64`) with `amd_w32=Safe` MUST declare `s.wave_size = Some(64)`
+        //      so RDNA 4 `cat_b1` never narrows cross-lane RFL into Wave32.
+        let cs_rfl_wave = |wave64: bool, mode: AmdWave32Mode| -> Option<u32> {
+            let words: Vec<u32> = vec![
+                vop1(0x02, 4, 256), // v_readfirstlane_b32 s4, v0 (v0 = non-uniform thread id)
+                vop1(0x01, 1, 4),   // v_mov_b32 v1, s4
+                S_ENDPGM,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 4,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [8, 8, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, wave64, 4).expect("ir::build cs");
+            let st = structure::structure(&p).expect("structure cs");
+            let res = resource::track(&p, &native.layout, HwStage::Cs, Some(&st))
+                .expect("resource::track cs");
+            let stage_io = io::raise(&p, &native).expect("io::raise cs");
+            let parts = super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let prev_amd = TEST_HOST_AMD.replace(Some(true));
+            let prev_w32 = TEST_HOST_WAVE32.replace(Some(false));
+            let prev_mode = TEST_AMD_WAVE32_MODE.replace(Some(mode));
+            let fixed = super::Fixed::new(&parts);
+            let bad = std::collections::HashMap::new();
+            let empty = std::collections::HashSet::new();
+            let l = super::Lower::new(&parts, &fixed, &bad, &empty, &empty, &empty);
+            TEST_AMD_WAVE32_MODE.set(prev_mode);
+            TEST_HOST_WAVE32.set(prev_w32);
+            TEST_HOST_AMD.set(prev_amd);
+            l.s.wave_size
+        };
+        assert_eq!(
+            cs_rfl_wave(false, AmdWave32Mode::Off),
+            Some(32),
+            "8x8 Wave32 CS with non-uniform v_readfirstlane_b32 must declare WaveSize(32) upfront"
+        );
+        assert_eq!(
+            cs_rfl_wave(true, AmdWave32Mode::Safe),
+            Some(64),
+            "8x8 Wave64 CS with non-uniform v_readfirstlane_b32 must keep WaveSize(64) on RDNA 4"
+        );
+
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut ps_w64)
+                .expect("VictoryX#146 Wave64-host PS DXIL validation");
+            v.validate(&mut ps_w32)
+                .expect("VictoryX#146 Wave32-host PS DXIL validation");
+        }
     }
 }

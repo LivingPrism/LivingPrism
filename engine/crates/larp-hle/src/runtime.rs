@@ -191,30 +191,104 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers and opts out of Windows 11
-/// EcoQoS CPU execution-speed throttling. Titles pace themselves with short waits
-/// (the title's audio mixer sleeps about 4 ms per 5.3 ms block) and cannot tune
-/// the timer on the console; a desktop process waits in 15.6 ms ticks unless it
-/// asks for finer ones, and Windows 11 drops both timer resolution and CPU speed
-/// while the window is unfocused or occluded unless the process opts out.
-/// Process-wide, for the whole run.
+/// Applies Windows 11 EcoQoS execution-speed and timer-resolution opt-out masks.
+/// If the combined update is rejected (e.g. older Windows builds that reject
+/// `IGNORE_TIMER_RESOLUTION`), each opt-out is applied independently so the
+/// 1 ms mixer timer opt-out is never dropped silently.
+fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    if setting.map(str::trim) == Some("0") {
+        apply(TIMER);
+    } else if !apply(SPEED | TIMER) {
+        // If the combined update is rejected, apply each opt-out independently
+        // so the 1 ms mixer timer opt-out is never dropped silently.
+        apply(SPEED);
+        apply(TIMER);
+    }
+}
+
+const MIN_TIMER_RES_US: u32 = 100;
+const MAX_TIMER_RES_US: u32 = 15_625;
+
+/// Parses `LARP_TIMER_RES_US` into 100-nanosecond units for `NtSetTimerResolution`.
+/// Default is `None` (disabled, keeping `timeBeginPeriod(1)` + EcoQoS opt-out);
+/// opt-in via a positive microsecond value (e.g. `LARP_TIMER_RES_US=500`).
+fn parse_timer_res_100ns(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw.map(str::trim).filter(|v| !v.is_empty())?;
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return None;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(0) => None,
+        Ok(us) => Some(us.clamp(MIN_TIMER_RES_US, MAX_TIMER_RES_US) * 10),
+        Err(_) => None,
+    }
+}
+
+/// Parses `LARP_PROCESS_PRIORITY`: defaults to `false` (normal priority class);
+/// `above_normal`/`above`/`1`/`on`/`true`/`yes` opts in to `ABOVE_NORMAL_PRIORITY_CLASS`.
+fn wants_above_normal_priority(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("above_normal")
+            || v.eq_ignore_ascii_case("above")
+            || v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Dynamically resolves `ntdll.dll!NtSetTimerResolution` and requests `desired_100ns`
+/// (in 100-nanosecond units). Returns `Some((status, current_100ns))` if invoked.
+fn request_nt_timer_resolution(desired_100ns: u32) -> Option<(i32, u32)> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+    let ntdll_name: [u16; 10] = [
+        b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16, b'.' as u16,
+        b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    // SAFETY: `ntdll.dll` is permanently loaded in every Windows process; symbol
+    // matches `NTSTATUS NTAPI NtSetTimerResolution(ULONG, BOOLEAN, PULONG)`.
+    unsafe {
+        let module = GetModuleHandleW(ntdll_name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"NtSetTimerResolution".as_ptr().cast())?;
+        let set_res: NtSetTimerResolutionFn = std::mem::transmute(proc);
+        let mut current = 0u32;
+        let status = set_res(desired_100ns, 1, &raw mut current);
+        Some((status, current))
+    }
+}
+
+/// Gives the process the console's 1 ms timers (`timeBeginPeriod(1)`) and opts
+/// out of Windows 11 EcoQoS CPU execution-speed throttling. Opt-in
+/// `LARP_TIMER_RES_US=500` requests sub-millisecond `NtSetTimerResolution`, and
+/// opt-in `LARP_PROCESS_PRIORITY=above_normal` elevates process priority class.
+/// Titles pace themselves with short waits (the title's audio mixer sleeps about
+/// 4 ms per 5.3 ms block) and cannot tune the timer on the console; a desktop
+/// process waits in 15.6 ms ticks unless it asks for finer ones, and Windows 11
+/// drops both timer resolution and CPU speed while the window is unfocused or
+/// occluded unless the process opts out. Process-wide, for the whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+        SetProcessInformation,
     };
-    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
-    // still applies the EXECUTION_SPEED opt-out cleanly.
-    for flag in [
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    ] {
+    configure_throttling(None, |mask| {
         let keep = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: flag,
+            ControlMask: mask,
             StateMask: 0,
         };
         // SAFETY: plain process settings; `keep` outlives the call.
@@ -224,11 +298,101 @@ pub fn use_console_timers() {
                 ProcessPowerThrottling,
                 (&raw const keep).cast(),
                 size_of_val(&keep) as u32,
-            );
+            ) != 0
         }
-    }
+    });
+    // Always keep `timeBeginPeriod(1)` active as the baseline/fallback.
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
+    }
+    let raw_timer = std::env::var("LARP_TIMER_RES_US").ok();
+    if let Some(desired_100ns) = parse_timer_res_100ns(raw_timer.as_deref()) {
+        match request_nt_timer_resolution(desired_100ns) {
+            Some((0, current_100ns)) => {
+                tracing::info!(
+                    desired_us = desired_100ns / 10,
+                    current_us = current_100ns / 10,
+                    "timers: NtSetTimerResolution active (LARP_TIMER_RES_US)"
+                );
+            }
+            Some((status, current_100ns)) => {
+                tracing::debug!(
+                    status,
+                    desired_us = desired_100ns / 10,
+                    current_us = current_100ns / 10,
+                    "timers: NtSetTimerResolution returned non-zero status; keeping timeBeginPeriod(1)"
+                );
+            }
+            None => {
+                tracing::debug!("timers: NtSetTimerResolution unavailable; keeping timeBeginPeriod(1)");
+            }
+        }
+    } else {
+        tracing::info!("timers: keeping timeBeginPeriod(1) (LARP_TIMER_RES_US=500 opts in to NtSetTimerResolution)");
+    }
+
+    let raw_prio = std::env::var("LARP_PROCESS_PRIORITY").ok();
+    if wants_above_normal_priority(raw_prio.as_deref()) {
+        // SAFETY: plain process priority update on the current process pseudo-handle.
+        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) != 0 };
+        tracing::info!(
+            ok,
+            "process priority: ABOVE_NORMAL_PRIORITY_CLASS requested (LARP_PROCESS_PRIORITY)"
+        );
+    } else {
+        tracing::info!("process priority: normal (LARP_PROCESS_PRIORITY=above_normal opts in)");
+    }
+}
+
+#[cfg(test)]
+mod throttling_tests {
+    use super::{configure_throttling, parse_timer_res_100ns, wants_above_normal_priority};
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+
+    #[test]
+    fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+        let masks = |setting: Option<&str>, combined_ok: bool| {
+            let mut calls = Vec::new();
+            configure_throttling(setting, |mask| {
+                calls.push(mask);
+                if mask == (SPEED | TIMER) {
+                    combined_ok
+                } else {
+                    true
+                }
+            });
+            calls
+        };
+        assert_eq!(masks(None, true), [SPEED | TIMER]);
+        assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
+        assert_eq!(masks(Some(" 0 "), true), [TIMER]);
+        assert_eq!(masks(Some("0"), false), [TIMER]);
+    }
+
+    #[test]
+    fn timer_resolution_and_process_priority_parsers_have_safe_defaults_and_opt_ins() {
+        assert_eq!(parse_timer_res_100ns(None), None);
+        assert_eq!(parse_timer_res_100ns(Some("")), None);
+        assert_eq!(parse_timer_res_100ns(Some("bogus")), None);
+        assert_eq!(parse_timer_res_100ns(Some("500")), Some(5_000));
+        assert_eq!(parse_timer_res_100ns(Some(" 1000 ")), Some(10_000));
+        assert_eq!(parse_timer_res_100ns(Some("50")), Some(1_000)); // clamped to 100 us
+        assert_eq!(parse_timer_res_100ns(Some("50000")), Some(156_250)); // clamped to 15625 us
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert_eq!(parse_timer_res_100ns(Some(off)), None, "{off:?}");
+        }
+
+        assert!(!wants_above_normal_priority(None));
+        assert!(!wants_above_normal_priority(Some("")));
+        for on in ["above_normal", "ABOVE_NORMAL", "above", "1", "on", "true", "yes"] {
+            assert!(wants_above_normal_priority(Some(on)), "{on:?}");
+        }
+        for off in ["normal", "NORMAL", " normal ", "0", "off", "false", "no", "bogus"] {
+            assert!(!wants_above_normal_priority(Some(off)), "{off:?}");
+        }
     }
 }

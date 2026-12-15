@@ -45,10 +45,20 @@ use crate::recommender::ConsoleProfile;
 /// Win32 process creation flag suppressing any console window for child CLI executables.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Automatic safe resident shader cap (`LARP_MAX_RESIDENT_MB=250`) injected ONLY on NVIDIA GPUs
-/// with `<= 512 MiB` (or unverified/default) DRS `0x001ABC0F` shader heap so non-admin NVIDIA
-/// users never hit 30-min `0x887A0005` crashes.
+/// Automatic safe resident shader cap (`LARP_MAX_RESIDENT_MB=250`) injected on lower-VRAM
+/// (`< 12 GiB` or unknown VRAM) NVIDIA GPUs with `<= 512 MiB` (or unverified/default) DRS
+/// `0x001ABC0F` shader heap so non-admin NVIDIA users never hit 30-min `0x887A0005` crashes.
 pub const NVIDIA_LOW_HEAP_RESIDENT_CAP_MB: &str = "250";
+
+/// Softened resident shader cap (`LARP_MAX_RESIDENT_MB=400`) injected on `>= 12 GiB` NVIDIA
+/// GPUs (RTX 4070 / 4080 / 4090 / 5070 Ti / 5080 / 5090) when DRS `0x001ABC0F` is `<= 512 MiB`
+/// or unverified — stays safely below the 512 MiB driver heap while avoiding 250 MiB PSO thrash.
+pub const NVIDIA_HIGH_VRAM_RESIDENT_CAP_MB: &str = "400";
+
+/// Minimum DXGI dedicated VRAM (in MiB) treated as a `>= 12 GiB` NVIDIA card
+/// (accounts for WDDM/DXGI OS reservation on 12 GiB GPUs reporting ~11,800–12,288 MiB,
+/// while staying strictly above 8 GiB / 10 GiB cards).
+pub const NVIDIA_HIGH_VRAM_THRESHOLD_MB: u64 = 11_500;
 
 /// Recommended NVIDIA driver shader-heap size (`0x001ABC0F`) applied via `nv-profile --mb 2048`.
 pub const NVIDIA_RECOMMENDED_SHADER_HEAP_MB: u32 = 2048;
@@ -61,6 +71,7 @@ pub const NVIDIA_HEAP_DECLINED_MARKER: &str = ".nv-heap-prompt-declined";
 pub struct LaunchContext {
     pub launcher_is_ar: bool,
     pub gpu_vendor: GpuVendor,
+    pub gpu_vram_mb: u64,
     pub nv_shader_heap_mb: Option<u32>,
 }
 
@@ -69,6 +80,7 @@ impl Default for LaunchContext {
         Self {
             launcher_is_ar: false,
             gpu_vendor: GpuVendor::Other(0),
+            gpu_vram_mb: 0,
             nv_shader_heap_mb: None,
         }
     }
@@ -81,6 +93,26 @@ pub fn should_inject_nvidia_resident_cap(
     nv_shader_heap_mb: Option<u32>,
 ) -> bool {
     vendor == GpuVendor::Nvidia && nv_shader_heap_mb.is_none_or(|mb| mb <= 512)
+}
+
+/// Select the safe fallback `LARP_MAX_RESIDENT_MB` value when NVIDIA DRS `0x001ABC0F` is
+/// `<= 512 MiB` or unverified (`None`):
+/// - `>= 12 GiB` (`>= 11_500 MiB`) NVIDIA GPUs -> `Some("400")`
+/// - `< 12 GiB` (e.g. `<= 8 GiB`, `10 GiB`, or unknown `0 MiB`) NVIDIA GPUs -> `Some("250")`
+/// - Non-NVIDIA GPUs or NVIDIA GPUs with `> 512 MiB` verified DRS heap -> `None`
+pub fn nvidia_resident_cap_fallback_mb(
+    vendor: GpuVendor,
+    nv_shader_heap_mb: Option<u32>,
+    gpu_vram_mb: u64,
+) -> Option<&'static str> {
+    if !should_inject_nvidia_resident_cap(vendor, nv_shader_heap_mb) {
+        return None;
+    }
+    if gpu_vram_mb >= NVIDIA_HIGH_VRAM_THRESHOLD_MB {
+        Some(NVIDIA_HIGH_VRAM_RESIDENT_CAP_MB)
+    } else {
+        Some(NVIDIA_LOW_HEAP_RESIDENT_CAP_MB)
+    }
 }
 
 /// Deterministic pre-launch decision for the one-time NVIDIA 2048 MiB shader-heap profile setup.
@@ -648,8 +680,8 @@ pub fn build_direct_larp_launch_plan_with_lang(
 }
 
 /// Build the complete direct engine launch plan with full UI language and GPU/NVIDIA heap context.
-/// Injects `LARP_MAX_RESIDENT_MB=250` ONLY on NVIDIA GPUs with `<= 512 MiB` (or unverified)
-/// shader heap BEFORE applying `user.ps1` overrides.
+/// Injects `LARP_MAX_RESIDENT_MB=400` (`>= 12 GiB` VRAM) or `250` (`< 12 GiB` / unknown VRAM) ONLY
+/// on NVIDIA GPUs with `<= 512 MiB` (or unverified) shader heap BEFORE applying `user.ps1` overrides.
 pub fn build_direct_larp_launch_plan_with_context(
     root: &Path,
     profile: ConsoleProfile,
@@ -757,12 +789,12 @@ pub fn build_direct_larp_launch_plan_with_context(
     };
     upsert_env(&mut env, "LARP_MENU_LANG", menu_lang);
 
-    if should_inject_nvidia_resident_cap(ctx.gpu_vendor, ctx.nv_shader_heap_mb) {
-        upsert_env(
-            &mut env,
-            "LARP_MAX_RESIDENT_MB",
-            NVIDIA_LOW_HEAP_RESIDENT_CAP_MB,
-        );
+    if let Some(cap_mb) = nvidia_resident_cap_fallback_mb(
+        ctx.gpu_vendor,
+        ctx.nv_shader_heap_mb,
+        ctx.gpu_vram_mb,
+    ) {
+        upsert_env(&mut env, "LARP_MAX_RESIDENT_MB", cap_mb);
     }
 
     // Apply per-user overrides from `user.ps1` if present (`launch.ps1:55-56`).
@@ -828,6 +860,8 @@ pub fn spawn_game_launcher_with_context(
     profile: ConsoleProfile,
     ctx: LaunchContext,
 ) -> Result<SpawnedGame, String> {
+    let _ = crate::config::backfill_missing_sync_interval(root);
+    let _ = crate::config::migrate_legacy_managed_settings(root);
     let plan = build_direct_larp_launch_plan_with_context(root, profile, ctx)?;
 
     fs::create_dir_all(&plan.cache_dir)
@@ -1285,9 +1319,88 @@ impl Drop for ElevatedProcessHandle {
     }
 }
 
+/// Build the exact `nv-profile --mb 2048` CLI argument list for `<engine_exe>`, always covering
+/// BOTH `LivingPrismEngine.exe` AND `larp.exe` plus the active `engine_exe` filename if renamed
+/// (matching `larpcity/larp#6808` so renamed/upgraded EXEs never silently fall back to 512 MiB).
+pub fn build_nvidia_profile_install_args(engine_exe: &Path) -> Vec<String> {
+    let mut exe_targets: Vec<String> = vec![
+        "LivingPrismEngine.exe".to_string(),
+        "larp.exe".to_string(),
+    ];
+    if let Some(file_name) = engine_exe.file_name().and_then(|n| n.to_str()) {
+        let trimmed = file_name.trim();
+        let safe_name = !trimmed.is_empty()
+            && !trimmed
+                .chars()
+                .any(|c| c.is_control() || c == '/' || c == '\\');
+        if safe_name
+            && !exe_targets
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            exe_targets.push(trimmed.to_string());
+        }
+    }
+
+    let mut args = vec![
+        "nv-profile".to_string(),
+        "--mb".to_string(),
+        NVIDIA_RECOMMENDED_SHADER_HEAP_MB.to_string(),
+    ];
+    for target in exe_targets {
+        args.push("--exe".to_string());
+        args.push(target);
+    }
+    args
+}
+
+/// Format [`build_nvidia_profile_install_args`] as a Win32 `ShellExecuteExW` parameter string,
+/// quoting arguments containing whitespace or quotes per `CommandLineToArgvW` rules.
+pub fn format_nvidia_profile_install_params(engine_exe: &Path) -> String {
+    build_nvidia_profile_install_args(engine_exe)
+        .into_iter()
+        .map(|arg| quote_win32_cmdline_arg(&arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn quote_win32_cmdline_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// Request UAC elevation via `ShellExecuteExW("runas", SEE_MASK_NOCLOSEPROCESS)` to invoke
-/// `<engine_exe> nv-profile --mb 2048`, explicitly distinguishing user UAC cancellation
-/// (`ERROR_CANCELLED`) from real failures (reparse points, missing binary, ShellExecute error).
+/// `<engine_exe> nv-profile --mb 2048 --exe LivingPrismEngine.exe --exe larp.exe [...]`,
+/// explicitly distinguishing user UAC cancellation (`ERROR_CANCELLED`) from real failures
+/// (reparse points, missing binary, ShellExecute error).
 pub fn launch_nvidia_shader_heap_2048_elevated(
     root: &Path,
 ) -> Result<ElevatedLaunchOutcome, String> {
@@ -1311,12 +1424,14 @@ pub fn launch_nvidia_shader_heap_2048_elevated(
     }
     let h_exe = HSTRING::from(exe.as_os_str());
     let h_dir = HSTRING::from(ws.root.as_os_str());
+    let params = format_nvidia_profile_install_params(&exe);
+    let h_params = HSTRING::from(params.as_str());
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(h_exe.as_ptr()),
-        lpParameters: w!("nv-profile --mb 2048"),
+        lpParameters: PCWSTR(h_params.as_ptr()),
         lpDirectory: PCWSTR(h_dir.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()

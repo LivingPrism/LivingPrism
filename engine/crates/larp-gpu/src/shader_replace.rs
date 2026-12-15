@@ -316,6 +316,21 @@ const RETIRED: &[(&str, &str)] = &[
     // white/pink 16x16 blocks in Nightclub fog across all GPU vendors
     // (VODKA v0.6.1 `a3afc7a9`, #663/#675).
     ("6697dff15287e544", "compute"),
+    // Frozen ray-walking replacements with DXC loop-peeled RayQuery Proceed/Abort,
+    // dead console BVH stack `groupshared _67[512]`, stripped raw-buffer bounds
+    // checks, missing `t255` ResourceHeap guards, and `EVERY_ENTRY` CPU slot copies
+    // causing intermittent `0x887A0006` GPU page faults in `b58eb3ca6ee46427` /
+    // `3592426e3e9142d8` (confirmed live via DRED + `iceboerg00/larp-amd` #1131 /
+    // `amd-4.7.4` `b6f8949`). LivingPrism's live `larp-shader` translator produces
+    // smaller, cleaner DXIL with AMD RayQuery sharing + full bounds/t255 protection
+    // at identical FPS and image quality.
+    ("0873f80dd84a3c5c", "compute"),
+    ("32ed072b9f845048", "compute"),
+    ("3592426e3e9142d8", "compute"),
+    ("36f04a4ed0ad1d9b", "compute"),
+    ("b58eb3ca6ee46427", "compute"),
+    ("f22a76fcb967ee59", "compute"),
+    ("f607780aa8e502d0", "compute"),
 ];
 
 /// Non-`USER_ZERO` hand-written graphics-stage replacement shaders retired ONLY
@@ -503,6 +518,12 @@ fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+    let (files, refused) = read_with_refused(dir)?;
+    REFUSED.fetch_add(refused, Relaxed);
+    Ok(files)
+}
+
+fn read_with_refused(dir: &Path) -> Result<(HashMap<(String, &'static str), File>, u64), String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     // Profiles can keep the translated game shaders for replacements that
@@ -514,7 +535,20 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.retain(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
+        if let Some((hash, rest)) = name.split_once('.') {
+            if native.contains(hash) {
+                return false;
+            }
+            // Silently skip globally retired replacements (`.dxil`, `.views`,
+            // `.interface`) so stale files left over from prior installs never
+            // trigger `refused` warnings (matches `larp-amd` `b6f8949`).
+            if let Some((stage, _)) = rest.split_once('.')
+                && retired_globally(hash, stage)
+            {
+                return false;
+            }
+        }
+        true
     });
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
@@ -586,7 +620,6 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     attach_variants(dir, &mut files, &mut refused);
-    REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
@@ -601,7 +634,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
-    Ok(files)
+    Ok((files, refused))
 }
 
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
@@ -1913,6 +1946,20 @@ mod env_tests {
     fn retired_shaders_skip_on_all_vendors_and_nvidia_only_stays_scoped() {
         use super::{NVIDIA_RETIRED_GRAPHICS, RETIRED, retired_for_vendor, retired_globally};
         assert!(RETIRED.contains(&("6697dff15287e544", "compute")));
+        for hash in [
+            "0873f80dd84a3c5c",
+            "32ed072b9f845048",
+            "3592426e3e9142d8",
+            "36f04a4ed0ad1d9b",
+            "b58eb3ca6ee46427",
+            "f22a76fcb967ee59",
+            "f607780aa8e502d0",
+        ] {
+            assert!(
+                RETIRED.contains(&(hash, "compute")),
+                "ray-walking replacement {hash}.compute must be globally retired"
+            );
+        }
         assert!(retired_for_vendor("6697dff15287e544", "compute", false));
         assert!(retired_for_vendor("6697dff15287e544", "compute", true));
         assert!(!retired_for_vendor("6697dff15287e544", "pixel", false));
@@ -1939,6 +1986,30 @@ mod env_tests {
         // Compute replacements remain active on NVIDIA too.
         assert!(!retired_for_vendor("43ce3255529b200a", "compute", true));
         assert!(!retired_for_vendor("43e24028d4a1faef", "compute", true));
+    }
+
+    #[test]
+    fn read_silently_skips_globally_retired_dxil_and_views_without_refusal() {
+        use super::read_with_refused;
+        let dir = std::env::temp_dir().join(format!(
+            "lp_retired_skip_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Leftover retired `.dxil`, `.views`, and `.interface` files from an
+        // upgrade must be ignored before validation with zero refusals.
+        std::fs::write(dir.join("b58eb3ca6ee46427.compute.dxil"), b"not-even-dxbc").unwrap();
+        std::fs::write(dir.join("b58eb3ca6ee46427.compute.views"), b"t248=1/32").unwrap();
+        std::fs::write(dir.join("3592426e3e9142d8.compute.dxil"), b"stale").unwrap();
+        std::fs::write(dir.join("3592426e3e9142d8.compute.views"), b"t248=1/32").unwrap();
+        let (map, refused) = read_with_refused(&dir).expect("read temp dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(map.is_empty(), "retired files must not be loaded");
+        assert_eq!(refused, 0, "globally retired leftovers must not be refused");
     }
 
     #[test]

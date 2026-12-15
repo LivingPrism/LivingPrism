@@ -97,8 +97,8 @@ enum PixOp {
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    /// The queue waits for the fence to reach the value (`larpcity/larp#6859`).
+    Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -181,8 +181,24 @@ pub(crate) fn release_waited() -> [u64; 5] {
 static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
-/// How often the memory of a value wait a queue stands at is read.
+/// How often the memory of a value wait a queue stands at is read once the
+/// initial short spin window expires.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+/// Brief initial spin window (~40 us) before sleeping on a high-resolution timer
+/// so fast title CPU gate stores wake immediately without a Windows timer bubble.
+const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(40);
+
+/// Non-blocking probe whether any waiting queue currently stands at a met
+/// memory-value wait.
+fn any_value_wait_met() -> bool {
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -209,15 +225,26 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
+        let mut met = any_value_wait_met();
+        if !met {
+            let spin_until = std::time::Instant::now() + VALUE_WATCH_SPIN;
+            while std::time::Instant::now() < spin_until {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+                if any_value_wait_met() {
+                    met = true;
+                    break;
+                }
+            }
+        }
+        if !met {
+            if !crate::frame::sleep_high_res(VALUE_WATCH) {
+                std::thread::sleep(VALUE_WATCH);
+            }
+            // Without a wait for a lock a looker holds: it looks itself.
+            met = any_value_wait_met();
+        }
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -340,6 +367,24 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    let split_held = if first < lists.len() && crate::copyback::buffers::whole_enabled() {
+        let head_has_lists =
+            first > 0 && lists[..first].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+        let tail_has_lists = lists[first..].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+        if head_has_lists && tail_has_lists {
+            let held = std::sync::Arc::new(crate::copyback::buffers::Held::default());
+            for &l in &lists[..first] {
+                for h in crate::list::host_lists_of(l) {
+                    h.hold_readbacks(std::sync::Arc::clone(&held), false);
+                }
+            }
+            Some(held)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let late = first > 0 && crate::host::late();
     // A concurrent signal or wait on this title queue goes after every
     // group of the immediate submission (`queue.held` -> `host.submitted`,
@@ -371,6 +416,20 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
+        if crate::copyback::buffers::whole_enabled() {
+            let last_nonempty = parts.iter().rposition(|(_, taken, _)| !taken.is_empty());
+            let nonempty_parts = parts.iter().filter(|(_, taken, _)| !taken.is_empty()).count();
+            let held = split_held.or_else(|| {
+                (nonempty_parts >= 2).then(|| std::sync::Arc::new(crate::copyback::buffers::Held::default()))
+            });
+            if let (Some(held), Some(last_idx)) = (held, last_nonempty) {
+                for (idx, (_, taken, _)) in parts.iter().enumerate() {
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), idx == last_idx);
+                    }
+                }
+            }
+        }
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -417,6 +476,34 @@ impl Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
         let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        if crate::copyback::buffers::whole_enabled() {
+            let total_nonempty = head.iter().filter(|(t, _)| !t.is_empty()).count()
+                + tail.iter().filter(|(_, t, _)| !t.is_empty()).count();
+            if total_nonempty >= 2 {
+                let held = std::sync::Arc::new(crate::copyback::buffers::Held::default());
+                let mut seen = 0usize;
+                for (taken, _) in &head {
+                    if taken.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    let is_last = seen == total_nonempty;
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), is_last);
+                    }
+                }
+                for (_, taken, _) in &tail {
+                    if taken.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    let is_last = seen == total_nonempty;
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), is_last);
+                    }
+                }
+            }
+        }
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
@@ -488,6 +575,53 @@ fn probe_for(all: bool, by: Releaser) -> crate::host::Probe {
     }
 }
 
+/// Summary of a `Held::Run` batch's `LARP_READBACKS_WHOLE` split-submission
+/// ownership so [`drain_held_with`] never coalesces across readback boundaries.
+enum BatchReadbacks<H> {
+    None,
+    Split { held: std::sync::Arc<H>, last: bool },
+    Mixed,
+}
+
+fn classify_readback_tags<H>(
+    tags: impl IntoIterator<Item = Option<(std::sync::Arc<H>, bool)>>,
+) -> BatchReadbacks<H> {
+    let mut out: Option<(std::sync::Arc<H>, bool)> = None;
+    let mut saw_none = false;
+    for tag in tags {
+        match tag {
+            None => saw_none = true,
+            Some((held, last)) => match &mut out {
+                None => out = Some((held, last)),
+                Some((known, known_last)) if std::sync::Arc::ptr_eq(known, &held) => {
+                    *known_last |= last;
+                }
+                Some(_) => return BatchReadbacks::Mixed,
+            },
+        }
+    }
+    match out {
+        None => BatchReadbacks::None,
+        Some(_) if saw_none => BatchReadbacks::Mixed,
+        Some((held, last)) => BatchReadbacks::Split { held, last },
+    }
+}
+
+/// Only coalesces two unsplit batches (`None` + `None`) or consecutive parts of
+/// the same unfinished split submission (`Split(h, false)` + `Split(h, _)`).
+/// Crossing into/out of a split submission or between distinct `Held` `Arc`s
+/// flushes the current batch first.
+fn can_coalesce_readbacks<H>(current: &BatchReadbacks<H>, next: &BatchReadbacks<H>) -> bool {
+    match (current, next) {
+        (BatchReadbacks::None, BatchReadbacks::None) => true,
+        (
+            BatchReadbacks::Split { held: a, last: false },
+            BatchReadbacks::Split { held: b, .. },
+        ) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 fn drain_held(all: bool, probe: crate::host::Probe) {
     drain_held_with(all, probe, emit_pix_op);
 }
@@ -513,11 +647,7 @@ fn drain_held_with(
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
+                    Some(Held::Wait(wait)) if !all && !wait.met() => break,
                     Some(Held::Value(wait)) => match value_met(wait, probe) {
                         None if !all => {
                             at_value = true;
@@ -555,19 +685,25 @@ fn drain_held_with(
                     Held::Run(mut lists, mut order, mut after) => {
                         // Coalesce consecutive `Held::Run` batches on this queue that are
                         // separated solely by already-met `Held::Value` / `Held::Wait`
-                        // barriers. Never crosses unmet waits, `Held::Signal`, or
-                        // `Held::Pix`, preserving exact list order and fence boundaries.
+                        // barriers. Never crosses unmet waits, `Held::Signal`, `Held::Pix`,
+                        // or `LARP_READBACKS_WHOLE` split-submission boundaries, preserving
+                        // exact list order, fence boundaries, and readback isolation.
                         const MAX_COALESCED_LISTS: usize = 32;
                         if crate::host::late() {
+                            let isolate_whole = crate::copyback::buffers::whole_enabled();
+                            let mut cur_rb = if isolate_whole {
+                                classify_readback_tags(lists.iter().map(|d| d.host().readbacks_held()))
+                            } else {
+                                BatchReadbacks::None
+                            };
                             loop {
                                 let mut peek = 0usize;
                                 let mut wait_after = [0u64; 2];
-                                let mut can_merge = false;
+                                let mut merged_rb: Option<BatchReadbacks<crate::copyback::buffers::Held>> =
+                                    None;
                                 while let Some(next) = held.get(peek) {
                                     match next {
-                                        Held::Wait(fence, value)
-                                            if all || crate::fence::value(fence.as_this()) >= *value =>
-                                        {
+                                        Held::Wait(wait) if all || wait.met() => {
                                             peek += 1;
                                         }
                                         Held::Value(w) => {
@@ -579,18 +715,27 @@ fn drain_held_with(
                                                 break;
                                             }
                                         }
-                                        Held::Run(_, next_order, _)
+                                        Held::Run(next_lists, next_order, _)
                                             if order.len() + next_order.len() <= MAX_COALESCED_LISTS =>
                                         {
-                                            can_merge = true;
+                                            if !isolate_whole {
+                                                merged_rb = Some(BatchReadbacks::None);
+                                            } else {
+                                                let next_rb = classify_readback_tags(
+                                                    next_lists.iter().map(|d| d.host().readbacks_held()),
+                                                );
+                                                if can_coalesce_readbacks(&cur_rb, &next_rb) {
+                                                    merged_rb = Some(next_rb);
+                                                }
+                                            }
                                             break;
                                         }
                                         _ => break,
                                     }
                                 }
-                                if !can_merge {
+                                let Some(next_rb) = merged_rb else {
                                     break;
-                                }
+                                };
                                 for _ in 0..peek {
                                     let _ = held.remove(0);
                                 }
@@ -600,6 +745,13 @@ fn drain_held_with(
                                     order.extend(next_order.into_iter().map(|idx| base + idx));
                                     after[0] = after[0].max(wait_after[0]).max(next_after[0]);
                                     after[1] = after[1].max(wait_after[1]).max(next_after[1]);
+                                    if let (
+                                        BatchReadbacks::Split { last, .. },
+                                        BatchReadbacks::Split { last: next_last, .. },
+                                    ) = (&mut cur_rb, next_rb)
+                                    {
+                                        *last |= next_last;
+                                    }
                                     #[cfg(feature = "diagnostics")]
                                     if peek > 0 {
                                         crate::copystat::add(crate::copystat::C::PartsTogether, 1);
@@ -807,11 +959,12 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
+            Some(Held::Wait(wait)) => {
                 format!(
-                    "a wait for the fence {:#x} to reach {value} (now {})",
-                    fence.addr(),
-                    crate::fence::value(fence.as_this())
+                    "a wait for the fence {:#x} to reach {} (now {})",
+                    wait.fence.addr(),
+                    wait.target,
+                    crate::fence::value(wait.fence.as_this())
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
@@ -1253,7 +1406,19 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
 
 fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
-        let now = crate::fence::value(fence);
+        let (now, behind) = {
+            // Lock order: queue `held`, then fence `waiters`, also on cancellation.
+            // `fence::set` drops `waiters` before any queue drain.
+            let mut held = lock(&queue(this).held);
+            let now = crate::fence::value(fence);
+            let behind = !held.is_empty();
+            if (behind || now < value)
+                && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind)
+            {
+                held.push(Held::Wait(wait));
+            }
+            (now, !held.is_empty())
+        };
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1263,14 +1428,6 @@ fn wait_now(this: This, fence: This, value: u64) {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
-            }
-            behind
-        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1429,6 +1586,45 @@ fn base_plane(planes: &[Plane]) -> usize {
         .unwrap_or(0)
 }
 
+/// Executes an offloaded `Work::Present` on `larp-submit-ahead` in strict FIFO
+/// order behind every submission queued for `frame`.
+pub(crate) fn run_present_from_worker(
+    texture: &crate::resource::HostTexture,
+    over: &[std::sync::Arc<crate::resource::HostTexture>],
+    frame: u64,
+) {
+    release_held_at_present(crate::host::late());
+    if let Some(host) = crate::host::host() {
+        let _ = host.present(texture, over, frame);
+    }
+}
+
+/// Whether steady-state async present (`LARP_ASYNC_PRESENT`) is permitted for
+/// this `PresentX` call. Frame generation (`slfg` or `dlssfg`, whether already
+/// active or requested) stays strictly synchronous so `dlssfg::SUBMITTED`'s
+/// single-slot handoff never races between overlapping frames.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_async_present(
+    diagnostics: bool,
+    async_present_enabled: bool,
+    submitahead_on: bool,
+    read_now: bool,
+    slfg_live: bool,
+    slfg_ready: bool,
+    dlssfg_active: bool,
+    dlssfg_asked_count: u32,
+) -> bool {
+    !diagnostics
+        && async_present_enabled
+        && submitahead_on
+        && !read_now
+        && !slfg_live
+        && !slfg_ready
+        && !dlssfg_active
+        && dlssfg_asked_count == 0
+}
+
 /// Shows the planes' first resources in our window, the others laid over
 /// the base plane ([`base_plane`], `crate::planes`).
 ///
@@ -1448,29 +1644,82 @@ extern "system" fn present(
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
-    // The present is sent ahead too: what waits for a value a flight will
-    // write runs behind that flight, and nothing is settled here; what a
-    // queue holds runs in its own order before anything is forced. Both the
-    // normal pass and the forced pass execute under one `RELEASING` guard.
-    //
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence or memory value: a wait is not kept across frames.
-    //
-    // On the console the queue that stands at a wait stays there, and the
-    // present, posted behind it on the same queue, waits with it. The one
-    // wait the title leaves to time is its CPU gate:
-    // the frame's
-    // graphics lists wait on the GPU for the gate word, which a write-back
-    // job stores, and nothing on the title's CPU waits for that job before
-    // the present of the same frame is posted. So only time orders the
-    // gate's store before the present; on the console the present simply
-    // runs once the queue has passed the gate. Serving that faithfully
-    // means a present held in the queue behind the wait and made by another
-    // thread once the queue reaches it. The layer instead runs, at the
-    // present, everything a queue still holds, the wait passed unmet. A
-    // run's log shows when it happens: "a wait for a memory value was not
-    // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
+    let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
+        // SAFETY: the title passes `planes` plane descriptions.
+        unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
+    } else {
+        &[]
+    };
+    let base = base_plane(all);
+    if base != 0 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                base,
+                planes,
+                "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
+            );
+        }
+    }
+    let extract_planes = || {
+        all.get(base).and_then(|plane| {
+            if plane.count == 0 || plane.resources.is_null() {
+                return None;
+            }
+            // SAFETY: the plane lists `count` resources.
+            let resource = unsafe { *plane.resources };
+            let (texture, _) = crate::resource::host_side(resource)?;
+            let host = crate::host::host()?;
+            // The planes other than the base, in their order, each by its first resource.
+            let over: Vec<_> = all
+                .iter()
+                .enumerate()
+                .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
+                // SAFETY: each plane lists `count` resources.
+                .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
+                .collect();
+            Some((resource, texture, over, host))
+        })
+    };
+
+    // Opt-in steady-state async present (`LARP_ASYNC_PRESENT`, default OFF):
+    // offload `release_held_at_present` + `host.present` onto `larp-submit-ahead`
+    // in strict FIFO order behind this frame's submissions without stalling the
+    // title thread on `Drain::Present`, bounded to max 1 async present in flight.
+    // First swap-chain creation, dead-window recreate, resize/format changes,
+    // `read_now`, diagnostics builds, and frame generation (`slfg` / `dlssfg`)
+    // stay strictly sync.
+    if crate::submitahead::async_present_enabled() {
+        let next_frame = FRAMES.load(Ordering::Relaxed) + 1;
+        let read_now = crate::capture::wanted(next_frame) || crate::capture::listed(next_frame);
+        if can_async_present(
+            cfg!(feature = "diagnostics"),
+            true,
+            crate::submitahead::on(),
+            read_now,
+            crate::slfg::live(),
+            crate::slfg::ready(),
+            crate::dlssfg::active(),
+            crate::dlssfg::asked_count(),
+        ) && let Some((_, texture, over, host)) = extract_planes()
+            && host.has_presenter_matching(&texture, &over)
+        {
+            // Keep mouse/loading/UI theme polling on the title thread once per frame.
+            crate::host::present_tick();
+            let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::capture::frame_drew(frame, crate::draw::drawn());
+            crate::submitahead::wait_previous_present();
+            crate::submitahead::push_present(texture, over, frame);
+            if let Some(hook) = ON_PRESENT.get() {
+                hook();
+            }
+            larp_tracy::frame_mark();
+            return S_OK;
+        }
+    }
+
+    // Synchronous present path (default): drain all queued submissions and
+    // release held queues before reading plane textures and calling `host.present`.
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1503,51 +1752,17 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
-        // SAFETY: the title passes `planes` plane descriptions.
-        unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }
-    } else {
-        &[]
-    };
-    let base = base_plane(all);
-    if base != 0 {
-        static ONCE: AtomicBool = AtomicBool::new(false);
-        if !ONCE.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                base,
-                planes,
-                "present: the plane in the HDR10 colour space is the base, the others are laid over it (said once)"
-            );
-        }
-    }
-    if let Some(plane) = all.get(base)
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
-        && let Some(host) = crate::host::host()
-    {
+    if let Some((resource, texture, over, host)) = extract_planes() {
+        crate::host::present_tick();
         #[cfg(feature = "diagnostics")]
         if crate::capture::listed(frame) {
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes other than the base, in their order, each by its first
-        // resource.
-        let over: Vec<_> = all
-            .iter()
-            .enumerate()
-            .filter(|&(i, plane)| i != base && plane.count > 0 && !plane.resources.is_null())
-            // SAFETY: each plane lists `count` resources.
-            .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
-            .collect();
-        let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let _ = (resource, shown);
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
@@ -2315,6 +2530,170 @@ mod tests {
             || trace.borrow_mut().push("settle"),
         );
         assert_eq!(trace.into_inner(), vec!["drain(true)"]);
+    }
+
+    #[test]
+    fn async_present_is_skipped_when_fg_active_or_requested() {
+        // Steady-state native rendering with async present + submit-ahead enabled: allowed.
+        assert!(can_async_present(false, true, true, false, false, false, false, 0));
+        // Any active or requested FG (`dlssfg` or `slfg`) must stay synchronous to avoid
+        // racing `dlssfg::SUBMITTED` across overlapping frames.
+        assert!(!can_async_present(false, true, true, false, false, false, true, 0));
+        assert!(!can_async_present(false, true, true, false, false, false, false, 1));
+        assert!(!can_async_present(false, true, true, false, false, false, false, 3));
+        assert!(!can_async_present(false, true, true, false, true, false, false, 0));
+        assert!(!can_async_present(false, true, true, false, false, true, false, 0));
+        // Diagnostics, disabled async present, disabled submit-ahead, or readback capture: sync.
+        assert!(!can_async_present(true, true, true, false, false, false, false, 0));
+        assert!(!can_async_present(false, false, true, false, false, false, false, 0));
+        assert!(!can_async_present(false, true, false, false, false, false, false, 0));
+        assert!(!can_async_present(false, true, true, true, false, false, false, 0));
+    }
+
+    #[test]
+    fn held_run_coalescing_isolates_readbacks_whole_boundaries() {
+        use std::sync::Arc;
+
+        let h1 = Arc::new(1u32);
+        let h2 = Arc::new(2u32);
+
+        let none = classify_readback_tags::<u32>([None, None]);
+        let h1_mid = classify_readback_tags([Some((Arc::clone(&h1), false))]);
+        let h1_end = classify_readback_tags([Some((Arc::clone(&h1), true))]);
+        let h2_mid = classify_readback_tags([Some((Arc::clone(&h2), false))]);
+        let h2_end = classify_readback_tags([Some((Arc::clone(&h2), true))]);
+        let mixed = classify_readback_tags([None, Some((Arc::clone(&h1), false))]);
+
+        // Unsplit + unsplit coalesces; consecutive parts of the same unfinished split coalesce.
+        assert!(can_coalesce_readbacks(&none, &none));
+        assert!(can_coalesce_readbacks(&h1_mid, &h1_mid));
+        assert!(can_coalesce_readbacks(&h1_mid, &h1_end));
+
+        // Any split boundary mismatch MUST NOT coalesce.
+        assert!(!can_coalesce_readbacks(&none, &h1_mid));
+        assert!(!can_coalesce_readbacks(&none, &h1_end));
+        assert!(!can_coalesce_readbacks(&h1_mid, &none));
+        assert!(!can_coalesce_readbacks(&h1_end, &none));
+        assert!(!can_coalesce_readbacks(&h1_end, &h2_mid));
+        assert!(!can_coalesce_readbacks(&h1_end, &h2_end));
+        assert!(!can_coalesce_readbacks(&h1_mid, &h2_mid));
+        assert!(!can_coalesce_readbacks(&mixed, &none));
+        assert!(!can_coalesce_readbacks(&none, &mixed));
+    }
+
+    #[test]
+    fn queued_wait_remembers_a_threshold_reached_before_rewind() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            // SAFETY: live COM object created by this test; slot 2 is IUnknown::Release.
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let hold_pix_end = |q: This| {
+            apply_pix_marker_with(q, crate::pix::DecodedMarker::end_event(), true, |_, _| {
+                panic!("PIX event must be held behind the wait");
+            });
+        };
+        let drain_pix = |q: This| -> Vec<PixOp> {
+            let mut drained = Vec::new();
+            drain_held_with(false, crate::host::Probe::Look, |owner, op| {
+                if std::ptr::eq(owner, queue(q)) {
+                    drained.push(op);
+                }
+            });
+            drained
+        };
+
+        let (q, gate) = (make_queue(), make_fence(0));
+        assert_eq!(wait(q, gate, 10), S_OK);
+        hold_pix_end(q);
+        {
+            let _guard = releasing(Releaser::Helper);
+            // Both deferred signals land before the helper drains.
+            crate::fence::set(gate, 10);
+            crate::fence::set(gate, 5);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+        }
+        assert_eq!(crate::fence::value(gate), 5);
+        assert_eq!(wait(q, gate, 10), S_OK);
+        hold_pix_end(q);
+        {
+            let _guard = releasing(Releaser::Helper);
+            assert!(drain_pix(q).is_empty());
+            crate::fence::set(gate, 10);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+        }
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn wait_behind_blocked_work_does_not_latch_a_pre_registration_signal() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let hold_pix_end = |q: This| {
+            apply_pix_marker_with(q, crate::pix::DecodedMarker::end_event(), true, |_, _| {
+                panic!("PIX event must be held behind the wait");
+            });
+        };
+        let drain_pix = |q: This| -> Vec<PixOp> {
+            let mut drained = Vec::new();
+            drain_held_with(false, crate::host::Probe::Look, |owner, op| {
+                if std::ptr::eq(owner, queue(q)) {
+                    drained.push(op);
+                }
+            });
+            drained
+        };
+
+        let (q, first, gate) = (make_queue(), make_fence(0), make_fence(0));
+        assert_eq!(wait(q, first, 1), S_OK);
+        hold_pix_end(q);
+        // The queue cannot reach this wait yet. The earlier 10 no longer
+        // counts if the fence is back at 5 when the first wait clears.
+        crate::fence::set(gate, 10);
+        assert_eq!(wait(q, gate, 10), S_OK);
+        hold_pix_end(q);
+        {
+            let _guard = releasing(Releaser::Helper);
+            crate::fence::set(gate, 5);
+            crate::fence::set(first, 1);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+            crate::fence::set(gate, 10);
+            assert_eq!(drain_pix(q), [PixOp::EndEvent]);
+        }
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(first), 0);
+        assert_eq!(release_com(gate), 0);
     }
 
     /// Suspend returns only once what was sent to the card has landed: with

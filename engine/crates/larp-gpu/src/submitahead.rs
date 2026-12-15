@@ -125,12 +125,46 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Parses `LARP_ASYNC_PRESENT` (default OFF; `1`/`on`/`true`/`yes` enables).
+fn parse_async_present(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether `LARP_ASYNC_PRESENT` is enabled (default OFF; opt-in via `1`/`on`/`true`/`yes`):
+/// offloads steady-state presents onto `larp-submit-ahead` without draining the title
+/// thread on every frame (bounded to at most 1 async present in flight via
+/// [`wait_previous_present`]).
+pub(crate) fn async_present_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_present(std::env::var("LARP_ASYNC_PRESENT").ok().as_deref());
+        tracing::info!(
+            on,
+            "submit ahead: async present on larp-submit-ahead (LARP_ASYNC_PRESENT={})",
+            if on { "1" } else { "0" }
+        );
+        on
+    })
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
     /// A queue `Signal`, `Wait`, or forwarded PIX marker.
     Call(Box<dyn FnOnce() + Send>),
+    /// An async present (`LARP_ASYNC_PRESENT`), executed strictly in FIFO order
+    /// after all submissions of `frame` on `larp-submit-ahead`.
+    Present {
+        texture: std::sync::Arc<crate::resource::HostTexture>,
+        over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+        frame: u64,
+    },
 }
 
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
@@ -138,12 +172,16 @@ struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
     done: u64,
+    present_pushed: u64,
+    present_done: u64,
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line {
     queue: VecDeque::new(),
     pushed: 0,
     done: 0,
+    present_pushed: 0,
+    present_done: 0,
 });
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
@@ -152,6 +190,9 @@ static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of [`Line::present_pushed`] and [`Line::present_done`] for [`wait_previous_present`].
+static PRESENT_PUSHED: AtomicU64 = AtomicU64::new(0);
+static PRESENT_DONE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -244,6 +285,7 @@ fn started() -> bool {
 
 /// Enqueues `work` in FIFO order behind previously queued calls.
 fn push(work: Work) {
+    let is_present = matches!(work, Work::Present { .. });
     if !started() {
         run(work);
         return;
@@ -260,6 +302,10 @@ fn push(work: Work) {
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
     PUSHED.store(line.pushed, SeqCst);
+    if is_present {
+        line.present_pushed += 1;
+        PRESENT_PUSHED.store(line.present_pushed, SeqCst);
+    }
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
@@ -277,6 +323,43 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
     push(Work::Call(Box::new(call)));
+}
+
+/// Waits until any previously queued `Work::Present` has finished executing on
+/// `larp-submit-ahead`, bounding async presents to at most 1 in flight so
+/// swapchain textures can never be reused prematurely. Lock-free no-op when
+/// the prior present already completed while the title recorded this frame.
+pub(crate) fn wait_previous_present() {
+    if WORKER.get() {
+        return;
+    }
+    let target = PRESENT_PUSHED.load(SeqCst);
+    if PRESENT_DONE.load(SeqCst) >= target {
+        return;
+    }
+    let began = Instant::now();
+    let mut line = lock();
+    let target = line.present_pushed;
+    if line.present_done >= target {
+        return;
+    }
+    while line.present_done < target {
+        line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(line);
+    add(DRAINS + 2 * Drain::Present as usize, 1);
+    add(DRAINS + 2 * Drain::Present as usize + 1, began.elapsed().as_micros() as u64);
+}
+
+/// Enqueues an offloaded frame present onto `larp-submit-ahead` in strict FIFO
+/// order behind all submissions of `frame`.
+pub(crate) fn push_present(
+    texture: std::sync::Arc<crate::resource::HostTexture>,
+    over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    frame: u64,
+) {
+    add(OTHER, 1);
+    push(Work::Present { texture, over, frame });
 }
 
 /// Waits until every call enqueued before this point has run, then flushes
@@ -311,6 +394,9 @@ fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
         Work::Call(call) => call(),
+        Work::Present { texture, over, frame } => {
+            crate::queue::run_present_from_worker(&texture, &over, frame);
+        }
     }
 }
 
@@ -333,6 +419,7 @@ fn worker() {
             let Some((work, at)) = line.queue.pop_front() else { continue };
             (work, at)
         };
+        let is_present = matches!(work, Work::Present { .. });
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
@@ -351,6 +438,10 @@ fn worker() {
             let mut line = lock();
             line.done += 1;
             DONE.store(line.done, SeqCst);
+            if is_present {
+                line.present_done += 1;
+                PRESENT_DONE.store(line.present_done, SeqCst);
+            }
             line.done
         };
         crate::host::flush_ahead_retired(completed);
@@ -477,5 +568,19 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn async_present_switch_defaults_off_and_honors_opt_in() {
+        assert!(!super::parse_async_present(None));
+        assert!(!super::parse_async_present(Some("")));
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES"] {
+            assert!(super::parse_async_present(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!super::parse_async_present(Some(off)), "{off:?}");
+        }
+        // No pending present -> wait_previous_present returns immediately without blocking.
+        super::wait_previous_present();
     }
 }

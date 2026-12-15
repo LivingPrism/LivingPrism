@@ -315,7 +315,8 @@ const SMALL_MAX: usize = 16 * 1024;
 const _: () = assert!(SMALL_MAX <= u16::MAX as usize);
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`.
+/// sequential staging write and `CopyBufferRegion` (overrideable via
+/// `LARP_HEAPFEED_GAP` in bytes).
 const COALESCE_GAP: u64 = 2048;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 8 << 20;
@@ -330,6 +331,16 @@ const MAX_SHARD_PENDING_WRITES: usize = MAX_PENDING_WRITES;
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
+
+fn parse_coalesce_gap(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(COALESCE_GAP, |gap| gap.min(MAX_SPAN_BYTES))
+}
+
+fn coalesce_gap() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| parse_coalesce_gap(std::env::var("LARP_HEAPFEED_GAP").ok().as_deref()))
+}
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -886,7 +897,7 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -1081,7 +1092,7 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -3310,7 +3321,7 @@ fn drain_for_send(number: u64, only_if_idle: bool) -> Option<(Vec<Queued>, ID3D1
             ..
         } = &mut *sc;
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
-        let max_gap = if cards_own_slice.is_empty() { 0 } else { COALESCE_GAP };
+        let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
         partition_overlapping_small_writes(
             &queued,
             |q| (q.at, q.len, q.seq),
@@ -4201,5 +4212,15 @@ mod tests {
             actual[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn coalesce_gap_defaults_to_2048_and_honors_override() {
+        assert_eq!(COALESCE_GAP, 2048);
+        assert_eq!(parse_coalesce_gap(None), 2048);
+        assert_eq!(parse_coalesce_gap(Some("0")), 0);
+        assert_eq!(parse_coalesce_gap(Some(" 4096 ")), 4096);
+        assert_eq!(parse_coalesce_gap(Some("999999999")), MAX_SPAN_BYTES);
+        assert_eq!(parse_coalesce_gap(Some("bogus")), 2048);
     }
 }

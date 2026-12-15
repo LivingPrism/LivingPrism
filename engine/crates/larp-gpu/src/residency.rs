@@ -374,6 +374,7 @@ fn gate(queue: &ID3D12CommandQueue) {
     let key = queue.as_raw() as usize;
     let mut p = paging();
     prune(&mut p, &mut retired);
+    let mut waited_any = false;
     let mut fallback = Vec::new();
     for e in &mut p.pending {
         if e.waited.contains(&key) {
@@ -384,6 +385,7 @@ fn gate(queue: &ID3D12CommandQueue) {
             Ok(()) => {
                 e.waited.push(key);
                 ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                waited_any = true;
             }
             Err(err) => {
                 // Never submit a reference to memory that is still being paged in.
@@ -396,6 +398,12 @@ fn gate(queue: &ID3D12CommandQueue) {
         }
     }
     drop(p);
+    if waited_any
+        && let Some(host) = crate::host::host_if_initialized()
+        && let Some(q) = host.queue_index(queue)
+    {
+        crate::cardzones::behind(q, crate::cardzones::WAIT_RESIDENCY);
+    }
     for (fence, value) in fallback {
         wait_for(&fence, value);
     }

@@ -72,11 +72,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SendNotifyMessageW, SetCursor,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use windows_numerics::Vector2;
@@ -108,9 +108,8 @@ use crate::runner::{
     ElevatedProcessHandle, LaunchContext, NVIDIA_RECOMMENDED_SHADER_HEAP_MB,
     NvidiaHeapPrelaunchAction, clear_nvidia_heap_prompt_declined, decide_nvidia_heap_prelaunch,
     finalize_game_logs, is_nvidia_heap_prompt_declined, launch_nvidia_shader_heap_2048_elevated,
-    mark_nvidia_heap_prompt_declined, open_logs_folder, open_url, pick_folder_dialog,
-    probe_nvidia_shader_heap_mb, should_inject_nvidia_resident_cap,
-    spawn_game_launcher_with_context,
+    mark_nvidia_heap_prompt_declined, nvidia_resident_cap_fallback_mb, open_logs_folder, open_url,
+    pick_folder_dialog, probe_nvidia_shader_heap_mb, spawn_game_launcher_with_context,
 };
 use crate::runtime_dl::{
     AGILITY_SDK_VERSION, DLSS_SDK_VERSION, DownloadState, FSR_SDK_VERSION, XESS_SDK_VERSION,
@@ -129,6 +128,11 @@ use crate::saves::{
 use crate::uninstall::{
     build_uninstall_plan, confirm_uninstall_dialog, default_shortcut_paths, execute_uninstall_plan,
     is_path_equal_or_child_ci, register_hkcu_uninstall_if_managed,
+};
+use crate::updater::{
+    ApplyUpdateReport, CURRENT_RELEASE_TAG, ReleaseInfo, UpdateCheckResult, apply_release_update,
+    check_for_github_update, format_release_size_mb, is_any_game_or_engine_process_running,
+    resolve_relaunch_root, spawn_relaunched_launcher,
 };
 
 pub const LOGICAL_W: f32 = 1080.0;
@@ -153,6 +157,9 @@ const WM_APP_TDR_PROBED: u32 = WM_APP + 104;
 const WM_APP_CACHE_STATS: u32 = WM_APP + 105;
 const WM_APP_CACHE_PRUNED: u32 = WM_APP + 106;
 const WM_APP_NV_HEAP_LAUNCH_READY: u32 = WM_APP + 107;
+const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 108;
+const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 109;
+const WM_APP_UPDATE_DONE: u32 = WM_APP + 110;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_ANIM_MS: u32 = 16;
 
@@ -267,6 +274,11 @@ enum ControlId {
     BtnCacheCap20,
     BtnPruneCacheNow,
     BtnUninstall,
+    // Auto-Updater controls
+    BtnCheckUpdates,
+    BtnUpdateNow,
+    BtnUpdateReleaseNotes,
+    BtnCancelUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +450,27 @@ impl AnimState {
     }
 }
 
+/// UI state for the free read-only GitHub release check and explicit opt-in 1-click updater.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Box<ReleaseInfo>),
+    Updating {
+        release: Box<ReleaseInfo>,
+        stage_en: String,
+        stage_ar: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    CheckFailed(String),
+    ApplyFailed {
+        release: Box<ReleaseInfo>,
+        error: String,
+    },
+}
+
 /// Pure application UI state shared by the live window and offscreen WIC renderer.
 pub struct UiState {
     pub workspace: WorkspacePaths,
@@ -460,6 +493,7 @@ pub struct UiState {
     pub nv_heap_probe_done: bool,
     pub nv_heap_prompt_declined: bool,
     pub nv_heap_launch_pending: bool,
+    pub nv_heap_probe_count: Arc<AtomicUsize>,
     pub cache_pruning: bool,
     pub preset: Preset,
     pub recommendation: Recommendation,
@@ -468,6 +502,8 @@ pub struct UiState {
     pub gfx_dirty: bool,
     pub gfx_scroll: f32,
     pub download: DownloadState,
+    pub update: UpdateUiState,
+    pub update_committing: Arc<AtomicBool>,
     pub game_running: bool,
     hovered: Option<ControlId>,
     toast: Option<Toast>,
@@ -535,6 +571,7 @@ impl UiState {
             nv_heap_probe_done,
             nv_heap_prompt_declined,
             nv_heap_launch_pending: false,
+            nv_heap_probe_count: Arc::new(AtomicUsize::new(0)),
             cache_pruning: false,
             preset,
             recommendation,
@@ -543,6 +580,8 @@ impl UiState {
             gfx_dirty: false,
             gfx_scroll: 0.0,
             download: DownloadState::Idle,
+            update: UpdateUiState::Idle,
+            update_committing: Arc::new(AtomicBool::new(false)),
             game_running: false,
             hovered: None,
             toast: None,
@@ -604,6 +643,22 @@ impl UiState {
         self.console_profile = self.recommendation.console_profile;
     }
 
+    fn toggle_lang_with_hint(&mut self) {
+        self.lang = self.lang.toggle();
+        self.hovered = None;
+        self.toast = None;
+        if self.lang == Lang::Ar
+            && self.addons.arabic_vice_installed
+            && !self.addons.arabic_vice_enabled
+        {
+            self.toast = Some(Toast {
+                kind: ToastKind::Warning,
+                text: "تم تحويل واجهة اللانشر للعربية — لتعريب اللعبة نفسها فعّل ArabicVice من تبويب (المودات والإضافات)."
+                    .to_string(),
+            });
+        }
+    }
+
     fn stage_graphics_preset(&mut self, preset: Preset) {
         self.select_preset(preset);
         self.gfx = GraphicsSettings::from_preset(&self.specs, preset, &self.amdnr);
@@ -629,9 +684,40 @@ impl UiState {
         matches!(self.download, DownloadState::Running { .. })
     }
 
+    pub fn is_updating(&self) -> bool {
+        matches!(self.update, UpdateUiState::Updating { .. })
+    }
+
+    pub fn is_update_committing(&self) -> bool {
+        self.update_committing.load(Ordering::SeqCst)
+    }
+
+    fn is_checking_updates(&self) -> bool {
+        matches!(self.update, UpdateUiState::Checking)
+    }
+
+    fn available_release(&self) -> Option<&ReleaseInfo> {
+        match &self.update {
+            UpdateUiState::Available(r)
+            | UpdateUiState::Updating { release: r, .. }
+            | UpdateUiState::ApplyFailed { release: r, .. } => Some(r.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn can_start_update(&self) -> bool {
+        !self.game_running
+            && !self.is_downloading()
+            && !self.is_updating()
+            && !self.cache_pruning
+            && !self.nv_heap_launch_pending
+            && self.nv_heap_probe_count.load(Ordering::Acquire) == 0
+    }
+
     fn hit_boxes(&self) -> Vec<HitBox> {
         let l = self.lang;
         let has_rb = self.health.backup_count > 0;
+        let upd_busy = self.is_updating();
         let mut boxes = vec![
             // Custom integrated titlebar buttons
             hb(ControlId::BtnWinMin, win_min_rect(l), true),
@@ -641,16 +727,48 @@ impl UiState {
             hb(ControlId::NavGraphics, mr(l, 0.0, 102.0, SIDEBAR_W, 42.0), true),
             hb(ControlId::NavMods, mr(l, 0.0, 148.0, SIDEBAR_W, 42.0), true),
             hb(ControlId::NavRuntime, mr(l, 0.0, 194.0, SIDEBAR_W, 42.0), true),
+            // Sidebar auto-updater check button
+            hb(
+                ControlId::BtnCheckUpdates,
+                mr(l, 16.0, 446.0, 176.0, 32.0),
+                !self.is_checking_updates() && !upd_busy,
+            ),
             // Sidebar bottom utilities
             hb(ControlId::BtnLang, mr(l, 16.0, 508.0, 176.0, 32.0), true),
             hb(ControlId::BtnOpenLogs, mr(l, 16.0, 544.0, 176.0, 32.0), true),
-            hb(ControlId::BtnRollback, mr(l, 16.0, 580.0, 176.0, 32.0), has_rb),
+            hb(
+                ControlId::BtnRollback,
+                mr(l, 16.0, 580.0, 176.0, 32.0),
+                has_rb && !upd_busy,
+            ),
         ];
 
         match self.active_tab {
             ActiveTab::Play => {
                 let dl_busy = self.is_downloading();
                 let missing_rt = self.health.missing_required_runtimes(self.specs.gpu.vendor);
+                match &self.update {
+                    UpdateUiState::Available(_) | UpdateUiState::ApplyFailed { .. } => {
+                        boxes.push(hb(
+                            ControlId::BtnUpdateNow,
+                            mr(l, 750.0, 86.0, 138.0, 28.0),
+                            self.can_start_update(),
+                        ));
+                        boxes.push(hb(
+                            ControlId::BtnUpdateReleaseNotes,
+                            mr(l, 896.0, 86.0, 138.0, 28.0),
+                            true,
+                        ));
+                    }
+                    UpdateUiState::Updating { .. } => {
+                        boxes.push(hb(
+                            ControlId::BtnCancelUpdate,
+                            mr(l, 964.0, 86.0, 70.0, 28.0),
+                            !self.is_update_committing(),
+                        ));
+                    }
+                    _ => {}
+                }
                 if dl_busy {
                     boxes.push(hb(
                         ControlId::BtnCancelDownload,
@@ -661,30 +779,31 @@ impl UiState {
                     boxes.push(hb(
                         ControlId::BtnSetupMissingRuntimes,
                         mr(l, 244.0, 232.0, 176.0, 26.0),
-                        !self.game_running,
+                        !self.game_running && !upd_busy,
                     ));
                 } else if self.needs_nvidia_heap_banner() {
                     boxes.push(hb(
                         ControlId::BtnFixNvidiaHeap,
                         mr(l, 244.0, 232.0, 194.0, 26.0),
-                        !self.game_running && !self.nv_heap_launch_pending,
+                        !self.game_running && !self.nv_heap_launch_pending && !upd_busy,
                     ));
                 }
                 boxes.push(hb(
                     ControlId::BtnProfileSeriesX,
                     mr(l, 689.0, 203.0, 79.0, 38.0),
-                    !self.game_running && !self.nv_heap_launch_pending,
+                    !self.game_running && !self.nv_heap_launch_pending && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnProfileSeriesS,
                     mr(l, 770.0, 203.0, 79.0, 38.0),
-                    !self.game_running && !self.nv_heap_launch_pending,
+                    !self.game_running && !self.nv_heap_launch_pending && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnPlay,
                     mr(l, 866.0, 198.0, 178.0, 48.0),
                     !self.game_running
                         && !dl_busy
+                        && !upd_busy
                         && !self.cache_pruning
                         && !self.nv_heap_launch_pending
                         && self.health.can_launch(),
@@ -695,7 +814,11 @@ impl UiState {
                 boxes.push(hb(ControlId::BtnPresetUltraRr, mr(l, 788.0, 320.0, 256.0, 84.0), true));
             }
             ActiveTab::Graphics => {
-                boxes.push(hb(ControlId::BtnGfxRollback, mr(l, 758.0, 55.0, 124.0, 32.0), has_rb));
+                boxes.push(hb(
+                    ControlId::BtnGfxRollback,
+                    mr(l, 758.0, 55.0, 124.0, 32.0),
+                    has_rb && !upd_busy,
+                ));
                 boxes.push(hb(ControlId::BtnGfxApply, mr(l, 890.0, 55.0, 154.0, 32.0), true));
                 boxes.push(hb(ControlId::BtnGfxPresetMaxFps, mr(l, 314.0, 100.0, 110.0, 32.0), true));
                 boxes.push(hb(ControlId::BtnGfxPresetBalanced, mr(l, 432.0, 100.0, 110.0, 32.0), true));
@@ -731,17 +854,17 @@ impl UiState {
                 boxes.push(hb(
                     ControlId::BtnToggleLivingVice,
                     mr(l, 944.0, 110.0, 84.0, 28.0),
-                    self.addons.living_vice != AddonState::NotInstalled,
+                    self.addons.living_vice != AddonState::NotInstalled && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCycleFont,
                     mr(l, 808.0, 160.0, 124.0, 28.0),
-                    self.addons.arabic_vice_installed,
+                    self.addons.arabic_vice_installed && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnToggleArabicVice,
                     mr(l, 944.0, 160.0, 84.0, 28.0),
-                    self.addons.arabic_vice_installed,
+                    self.addons.arabic_vice_installed && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnToggleCustomLoading,
@@ -761,13 +884,13 @@ impl UiState {
                 boxes.push(hb(
                     ControlId::BtnImportSaveBrowse,
                     mr(l, 890.0, 359.0, 138.0, 28.0),
-                    !self.game_running,
+                    !self.game_running && !upd_busy,
                 ));
                 if !self.external_saves.is_empty() {
                     boxes.push(hb(
                         ControlId::BtnImportSaveLatest,
                         mr(l, 890.0, 413.0, 138.0, 28.0),
-                        !self.game_running,
+                        !self.game_running && !upd_busy,
                     ));
                 }
                 let has_bk = !self.save_backups.is_empty();
@@ -775,22 +898,22 @@ impl UiState {
                 boxes.push(hb(
                     ControlId::BtnSaveBackupPrev,
                     mr(l, 262.0, 481.0, 28.0, 28.0),
-                    multi_bk && !self.game_running,
+                    multi_bk && !self.game_running && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnSaveBackupNext,
                     mr(l, 744.0, 481.0, 28.0, 28.0),
-                    multi_bk && !self.game_running,
+                    multi_bk && !self.game_running && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnSaveBackupToggleLock,
                     mr(l, 782.0, 481.0, 114.0, 28.0),
-                    has_bk && !self.game_running,
+                    has_bk && !self.game_running && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnSaveBackupRestore,
                     mr(l, 904.0, 481.0, 124.0, 28.0),
-                    has_bk && !self.game_running,
+                    has_bk && !self.game_running && !upd_busy,
                 ));
                 boxes.push(hb(ControlId::BtnBrowseGameDir, mr(l, 928.0, 574.0, 100.0, 34.0), true));
             }
@@ -800,6 +923,28 @@ impl UiState {
                     .health
                     .missing_required_runtimes(self.specs.gpu.vendor)
                     .is_empty();
+                match &self.update {
+                    UpdateUiState::Available(_) | UpdateUiState::ApplyFailed { .. } => {
+                        boxes.push(hb(
+                            ControlId::BtnUpdateNow,
+                            mr(l, 760.0, 45.0, 138.0, 26.0),
+                            self.can_start_update(),
+                        ));
+                        boxes.push(hb(
+                            ControlId::BtnUpdateReleaseNotes,
+                            mr(l, 906.0, 45.0, 138.0, 26.0),
+                            true,
+                        ));
+                    }
+                    UpdateUiState::Updating { .. } => {
+                        boxes.push(hb(
+                            ControlId::BtnCancelUpdate,
+                            mr(l, 964.0, 45.0, 80.0, 26.0),
+                            !self.is_update_committing(),
+                        ));
+                    }
+                    _ => {}
+                }
                 if dl_busy {
                     boxes.push(hb(
                         ControlId::BtnCancelDownload,
@@ -810,34 +955,34 @@ impl UiState {
                     boxes.push(hb(
                         ControlId::BtnSetupMissingRuntimes,
                         mr(l, 884.0, 80.0, 160.0, 24.0),
-                        has_missing && !self.game_running,
+                        has_missing && !self.game_running && !upd_busy,
                     ));
                 }
                 boxes.push(hb(
                     ControlId::BtnDownloadAgilitySdk,
                     mr(l, 916.0, 156.0, 112.0, 26.0),
-                    !dl_busy && !self.game_running,
+                    !dl_busy && !upd_busy && !self.game_running,
                 ));
                 boxes.push(hb(
                     ControlId::BtnDownloadFsr,
                     mr(l, 916.0, 197.0, 112.0, 26.0),
-                    !dl_busy && !self.game_running,
+                    !dl_busy && !upd_busy && !self.game_running,
                 ));
                 boxes.push(hb(
                     ControlId::BtnDownloadDlss,
                     mr(l, 916.0, 238.0, 112.0, 26.0),
-                    !dl_busy && !self.game_running,
+                    !dl_busy && !upd_busy && !self.game_running,
                 ));
                 boxes.push(hb(
                     ControlId::BtnDownloadXess,
                     mr(l, 916.0, 279.0, 112.0, 26.0),
-                    !dl_busy && !self.game_running,
+                    !dl_busy && !upd_busy && !self.game_running,
                 ));
                 if self.specs.gpu.vendor == GpuVendor::Amd {
                     boxes.push(hb(
                         ControlId::BtnImportAmdnr,
                         mr(l, 774.0, 197.0, 132.0, 26.0),
-                        !dl_busy && !self.game_running && !self.cache_pruning,
+                        !dl_busy && !upd_busy && !self.game_running && !self.cache_pruning,
                     ));
                     boxes.push(hb(
                         ControlId::BtnFetchAmdnrRelease,
@@ -848,40 +993,44 @@ impl UiState {
                     boxes.push(hb(
                         ControlId::BtnNvidiaHeap2048,
                         mr(l, 738.0, 238.0, 168.0, 26.0),
-                        self.health.has_engine && !self.game_running && !self.nv_heap_launch_pending,
+                        self.health.has_engine
+                            && !self.game_running
+                            && !self.nv_heap_launch_pending
+                            && !upd_busy,
                     ));
                 }
                 // System Health & Maintenance (L1 TDR Guard + L3 Shader Cache Pruner)
                 boxes.push(hb(
                     ControlId::BtnToggleTdrGuard,
                     mr(l, 846.0, 383.0, 182.0, 28.0),
-                    !self.game_running && self.tdr.can_toggle(),
+                    !self.game_running && !upd_busy && self.tdr.can_toggle(),
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCapOff,
                     mr(l, 662.0, 430.0, 54.0, 26.0),
-                    !self.game_running && !self.cache_pruning,
+                    !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCap10,
                     mr(l, 722.0, 430.0, 56.0, 26.0),
-                    !self.game_running && !self.cache_pruning,
+                    !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCap15,
                     mr(l, 784.0, 430.0, 56.0, 26.0),
-                    !self.game_running && !self.cache_pruning,
+                    !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCap20,
                     mr(l, 846.0, 430.0, 56.0, 26.0),
-                    !self.game_running && !self.cache_pruning,
+                    !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnPruneCacheNow,
                     mr(l, 910.0, 430.0, 118.0, 26.0),
                     !self.game_running
                         && !self.cache_pruning
+                        && !upd_busy
                         && self.tweaks.shader_cache_cap != ShaderCacheCap::Off,
                 ));
                 boxes.push(hb(
@@ -889,6 +1038,7 @@ impl UiState {
                     mr(l, 898.0, 584.0, 130.0, 30.0),
                     !self.game_running
                         && !dl_busy
+                        && !upd_busy
                         && !self.cache_pruning
                         && !self.nv_heap_launch_pending,
                 ));
@@ -1680,6 +1830,134 @@ fn draw_sidebar(c: &Canvas<'_>, state: &UiState, nav_indicator_y: f32) {
     // Smoothly gliding Warm Gold 3px active indicator bar
     c.fill_rect(mr(l, 0.0, nav_indicator_y, 3.0, 42.0), C_GOLD);
 
+    // Compact Auto-Updater status + Check for Updates button (safely below y=340 & above y=496)
+    let (upd_dot, upd_status_txt, upd_col, upd_force_ltr) = match &state.update {
+        UpdateUiState::Idle => (None, CURRENT_RELEASE_TAG.to_string(), C_TEXT_MUTED, true),
+        UpdateUiState::Checking => (
+            Some(C_GOLD),
+            if is_ar {
+                "جاري الفحص...".to_string()
+            } else {
+                "Checking...".to_string()
+            },
+            C_GOLD,
+            false,
+        ),
+        UpdateUiState::UpToDate => (
+            Some(C_DOT_OK),
+            if is_ar {
+                format!("\u{2066}{CURRENT_RELEASE_TAG}\u{2069} \u{200F}·\u{200F} محدث")
+            } else {
+                format!("{CURRENT_RELEASE_TAG} · Up to date")
+            },
+            C_DOT_OK,
+            !is_ar,
+        ),
+        UpdateUiState::Available(rel) => (
+            Some(C_GOLD),
+            if is_ar {
+                format!("تحديث: \u{2066}{}\u{2069}", rel.tag_name)
+            } else {
+                format!("Update: {}", rel.tag_name)
+            },
+            C_GOLD,
+            !is_ar,
+        ),
+        UpdateUiState::Updating { release, .. } => (
+            Some(C_GOLD),
+            if is_ar {
+                format!("جارٍ تحديث \u{2066}{}\u{2069}...", release.tag_name)
+            } else {
+                format!("Updating {}...", release.tag_name)
+            },
+            C_GOLD,
+            !is_ar,
+        ),
+        UpdateUiState::CheckFailed(_) => (
+            Some(C_DOT_ERR),
+            if is_ar {
+                "تعذّر الفحص".to_string()
+            } else {
+                "Check failed".to_string()
+            },
+            C_DOT_ERR,
+            false,
+        ),
+        UpdateUiState::ApplyFailed { release, .. } => (
+            Some(C_DOT_ERR),
+            if is_ar {
+                format!("فشل تحديث \u{2066}{}\u{2069}", release.tag_name)
+            } else {
+                format!("Failed ({})", release.tag_name)
+            },
+            C_DOT_ERR,
+            !is_ar,
+        ),
+    };
+    let upd_align = if is_ar && upd_force_ltr {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    };
+    if let Some(dot_col) = upd_dot {
+        c.dot(23.0, 431.0, dot_col);
+        c.draw_text(
+            &upd_status_txt,
+            mr(l, 32.0, 422.0, 160.0, 18.0),
+            9.6,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            upd_col,
+            upd_align,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            upd_force_ltr,
+        );
+    } else {
+        c.draw_text(
+            &upd_status_txt,
+            mr(l, 20.0, 422.0, 172.0, 18.0),
+            9.6,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            upd_col,
+            upd_align,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            upd_force_ltr,
+        );
+    }
+
+    let has_avail = matches!(
+        state.update,
+        UpdateUiState::Available(_) | UpdateUiState::ApplyFailed { .. }
+    );
+    let jump_to_banner = has_avail
+        && state.active_tab != ActiveTab::Play
+        && state.active_tab != ActiveTab::Runtime;
+    let upd_btn_lbl = if state.is_checking_updates() {
+        if is_ar { "جاري الفحص..." } else { "Checking..." }
+    } else if state.is_updating() {
+        if is_ar { "جارٍ التحديث..." } else { "Updating..." }
+    } else if jump_to_banner {
+        if is_ar { "عرض التحديث" } else { "View Update" }
+    } else if is_ar {
+        "فحص التحديثات"
+    } else {
+        "Check for Updates"
+    };
+    let upd_btn_style = if jump_to_banner || state.is_updating() {
+        flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+    } else {
+        flat(C_PANEL, C_BORDER, C_TEXT_SEC)
+    };
+    c.flat_button(
+        mr(l, 16.0, 446.0, 176.0, 32.0),
+        upd_btn_lbl,
+        upd_btn_style,
+        10.6,
+        state.hovered == Some(ControlId::BtnCheckUpdates),
+        !state.is_checking_updates() && !state.is_updating(),
+    );
+
     // Bottom utility divider + 3 clean utility buttons
     c.hline(20.0, 496.0, SIDEBAR_W - 40.0, C_SIDEBAR_BORDER);
 
@@ -1703,7 +1981,7 @@ fn draw_sidebar(c: &Canvas<'_>, state: &UiState, nav_indicator_y: f32) {
         true,
     );
 
-    let has_rb = state.health.backup_count > 0;
+    let has_rb = state.health.backup_count > 0 && !state.is_updating();
     let rb_txt = if is_ar {
         format!("تراجع ({})", state.health.backup_count)
     } else {
@@ -1810,7 +2088,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         eyebrow,
-        mr(l, 244.0, 58.0, 560.0, 20.0),
+        mr(l, 244.0, 58.0, 480.0, 20.0),
         10.5,
         DWRITE_FONT_WEIGHT_BOLD,
         C_GOLD,
@@ -1827,7 +2105,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             "LivingPrism Engine"
         },
-        mr(l, 244.0, 80.0, 520.0, 44.0),
+        mr(l, 244.0, 80.0, 480.0, 44.0),
         30.0,
         DWRITE_FONT_WEIGHT_BOLD,
         C_TEXT,
@@ -1836,6 +2114,9 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         false,
         false,
     );
+
+    // Sleek non-intrusive Update Banner / Card (shown ONLY when a newer GitHub release is available or active)
+    draw_play_update_card(c, state);
 
     // Single crisp technical metadata line
     let vram_gb = (specs.gpu.vram_mb + 512) / 1024;
@@ -2005,7 +2286,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
             10.4,
             state.hovered == Some(ControlId::BtnSetupMissingRuntimes),
-            !state.game_running,
+            !state.game_running && !state.is_updating(),
         );
         let tags = missing_rt.join(" · ");
         let miss_txt = if is_ar {
@@ -2035,25 +2316,26 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
             10.0,
             state.hovered == Some(ControlId::BtnFixNvidiaHeap),
-            !state.game_running && !state.nv_heap_launch_pending,
+            !state.game_running && !state.nv_heap_launch_pending && !state.is_updating(),
         );
-        let warn_txt = if should_inject_nvidia_resident_cap(
+        let warn_txt = if let Some(cap_mb) = nvidia_resident_cap_fallback_mb(
             state.specs.gpu.vendor,
             state.nv_shader_heap_mb,
+            state.specs.gpu.vram_mb,
         ) {
             match state.nv_shader_heap_mb {
                 Some(mb) => {
                     if is_ar {
-                        format!("ذاكرة {mb} MB · حد 250 MB تلقائي")
+                        format!("ذاكرة {mb} MB · حد {cap_mb} MB تلقائي")
                     } else {
-                        format!("{mb} MB heap · Auto 250 MB cap active")
+                        format!("{mb} MB heap · Auto {cap_mb} MB cap active")
                     }
                 }
                 None => {
                     if is_ar {
-                        "ذاكرة 512 MB · حد 250 MB تلقائي".to_string()
+                        format!("ذاكرة 512 MB · حد {cap_mb} MB تلقائي")
                     } else {
-                        "512 MB default · Auto 250 MB cap active".to_string()
+                        format!("512 MB default · Auto {cap_mb} MB cap active")
                     }
                 }
             }
@@ -2117,7 +2399,10 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     ] {
         let r = mr(l, x, 203.0, 79.0, 38.0);
         let active = state.console_profile == prof;
-        let hovered = !state.game_running && state.hovered == Some(cid);
+        let hovered = !state.game_running
+            && !state.nv_heap_launch_pending
+            && !state.is_updating()
+            && state.hovered == Some(cid);
         if active {
             c.fill_round_rect(r, 3.0, C_ACTIVE_BG);
             c.stroke_round_rect(r, 3.0, C_GOLD, 1.0);
@@ -2145,6 +2430,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     let play_rect = mr(l, 866.0, 198.0, 178.0, 48.0);
     let can_play = !state.game_running
         && !state.is_downloading()
+        && !state.is_updating()
         && !state.cache_pruning
         && !state.nv_heap_launch_pending
         && ready;
@@ -2440,6 +2726,169 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     );
 }
 
+fn format_update_progress_metrics(downloaded_bytes: u64, total_bytes: Option<u64>) -> String {
+    match total_bytes {
+        Some(tot) if tot > 1024 * 1024 => {
+            let dl_mb = (downloaded_bytes as f64) / (1024.0 * 1024.0);
+            let tot_mb = (tot as f64) / (1024.0 * 1024.0);
+            let pct = ((downloaded_bytes as f64 / tot as f64) * 100.0).min(100.0);
+            format!("{dl_mb:.1} / {tot_mb:.1} MB · {pct:.0}%")
+        }
+        Some(tot) if tot > 0 => {
+            let pct = ((downloaded_bytes as f64 / tot as f64) * 100.0).min(100.0);
+            format!("{pct:.0}%")
+        }
+        None if downloaded_bytes > 0 => {
+            let dl_mb = (downloaded_bytes as f64) / (1024.0 * 1024.0);
+            format!("{dl_mb:.1} MB")
+        }
+        _ => String::new(),
+    }
+}
+
+fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    match &state.update {
+        UpdateUiState::Available(rel) | UpdateUiState::ApplyFailed { release: rel, .. } => {
+            let is_failed = matches!(state.update, UpdateUiState::ApplyFailed { .. });
+            let card = mr(l, 738.0, 50.0, 306.0, 76.0);
+            c.fill_round_rect(card, 4.0, C_ACTIVE_BG);
+            c.stroke_round_rect(
+                card,
+                4.0,
+                if is_failed { C_DANGER_BORDER } else { C_GOLD },
+                1.0,
+            );
+            c.fill_rect(
+                mr(l, 738.0, 50.0, 3.0, 76.0),
+                if is_failed { C_DOT_ERR } else { C_GOLD },
+            );
+
+            let title = if is_failed {
+                if is_ar {
+                    format!("فشل التحديث (\u{2066}{}\u{2069})", rel.tag_name)
+                } else {
+                    format!("Update Failed ({})", rel.tag_name)
+                }
+            } else if is_ar {
+                format!("تحديث متاح: \u{2066}{}\u{2069}", rel.tag_name)
+            } else {
+                format!("Update Available: {}", rel.tag_name)
+            };
+            c.draw_text(
+                &title,
+                mr(l, 750.0, 56.0, 224.0, 20.0),
+                10.6,
+                DWRITE_FONT_WEIGHT_BOLD,
+                if is_failed { C_DOT_ERR } else { C_GOLD },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+
+            let size_lbl = format_release_size_mb(rel.zip_size);
+            if !size_lbl.is_empty() {
+                c.draw_text(
+                    &size_lbl,
+                    mr(l, 976.0, 56.0, 58.0, 20.0),
+                    9.8,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    C_TEXT_SEC,
+                    if is_ar {
+                        DWRITE_TEXT_ALIGNMENT_LEADING
+                    } else {
+                        DWRITE_TEXT_ALIGNMENT_TRAILING
+                    },
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                );
+            }
+
+            let can_upd = state.can_start_update();
+            c.solid_gold_button(
+                mr(l, 750.0, 86.0, 138.0, 28.0),
+                if is_ar { "تحديث الآن" } else { "Update Now" },
+                10.8,
+                can_upd && state.hovered == Some(ControlId::BtnUpdateNow),
+                can_upd,
+            );
+            c.flat_button(
+                mr(l, 896.0, 86.0, 138.0, 28.0),
+                if is_ar {
+                    "تفاصيل التحديث"
+                } else {
+                    "Release Notes"
+                },
+                flat(C_PANEL, C_BORDER, C_TEXT),
+                10.4,
+                state.hovered == Some(ControlId::BtnUpdateReleaseNotes),
+                true,
+            );
+        }
+        UpdateUiState::Updating {
+            stage_en,
+            stage_ar,
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            let card = mr(l, 738.0, 50.0, 306.0, 76.0);
+            c.fill_round_rect(card, 4.0, C_ACTIVE_BG);
+            c.stroke_round_rect(card, 4.0, C_GOLD, 1.0);
+            c.fill_rect(mr(l, 738.0, 50.0, 3.0, 76.0), C_GOLD);
+
+            let stage = if is_ar { stage_ar } else { stage_en };
+            c.draw_text(
+                stage,
+                mr(l, 750.0, 54.0, 284.0, 18.0),
+                9.8,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                C_GOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+            let metrics_txt = format_update_progress_metrics(*downloaded_bytes, *total_bytes);
+            if !metrics_txt.is_empty() {
+                c.draw_text(
+                    &metrics_txt,
+                    mr(l, 750.0, 73.0, 206.0, 17.0),
+                    9.2,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    C_TEXT_SEC,
+                    if is_ar {
+                        DWRITE_TEXT_ALIGNMENT_TRAILING
+                    } else {
+                        DWRITE_TEXT_ALIGNMENT_LEADING
+                    },
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                );
+            }
+            let ratio = match total_bytes {
+                Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
+                _ => 0.35,
+            };
+            c.fill_round_rect(mr(l, 750.0, 97.0, 206.0, 6.0), 3.0, C_BG);
+            c.fill_round_rect(mr(l, 750.0, 97.0, 206.0 * ratio, 6.0), 3.0, C_GOLD);
+            c.flat_button(
+                mr(l, 964.0, 86.0, 70.0, 28.0),
+                if is_ar { "إلغاء" } else { "Cancel" },
+                flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
+                10.0,
+                state.hovered == Some(ControlId::BtnCancelUpdate),
+                !state.is_update_committing(),
+            );
+        }
+        _ => {}
+    }
+}
+
 fn draw_summary_row(
     c: &Canvas<'_>,
     y: f32,
@@ -2508,7 +2957,7 @@ fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
         false,
     );
 
-    let has_rb = state.health.backup_count > 0;
+    let has_rb = state.health.backup_count > 0 && !state.is_updating();
     let rb_txt = if is_ar {
         format!("تراجع ({})", state.health.backup_count)
     } else {
@@ -2844,6 +3293,7 @@ fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingI
 fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
     let l = state.lang;
     let is_ar = l == Lang::Ar;
+    let upd_busy = state.is_updating();
 
     c.draw_text(
         if is_ar {
@@ -2934,7 +3384,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         lv_style,
         11.2,
         state.hovered == Some(ControlId::BtnToggleLivingVice),
-        lv_en,
+        lv_en && !upd_busy,
     );
 
     // Row 2: ArabicVice + Offline Arabic Pack status (`149..198`)
@@ -2953,8 +3403,10 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         false,
         true,
     );
-    let pack_badge = state.addons.arabic_pack.badge(is_ar);
-    let pack_col = if state.addons.arabic_pack.present {
+    let (pack_badge, missing_pack_warn) = arabic_vice_pack_badge(&state.addons, is_ar);
+    let pack_col = if missing_pack_warn {
+        C_DOT_ERR
+    } else if state.addons.arabic_pack.present {
         C_GOLD
     } else {
         C_TEXT_MUTED
@@ -3003,7 +3455,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         flat(C_PANEL, C_BORDER, C_TEXT),
         10.8,
         state.hovered == Some(ControlId::BtnCycleFont),
-        state.addons.arabic_vice_installed,
+        state.addons.arabic_vice_installed && !upd_busy,
     );
     let (av_lbl, av_style) = if !state.addons.arabic_vice_installed {
         (
@@ -3027,7 +3479,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         av_style,
         11.2,
         state.hovered == Some(ControlId::BtnToggleArabicVice),
-        state.addons.arabic_vice_installed,
+        state.addons.arabic_vice_installed && !upd_busy,
     );
 
     // 2. LivingPrism Engine Experience (`204..324`)
@@ -3236,7 +3688,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         flat(C_PANEL, C_BORDER, C_TEXT),
         10.6,
         state.hovered == Some(ControlId::BtnImportSaveBrowse),
-        !state.game_running,
+        !state.game_running && !state.is_updating(),
     );
 
     // Saves Row 2: Smart Auto-Detected Latest External Save (`400..454`)
@@ -3290,7 +3742,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
             10.6,
             state.hovered == Some(ControlId::BtnImportSaveLatest),
-            !state.game_running,
+            !state.game_running && !state.is_updating(),
         );
     } else {
         c.dot(266.0, 427.0, C_DOT_OFF);
@@ -3348,7 +3800,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         flat(C_PANEL, C_BORDER, C_TEXT),
         13.0,
         state.hovered == Some(ControlId::BtnSaveBackupPrev),
-        multi_bk && !state.game_running,
+        multi_bk && !state.game_running && !state.is_updating(),
     );
 
     let slot_pill = mr(l, 294.0, 481.0, 446.0, 28.0);
@@ -3420,7 +3872,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         flat(C_PANEL, C_BORDER, C_TEXT),
         13.0,
         state.hovered == Some(ControlId::BtnSaveBackupNext),
-        multi_bk && !state.game_running,
+        multi_bk && !state.game_running && !state.is_updating(),
     );
 
     let is_locked = selected_slot.is_some_and(|s| s.locked);
@@ -3440,7 +3892,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.2,
         state.hovered == Some(ControlId::BtnSaveBackupToggleLock),
-        has_bk && !state.game_running,
+        has_bk && !state.game_running && !state.is_updating(),
     );
     c.flat_button(
         mr(l, 904.0, 481.0, 124.0, 28.0),
@@ -3452,7 +3904,7 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.2,
         state.hovered == Some(ControlId::BtnSaveBackupRestore),
-        has_bk && !state.game_running,
+        has_bk && !state.game_running && !state.is_updating(),
     );
 
     // 4. Game Directory (Read-Only) (`524..622`)
@@ -3597,6 +4049,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     let l = state.lang;
     let is_ar = l == Lang::Ar;
     let dl_busy = state.is_downloading();
+    let upd_busy = state.is_updating();
     let missing_rt = state
         .health
         .missing_required_runtimes(state.specs.gpu.vendor);
@@ -3607,7 +4060,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             "Runtime & About"
         },
-        mr(l, 244.0, 46.0, 480.0, 26.0),
+        mr(l, 244.0, 46.0, 290.0, 26.0),
         19.5,
         DWRITE_FONT_WEIGHT_BOLD,
         C_TEXT,
@@ -3616,6 +4069,114 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         false,
         false,
     );
+    match &state.update {
+        UpdateUiState::Available(rel) | UpdateUiState::ApplyFailed { release: rel, .. } => {
+            let is_failed = matches!(state.update, UpdateUiState::ApplyFailed { .. });
+            let size_lbl = format_release_size_mb(rel.zip_size);
+            let tag_line = if is_failed {
+                if is_ar {
+                    format!("فشل التحديث (\u{2066}{}\u{2069})", rel.tag_name)
+                } else {
+                    format!("Update Failed ({})", rel.tag_name)
+                }
+            } else if is_ar {
+                if size_lbl.is_empty() {
+                    format!("تحديث متاح: \u{2066}{}\u{2069}", rel.tag_name)
+                } else {
+                    format!("تحديث متاح: \u{2066}{} ({size_lbl})\u{2069}", rel.tag_name)
+                }
+            } else if size_lbl.is_empty() {
+                format!("Update: {}", rel.tag_name)
+            } else {
+                format!("Update: {} ({size_lbl})", rel.tag_name)
+            };
+            c.draw_text(
+                &tag_line,
+                mr(l, 540.0, 45.0, 212.0, 26.0),
+                10.2,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                if is_failed { C_DOT_ERR } else { C_GOLD },
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+            let can_upd = state.can_start_update();
+            c.solid_gold_button(
+                mr(l, 760.0, 45.0, 138.0, 26.0),
+                if is_ar { "تحديث الآن" } else { "Update Now" },
+                10.4,
+                can_upd && state.hovered == Some(ControlId::BtnUpdateNow),
+                can_upd,
+            );
+            c.flat_button(
+                mr(l, 906.0, 45.0, 138.0, 26.0),
+                if is_ar {
+                    "تفاصيل التحديث"
+                } else {
+                    "Release Notes"
+                },
+                flat(C_PANEL, C_BORDER, C_TEXT),
+                10.2,
+                state.hovered == Some(ControlId::BtnUpdateReleaseNotes),
+                true,
+            );
+        }
+        UpdateUiState::Updating {
+            stage_en,
+            stage_ar,
+            downloaded_bytes,
+            total_bytes,
+            ..
+        } => {
+            let stage = if is_ar { stage_ar } else { stage_en };
+            let metrics_txt = format_update_progress_metrics(*downloaded_bytes, *total_bytes);
+            let stage_w = if metrics_txt.is_empty() { 412.0 } else { 272.0 };
+            c.draw_text(
+                stage,
+                mr(l, 544.0, 42.0, stage_w, 16.0),
+                9.6,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                C_GOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+            if !metrics_txt.is_empty() {
+                c.draw_text(
+                    &metrics_txt,
+                    mr(l, 820.0, 42.0, 136.0, 16.0),
+                    9.2,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    C_TEXT_SEC,
+                    if is_ar {
+                        DWRITE_TEXT_ALIGNMENT_LEADING
+                    } else {
+                        DWRITE_TEXT_ALIGNMENT_TRAILING
+                    },
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false,
+                    true,
+                );
+            }
+            let ratio = match total_bytes {
+                Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
+                _ => 0.35,
+            };
+            c.fill_round_rect(mr(l, 544.0, 61.0, 412.0, 5.0), 2.5, C_BG);
+            c.fill_round_rect(mr(l, 544.0, 61.0, 412.0 * ratio, 5.0), 2.5, C_GOLD);
+            c.flat_button(
+                mr(l, 964.0, 45.0, 80.0, 26.0),
+                if is_ar { "إلغاء" } else { "Cancel" },
+                flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
+                10.0,
+                state.hovered == Some(ControlId::BtnCancelUpdate),
+                !state.is_update_committing(),
+            );
+        }
+        _ => {}
+    }
     c.hline(244.0, 76.0, 800.0, C_BORDER);
 
     // 1. Runtime Components & Official Downloader (`81..349`)
@@ -3663,7 +4224,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             setup_style,
             10.2,
             state.hovered == Some(ControlId::BtnSetupMissingRuntimes),
-            has_missing && !state.game_running,
+            has_missing && !state.game_running && !upd_busy,
         );
     }
 
@@ -3773,7 +4334,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.2,
         state.hovered == Some(ControlId::BtnDownloadAgilitySdk),
-        !dl_busy && !state.game_running,
+        !dl_busy && !upd_busy && !state.game_running,
     );
 
     // Row 3: AMD FidelityFX FSR 2.4.0 (+ Import AMDNR on AMD) (`190..231`)
@@ -3852,7 +4413,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             },
             10.2,
             state.hovered == Some(ControlId::BtnImportAmdnr),
-            !dl_busy && !state.game_running && !state.cache_pruning,
+            !dl_busy && !upd_busy && !state.game_running && !state.cache_pruning,
         );
     }
     c.flat_button(
@@ -3865,7 +4426,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.2,
         state.hovered == Some(ControlId::BtnDownloadFsr),
-        !dl_busy && !state.game_running,
+        !dl_busy && !upd_busy && !state.game_running,
     );
 
     // Row 4: NVIDIA DLSS 310.9.16 (+ NVIDIA Heap 2048 MB on NVIDIA, or Get AMDNR on AMD) (`231..272`)
@@ -3933,7 +4494,10 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             },
             10.0,
             state.hovered == Some(ControlId::BtnNvidiaHeap2048),
-            state.health.has_engine && !state.game_running && !state.nv_heap_launch_pending,
+            state.health.has_engine
+                && !state.game_running
+                && !state.nv_heap_launch_pending
+                && !upd_busy,
         );
     } else if state.specs.gpu.vendor == GpuVendor::Amd {
         c.flat_button(
@@ -3956,7 +4520,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.2,
         state.hovered == Some(ControlId::BtnDownloadDlss),
-        !dl_busy && !state.game_running,
+        !dl_busy && !upd_busy && !state.game_running,
     );
 
     // Row 5: L4 Intel XeSS 3.0.2 (XeSR · XeFG · XeLL) (`272..313`)
@@ -4027,7 +4591,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.2,
         state.hovered == Some(ControlId::BtnDownloadXess),
-        !dl_busy && !state.game_running,
+        !dl_busy && !upd_busy && !state.game_running,
     );
 
     // Row 6: Live WinHTTP Download Progress / Status Strip (`313..349`)
@@ -4255,7 +4819,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         tdr_btn_style,
         10.0,
         state.hovered == Some(ControlId::BtnToggleTdrGuard),
-        !state.game_running && tdr_can_toggle,
+        !state.game_running && !upd_busy && tdr_can_toggle,
     );
 
     // Tools Row 2: L3 Shader Cache Cap & Auto-Pruner (`420..467`)
@@ -4311,7 +4875,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             },
             9.8,
             state.hovered == Some(cid),
-            !state.game_running && !state.cache_pruning,
+            !state.game_running && !state.cache_pruning && !upd_busy,
         );
     }
     c.flat_button(
@@ -4330,7 +4894,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         },
         10.0,
         state.hovered == Some(ControlId::BtnPruneCacheNow),
-        !state.game_running && !state.cache_pruning && cap != ShaderCacheCap::Off,
+        !state.game_running && !state.cache_pruning && !upd_busy && cap != ShaderCacheCap::Off,
     );
 
     // 3. About, GPLv3 Credits & Safe Built-In Uninstaller (`474..623`)
@@ -4433,7 +4997,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
         10.8,
         state.hovered == Some(ControlId::BtnUninstall),
-        !state.game_running && !dl_busy && !state.cache_pruning,
+        !state.game_running
+            && !dl_busy
+            && !upd_busy
+            && !state.cache_pruning
+            && !state.nv_heap_launch_pending,
     );
 }
 
@@ -4784,12 +5352,36 @@ enum PostWindowOp {
     ToggleTdrGuard(bool),
     OpenLogs(PathBuf),
     OpenUrl(String),
+    OpenReleaseNotes(String),
     FetchAndOpenAmdnrRelease,
     ConfirmUninstall,
     Minimize,
     HideForGame,
     Restore,
     Close,
+}
+
+#[derive(Default)]
+struct UpdateCheckSync {
+    busy: bool,
+    manual: bool,
+}
+
+struct NvHeapBusyGuard {
+    active_count: Arc<AtomicUsize>,
+}
+
+impl NvHeapBusyGuard {
+    fn acquire(active_count: Arc<AtomicUsize>) -> Self {
+        active_count.fetch_add(1, Ordering::AcqRel);
+        Self { active_count }
+    }
+}
+
+impl Drop for NvHeapBusyGuard {
+    fn drop(&mut self) {
+        self.active_count.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct AppWindow {
@@ -4803,9 +5395,19 @@ struct AppWindow {
     surface: Option<CachedSurface>,
     state: UiState,
     anim: AnimState,
+    cli_root: Option<PathBuf>,
+    pending_relaunch: Option<(PathBuf, Option<PathBuf>)>,
     exit_rx: Option<Receiver<i32>>,
     dl_state_shared: Arc<Mutex<DownloadState>>,
     dl_cancel: Arc<AtomicBool>,
+    update_check_result: Arc<Mutex<Option<Result<UpdateCheckResult, String>>>>,
+    update_check_sync: Arc<Mutex<UpdateCheckSync>>,
+    update_check_cancel: Arc<AtomicBool>,
+    update_progress_shared: Arc<Mutex<UpdateUiState>>,
+    update_apply_result: Arc<Mutex<Option<Result<ApplyUpdateReport, String>>>>,
+    update_apply_cancel: Arc<AtomicBool>,
+    update_committing: Arc<AtomicBool>,
+    update_apply_handle: Option<thread::JoinHandle<()>>,
     cache_stats_shared: Arc<Mutex<ShaderCacheStats>>,
     cache_prune_result: Arc<Mutex<Option<Result<PruneReport, String>>>>,
     cache_scan_busy: Arc<AtomicBool>,
@@ -5015,6 +5617,30 @@ impl AppWindow {
         );
     }
 
+    /// Dekker `SeqCst` handshake with `CommittingGuard`: returns `true` when cancelling is safe
+    /// (the apply worker is guaranteed to observe `cancel == true` before touching disk), or
+    /// `false` if the worker has already entered Phase 2 commit / self-swap (showing a wait toast).
+    fn request_update_cancel_if_not_committing(&mut self) -> bool {
+        if self.update_committing.load(Ordering::SeqCst) {
+            self.set_toast(
+                ToastKind::Warning,
+                "Finishing update commit — please wait...",
+                "جارٍ إتمام التحديث — يُرجى الانتظار...",
+            );
+            return false;
+        }
+        self.update_apply_cancel.store(true, Ordering::SeqCst);
+        if self.state.is_updating() && self.update_committing.load(Ordering::SeqCst) {
+            self.set_toast(
+                ToastKind::Warning,
+                "Finishing update commit — please wait...",
+                "جارٍ إتمام التحديث — يُرجى الانتظار...",
+            );
+            return false;
+        }
+        true
+    }
+
     fn handle_action(&mut self, id: ControlId) -> PostWindowOp {
         match id {
             ControlId::BtnWinMin => {
@@ -5023,7 +5649,11 @@ impl AppWindow {
             }
             ControlId::BtnWinClose => {
                 self.state.hovered = None;
+                if !self.request_update_cancel_if_not_committing() {
+                    return PostWindowOp::None;
+                }
                 self.dl_cancel.store(true, Ordering::Release);
+                self.update_check_cancel.store(true, Ordering::Release);
                 PostWindowOp::Close
             }
             ControlId::NavPlay => self.switch_tab(ActiveTab::Play),
@@ -5031,13 +5661,14 @@ impl AppWindow {
             ControlId::NavMods => self.switch_tab(ActiveTab::Mods),
             ControlId::NavRuntime => self.switch_tab(ActiveTab::Runtime),
             ControlId::BtnLang => {
-                self.state.lang = self.state.lang.toggle();
-                self.state.hovered = None;
-                self.state.toast = None;
+                self.state.toggle_lang_with_hint();
                 PostWindowOp::None
             }
             ControlId::BtnOpenLogs => PostWindowOp::OpenLogs(self.state.root.clone()),
             ControlId::BtnRollback | ControlId::BtnGfxRollback => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 match rollback_latest(&self.state.root) {
                     Ok(rep) => {
                         self.state.refresh_from_disk();
@@ -5149,6 +5780,9 @@ impl AppWindow {
             }
             ControlId::BtnGetAmdnr => PostWindowOp::OpenUrl(AMDNR_OFFICIAL_URL.to_string()),
             ControlId::BtnToggleLivingVice => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 match toggle_living_vice(&self.state.root) {
                     Ok(next) => {
                         self.state.refresh_from_disk();
@@ -5176,6 +5810,9 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnToggleArabicVice => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 match toggle_arabic_vice(&self.state.root) {
                     Ok(on) => {
                         self.state.refresh_from_disk();
@@ -5207,6 +5844,9 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnCycleFont => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 match cycle_arabic_vice_font(&self.state.root) {
                     Ok(font) => {
                         self.state.refresh_from_disk();
@@ -5352,6 +5992,9 @@ impl AppWindow {
                 PostWindowOp::BrowseGameDir(self.state.health.game_dir.clone())
             }
             ControlId::BtnSetupMissingRuntimes => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 let vendor = self.state.specs.gpu.vendor;
                 self.start_runtime_download_job(RuntimeDownloadJob::SetupMissing {
                     vendor,
@@ -5360,23 +6003,35 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnDownloadAgilitySdk => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 self.start_runtime_download_job(RuntimeDownloadJob::AgilitySdk);
                 PostWindowOp::None
             }
             ControlId::BtnDownloadFsr => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 self.start_runtime_download_job(RuntimeDownloadJob::FsrRuntime);
                 PostWindowOp::None
             }
             ControlId::BtnDownloadDlss => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 self.start_runtime_download_job(RuntimeDownloadJob::DlssRuntime);
                 PostWindowOp::None
             }
             ControlId::BtnDownloadXess => {
+                if self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
                 self.start_runtime_download_job(RuntimeDownloadJob::XessRuntime);
                 PostWindowOp::None
             }
             ControlId::BtnFixNvidiaHeap | ControlId::BtnNvidiaHeap2048 => {
-                if self.state.nv_heap_launch_pending {
+                if self.state.nv_heap_launch_pending || self.state.is_updating() {
                     return PostWindowOp::None;
                 }
                 PostWindowOp::ApplyNvidiaHeap2048(self.state.root.clone())
@@ -5385,10 +6040,19 @@ impl AppWindow {
                 self.dl_cancel.store(true, Ordering::Release);
                 PostWindowOp::None
             }
-            ControlId::BtnImportAmdnr => PostWindowOp::BrowseImportAmdnr,
+            ControlId::BtnImportAmdnr => {
+                if self.state.is_updating()
+                    || self.state.is_downloading()
+                    || self.state.game_running
+                    || self.state.cache_pruning
+                {
+                    return PostWindowOp::None;
+                }
+                PostWindowOp::BrowseImportAmdnr
+            }
             ControlId::BtnFetchAmdnrRelease => PostWindowOp::FetchAndOpenAmdnrRelease,
             ControlId::BtnToggleTdrGuard => {
-                if !self.state.tdr.can_toggle() {
+                if self.state.is_updating() || !self.state.tdr.can_toggle() {
                     return PostWindowOp::None;
                 }
                 let enable_10s = !self.state.tdr.is_protected();
@@ -5398,6 +6062,9 @@ impl AppWindow {
             | ControlId::BtnCacheCap10
             | ControlId::BtnCacheCap15
             | ControlId::BtnCacheCap20 => {
+                if self.state.is_updating() || self.state.cache_pruning {
+                    return PostWindowOp::None;
+                }
                 let next_cap = match id {
                     ControlId::BtnCacheCap10 => ShaderCacheCap::Gb10,
                     ControlId::BtnCacheCap15 => ShaderCacheCap::Gb15,
@@ -5428,7 +6095,10 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnPruneCacheNow => {
-                if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+                if self.state.is_updating()
+                    || self.state.cache_pruning
+                    || self.cache_prune_busy.load(Ordering::Acquire)
+                {
                     return PostWindowOp::None;
                 }
                 if is_engine_process_running() {
@@ -5458,7 +6128,7 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnUninstall => {
-                if self.state.nv_heap_launch_pending {
+                if self.state.nv_heap_launch_pending || self.state.is_updating() {
                     return PostWindowOp::None;
                 }
                 if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
@@ -5471,6 +6141,49 @@ impl AppWindow {
                 }
                 PostWindowOp::ConfirmUninstall
             }
+            ControlId::BtnCheckUpdates => {
+                if self.state.is_checking_updates() || self.state.is_updating() {
+                    return PostWindowOp::None;
+                }
+                let has_avail = matches!(
+                    self.state.update,
+                    UpdateUiState::Available(_) | UpdateUiState::ApplyFailed { .. }
+                );
+                if has_avail
+                    && self.state.active_tab != ActiveTab::Play
+                    && self.state.active_tab != ActiveTab::Runtime
+                {
+                    return self.switch_tab(ActiveTab::Play);
+                }
+                self.trigger_update_check(true);
+                PostWindowOp::None
+            }
+            ControlId::BtnUpdateNow => {
+                if let Some(rel) = self.state.available_release().cloned() {
+                    self.start_update_apply(rel);
+                }
+                PostWindowOp::None
+            }
+            ControlId::BtnUpdateReleaseNotes => {
+                if let Some(rel) = self.state.available_release() {
+                    PostWindowOp::OpenReleaseNotes(rel.html_url.clone())
+                } else {
+                    PostWindowOp::None
+                }
+            }
+            ControlId::BtnCancelUpdate => {
+                if !self.request_update_cancel_if_not_committing() {
+                    return PostWindowOp::None;
+                }
+                if let UpdateUiState::Updating {
+                    stage_en, stage_ar, ..
+                } = &mut self.state.update
+                {
+                    *stage_en = "Cancelling...".to_string();
+                    *stage_ar = "جارٍ الإلغاء...".to_string();
+                }
+                PostWindowOp::None
+            }
             ControlId::BtnProfileSeriesX => {
                 self.state.console_profile = ConsoleProfile::SeriesX;
                 PostWindowOp::None
@@ -5480,7 +6193,10 @@ impl AppWindow {
                 PostWindowOp::None
             }
             ControlId::BtnPlay => {
-                if self.state.is_downloading() || self.state.nv_heap_launch_pending {
+                if self.state.is_downloading()
+                    || self.state.is_updating()
+                    || self.state.nv_heap_launch_pending
+                {
                     return PostWindowOp::None;
                 }
                 if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
@@ -5497,7 +6213,7 @@ impl AppWindow {
     }
 
     fn start_runtime_download_job(&mut self, job: RuntimeDownloadJob) {
-        if self.state.is_downloading() {
+        if self.state.is_downloading() || self.state.is_updating() {
             return;
         }
         self.dl_cancel.store(false, Ordering::Release);
@@ -5710,7 +6426,16 @@ impl AppWindow {
             if self.state.specs.gpu.vendor == GpuVendor::Nvidia
                 && let Some(exe) = self.state.workspace.engine_exe()
             {
-                spawn_nvidia_heap_probe(exe, Arc::clone(&self.live_hwnd), None, false, false);
+                let busy_guard =
+                    NvHeapBusyGuard::acquire(Arc::clone(&self.state.nv_heap_probe_count));
+                spawn_nvidia_heap_probe(
+                    exe,
+                    Arc::clone(&self.live_hwnd),
+                    None,
+                    false,
+                    false,
+                    busy_guard,
+                );
             }
             match next {
                 DownloadState::Completed {
@@ -5804,7 +6529,327 @@ impl AppWindow {
         }
     }
 
+    fn finish_open_release_notes(&mut self, res: Result<(), String>) {
+        match res {
+            Ok(()) => self.set_toast(
+                ToastKind::Success,
+                "Opened Release Notes.",
+                "تم فتح صفحة تفاصيل التحديث.",
+            ),
+            Err(e) => self.set_toast(
+                ToastKind::Error,
+                e.clone(),
+                format!("تعذّر فتح تفاصيل التحديث: {e}"),
+            ),
+        }
+    }
+
+    fn trigger_update_check(&mut self, manual: bool) {
+        if self.state.is_updating() {
+            return;
+        }
+        let already_busy = {
+            let mut sync = self
+                .update_check_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if sync.busy {
+                if manual {
+                    sync.manual = true;
+                }
+                true
+            } else {
+                sync.busy = true;
+                sync.manual = manual;
+                false
+            }
+        };
+        if already_busy {
+            if manual {
+                self.state.update = UpdateUiState::Checking;
+            }
+            return;
+        }
+        self.update_check_cancel.store(false, Ordering::Release);
+        if manual {
+            self.state.update = UpdateUiState::Checking;
+        }
+        let delay_ms = if manual { 0 } else { 500 };
+        spawn_update_check(
+            Arc::clone(&self.live_hwnd),
+            Arc::clone(&self.update_check_result),
+            Arc::clone(&self.update_check_sync),
+            Arc::clone(&self.update_check_cancel),
+            delay_ms,
+        );
+    }
+
+    fn on_update_checked(&mut self) {
+        let outcome = self
+            .update_check_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let manual = {
+            let mut sync = self
+                .update_check_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let m = sync.manual;
+            sync.manual = false;
+            sync.busy = false;
+            m
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        if self.state.is_updating() {
+            return;
+        }
+        match outcome {
+            Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
+                let tag = rel.tag_name.clone();
+                let size_s = format_release_size_mb(rel.zip_size);
+                self.state.update = UpdateUiState::Available(Box::new(rel));
+                if manual {
+                    self.set_toast(
+                        ToastKind::Success,
+                        if size_s.is_empty() {
+                            format!("Update available: {tag} — click Update Now.")
+                        } else {
+                            format!("Update available: {tag} ({size_s}) — click Update Now.")
+                        },
+                        if size_s.is_empty() {
+                            format!("يتوفر تحديث جديد: {tag} — اضغط «تحديث الآن».")
+                        } else {
+                            format!("يتوفر تحديث جديد: {tag} ({size_s}) — اضغط «تحديث الآن».")
+                        },
+                    );
+                }
+            }
+            Ok(UpdateCheckResult::UpToDate { .. }) => {
+                self.state.update = UpdateUiState::UpToDate;
+                if manual {
+                    self.set_toast(
+                        ToastKind::Success,
+                        format!("LivingPrism {CURRENT_RELEASE_TAG} is up to date."),
+                        format!("LivingPrism {CURRENT_RELEASE_TAG} محدّث لآخر إصدار."),
+                    );
+                }
+            }
+            Err(e) => {
+                // Startup background checks fail silently so offline users are NEVER nagged.
+                if manual {
+                    self.state.update = UpdateUiState::CheckFailed(e.clone());
+                    self.set_toast(
+                        ToastKind::Warning,
+                        format!("Could not check for updates: {e}"),
+                        format!("تعذّر فحص التحديثات: {e}"),
+                    );
+                } else if matches!(self.state.update, UpdateUiState::Checking) {
+                    self.state.update = UpdateUiState::Idle;
+                }
+            }
+        }
+    }
+
+    fn start_update_apply(&mut self, release: ReleaseInfo) {
+        if !self.state.can_start_update() {
+            return;
+        }
+        if is_any_game_or_engine_process_running() {
+            self.set_toast(
+                ToastKind::Warning,
+                "Close LivingPrism Engine and the game before updating.",
+                "أغلق اللعبة ومحرك LivingPrism قبل التحديث.",
+            );
+            return;
+        }
+        let cur_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_toast(
+                    ToastKind::Error,
+                    format!("Failed locating LivingPrism.exe: {e}"),
+                    format!("تعذّر تحديد مسار LivingPrism.exe: {e}"),
+                );
+                return;
+            }
+        };
+
+        if let Some(prev) = self.update_apply_handle.take() {
+            let _ = prev.join();
+        }
+
+        // Dedicated per-job cancellation token (strictly separate from `update_check_cancel`).
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_apply_cancel = Arc::clone(&cancel);
+        self.update_committing.store(false, Ordering::SeqCst);
+
+        let init_state = UpdateUiState::Updating {
+            release: Box::new(release.clone()),
+            stage_en: format!("Preparing update {}...", release.tag_name),
+            stage_ar: format!("جارٍ تجهيز تحديث {}...", release.tag_name),
+            downloaded_bytes: 0,
+            total_bytes: (release.zip_size > 0).then_some(release.zip_size),
+        };
+        self.state.update = init_state.clone();
+        *self
+            .update_progress_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = init_state;
+        *self
+            .update_apply_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        let ws = self.state.workspace.clone();
+        let committing = Arc::clone(&self.update_committing);
+        let prog_shared = Arc::clone(&self.update_progress_shared);
+        let res_slot = Arc::clone(&self.update_apply_result);
+        let live_hwnd = Arc::clone(&self.live_hwnd);
+        let rel_for_thread = release.clone();
+
+        let spawned = thread::Builder::new()
+            .name("livingprism-upd-apply".to_string())
+            .spawn(move || {
+                let post_msg = |msg: u32| {
+                    let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(raw) = *guard {
+                        let target = HWND(raw as *mut core::ffi::c_void);
+                        let _ = unsafe { PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0)) };
+                    }
+                };
+
+                let mut last_tick = Instant::now();
+                let mut last_stage = String::new();
+                let mut was_committing = false;
+                let committing_for_prog = Arc::clone(&committing);
+                let mut on_prog = |en: &str, ar: &str, dl: u64, tot: Option<u64>| {
+                    let stage_changed = en != last_stage;
+                    let now_committing = committing_for_prog.load(Ordering::SeqCst);
+                    let entered_commit = !was_committing && now_committing;
+                    *prog_shared.lock().unwrap_or_else(|e| e.into_inner()) =
+                        UpdateUiState::Updating {
+                            release: Box::new(rel_for_thread.clone()),
+                            stage_en: en.to_string(),
+                            stage_ar: ar.to_string(),
+                            downloaded_bytes: dl,
+                            total_bytes: tot,
+                        };
+                    if last_tick.elapsed() >= Duration::from_millis(60)
+                        || dl == 0
+                        || stage_changed
+                        || entered_commit
+                    {
+                        last_tick = Instant::now();
+                        last_stage.clear();
+                        last_stage.push_str(en);
+                        was_committing = now_committing;
+                        post_msg(WM_APP_UPDATE_PROGRESS);
+                    }
+                };
+
+                let outcome = apply_release_update(
+                    &ws,
+                    &cur_exe,
+                    &rel_for_thread,
+                    &cancel,
+                    &committing,
+                    &mut on_prog,
+                );
+                *res_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                post_msg(WM_APP_UPDATE_DONE);
+            });
+
+        match spawned {
+            Ok(handle) => {
+                self.update_apply_handle = Some(handle);
+            }
+            Err(e) => {
+                let err_s = format!("Failed starting updater thread: {e}");
+                self.state.update = UpdateUiState::ApplyFailed {
+                    release: Box::new(release),
+                    error: err_s.clone(),
+                };
+                self.set_toast(ToastKind::Error, err_s, format!("تعذّر بدء خيط التحديث: {e}"));
+            }
+        }
+    }
+
+    fn on_update_progress(&mut self) {
+        if !self.state.is_updating() {
+            return;
+        }
+        if self.update_apply_cancel.load(Ordering::SeqCst)
+            && !self.update_committing.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let next = self
+            .update_progress_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(next, UpdateUiState::Updating { .. }) {
+            self.state.update = next;
+        }
+    }
+
+    /// Handle completion of `apply_release_update`. Returns `true` when the launcher
+    /// successfully self-swapped and should now close and relaunch the updated binary.
+    fn on_update_done(&mut self) -> bool {
+        let Some(outcome) = self
+            .update_apply_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let active_release = self.state.available_release().cloned();
+        match outcome {
+            Ok(report) => {
+                let relaunch_root = resolve_relaunch_root(
+                    self.cli_root.as_deref(),
+                    &self.state.workspace,
+                    &report.target_exe_path,
+                );
+                self.pending_relaunch = Some((report.target_exe_path, relaunch_root));
+                true
+            }
+            Err(e) if e == "Cancelled" => {
+                if let Some(rel) = active_release {
+                    self.state.update = UpdateUiState::Available(Box::new(rel));
+                } else {
+                    self.state.update = UpdateUiState::Idle;
+                }
+                self.set_toast(ToastKind::Warning, "Update cancelled.", "تم إلغاء التحديث.");
+                false
+            }
+            Err(e) => {
+                if let Some(rel) = active_release {
+                    self.state.update = UpdateUiState::ApplyFailed {
+                        release: Box::new(rel),
+                        error: e.clone(),
+                    };
+                } else {
+                    self.state.update = UpdateUiState::CheckFailed(e.clone());
+                }
+                self.set_toast(
+                    ToastKind::Error,
+                    e.clone(),
+                    format!("فشل تطبيق التحديث: {e}"),
+                );
+                false
+            }
+        }
+    }
+
     fn launch_game(&mut self) -> PostWindowOp {
+        if self.state.is_updating() || self.state.is_downloading() {
+            return PostWindowOp::None;
+        }
         if self.state.nv_heap_launch_pending {
             return PostWindowOp::None;
         }
@@ -5880,6 +6925,7 @@ impl AppWindow {
         let launch_ctx = LaunchContext {
             launcher_is_ar: self.state.lang == Lang::Ar,
             gpu_vendor: self.state.specs.gpu.vendor,
+            gpu_vram_mb: self.state.specs.gpu.vram_mb,
             nv_shader_heap_mb: self.state.nv_shader_heap_mb,
         };
         match spawn_game_launcher_with_context(
@@ -6118,6 +7164,7 @@ pub fn smoke_test_live_cached_surface_paint(root: &Path, lang: Lang) -> Result<(
             .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
 
         let state = UiState::load_read_only(root.to_path_buf(), lang);
+        let update_committing = Arc::clone(&state.update_committing);
         let style: WINDOW_STYLE =
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let hinstance = unsafe { GetModuleHandleW(None) }
@@ -6135,9 +7182,19 @@ pub fn smoke_test_live_cached_surface_paint(root: &Path, lang: Lang) -> Result<(
             surface: None,
             anim: AnimState::new(state.active_tab, false),
             state,
+            cli_root: None,
+            pending_relaunch: None,
             exit_rx: None,
             dl_state_shared: Arc::new(Mutex::new(DownloadState::Idle)),
             dl_cancel: Arc::new(AtomicBool::new(false)),
+            update_check_result: Arc::new(Mutex::new(None)),
+            update_check_sync: Arc::new(Mutex::new(UpdateCheckSync::default())),
+            update_check_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress_shared: Arc::new(Mutex::new(UpdateUiState::Idle)),
+            update_apply_result: Arc::new(Mutex::new(None)),
+            update_apply_cancel: Arc::new(AtomicBool::new(false)),
+            update_committing,
+            update_apply_handle: None,
             cache_stats_shared: Arc::new(Mutex::new(ShaderCacheStats::default())),
             cache_prune_result: Arc::new(Mutex::new(None)),
             cache_scan_busy: Arc::new(AtomicBool::new(false)),
@@ -6603,13 +7660,25 @@ pub fn run_gui(root: PathBuf, initial_tab: ActiveTab) -> Result<(), String> {
 pub fn run_gui_with_guard(
     root: PathBuf,
     initial_tab: ActiveTab,
-    _gui_single_instance: Option<NamedMutexGuard>,
+    gui_single_instance: Option<NamedMutexGuard>,
+) -> Result<(), String> {
+    run_gui_with_guard_and_args(root, initial_tab, gui_single_instance, None)
+}
+
+/// Same as `run_gui_with_guard`, forwarding an optional explicit `--root` CLI argument so
+/// self-swapping auto-updates relaunch cleanly into the exact same workspace after releasing
+/// the single-instance GUI mutex.
+pub fn run_gui_with_guard_and_args(
+    root: PathBuf,
+    initial_tab: ActiveTab,
+    gui_single_instance: Option<NamedMutexGuard>,
+    explicit_cli_root: Option<PathBuf>,
 ) -> Result<(), String> {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let hr_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let uninit = hr_com.is_ok();
 
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<Option<(PathBuf, Option<PathBuf>)>, String> {
         let wic: IWICImagingFactory = unsafe {
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
         }
@@ -6646,6 +7715,7 @@ pub fn run_gui_with_guard(
             .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
         let class_name = register_main_window_class(hinstance);
 
+        let update_committing = Arc::clone(&state.update_committing);
         let mut app = AppWindow {
             hwnd: HWND::default(),
             live_hwnd: Arc::new(Mutex::new(None)),
@@ -6657,9 +7727,19 @@ pub fn run_gui_with_guard(
             surface: None,
             anim: AnimState::new(state.active_tab, true),
             state,
+            cli_root: explicit_cli_root,
+            pending_relaunch: None,
             exit_rx: None,
             dl_state_shared: Arc::new(Mutex::new(DownloadState::Idle)),
             dl_cancel: Arc::new(AtomicBool::new(false)),
+            update_check_result: Arc::new(Mutex::new(None)),
+            update_check_sync: Arc::new(Mutex::new(UpdateCheckSync::default())),
+            update_check_cancel: Arc::new(AtomicBool::new(false)),
+            update_progress_shared: Arc::new(Mutex::new(UpdateUiState::Idle)),
+            update_apply_result: Arc::new(Mutex::new(None)),
+            update_apply_cancel: Arc::new(AtomicBool::new(false)),
+            update_committing,
+            update_apply_handle: None,
             cache_stats_shared: Arc::new(Mutex::new(ShaderCacheStats::default())),
             cache_prune_result: Arc::new(Mutex::new(None)),
             cache_scan_busy: Arc::new(AtomicBool::new(false)),
@@ -6698,10 +7778,13 @@ pub fn run_gui_with_guard(
         if app.state.specs.gpu.vendor == GpuVendor::Nvidia
             && let Some(exe) = app.state.workspace.engine_exe()
         {
-            spawn_nvidia_heap_probe(exe, Arc::clone(&app.live_hwnd), None, false, false);
+            let busy_guard = NvHeapBusyGuard::acquire(Arc::clone(&app.state.nv_heap_probe_count));
+            spawn_nvidia_heap_probe(exe, Arc::clone(&app.live_hwnd), None, false, false, busy_guard);
         }
         // Non-blocking startup shader cache size scan (`WM_APP_CACHE_STATS`).
         app.trigger_async_cache_scan();
+        // Lightweight, non-blocking read-only GitHub release check (silent on offline/network error).
+        app.trigger_update_check(false);
 
         let mut msg = MSG::default();
         loop {
@@ -6712,13 +7795,27 @@ pub fn run_gui_with_guard(
             let _ = unsafe { TranslateMessage(&msg) };
             unsafe { DispatchMessageW(&msg) };
         }
-        Ok(())
+        // Ensure `ExitProcess` can NEVER kill an active Phase-2 disk commit / self-swap or
+        // staging cleanup before relaunch!
+        if let Some(handle) = app.update_apply_handle.take()
+            && (app.update_committing.load(Ordering::SeqCst) || app.pending_relaunch.is_some())
+        {
+            let _ = handle.join();
+        }
+        Ok(app.pending_relaunch.take())
     })();
 
     if uninit {
         unsafe { CoUninitialize() };
     }
-    result
+
+    // Release GUI single-instance mutex BEFORE spawning the newly updated LivingPrism.exe so
+    // the relaunched process acquires `LAUNCHER_GUI_MUTEX_NAME` with zero race condition!
+    drop(gui_single_instance);
+    if let Ok(Some((exe_path, cli_root))) = &result {
+        spawn_relaunched_launcher(exe_path, cli_root.as_deref())?;
+    }
+    result.map(|_| ())
 }
 
 fn clear_layered_style(hwnd: HWND) {
@@ -6796,10 +7893,12 @@ fn spawn_nvidia_heap_probe(
     wait_proc: Option<ElevatedProcessHandle>,
     fallback_delay_if_no_handle: bool,
     notify_on_success: bool,
+    busy_guard: NvHeapBusyGuard,
 ) {
     let _ = thread::Builder::new()
         .name("livingprism-nv-heap".to_string())
         .spawn(move || {
+            let busy_guard = busy_guard;
             if let Some(proc_handle) = wait_proc {
                 // Wait up to 120s in 250ms slices for the elevated UAC helper to finish.
                 for _ in 0..480 {
@@ -6827,6 +7926,8 @@ fn spawn_nvidia_heap_probe(
             }
 
             let mb = probe_nvidia_shader_heap_mb(&exe);
+            // Release busy guard BEFORE posting WM_APP_NV_HEAP_PROBED so UI repaint sees idle.
+            drop(busy_guard);
             // ALWAYS post WM_APP_NV_HEAP_PROBED (`0` == None) so `nv_heap_probe_done` becomes true.
             // Hold `live_hwnd` lock across `PostMessageW` so `WM_DESTROY` cannot race us.
             let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
@@ -7050,12 +8151,97 @@ fn spawn_tdr_probe(
         });
 }
 
+/// Non-blocking read-only background check against GitHub Releases API; notifies
+/// `WM_APP_UPDATE_CHECKED` so the UI thread atomically consumes `(busy, manual)` under one mutex.
+/// NEVER downloads binaries automatically.
+fn spawn_update_check(
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    result_slot: Arc<Mutex<Option<Result<UpdateCheckResult, String>>>>,
+    sync: Arc<Mutex<UpdateCheckSync>>,
+    cancel: Arc<AtomicBool>,
+    startup_delay_ms: u64,
+) {
+    let live_hwnd_thread = Arc::clone(&live_hwnd);
+    let result_slot_thread = Arc::clone(&result_slot);
+    let sync_thread = Arc::clone(&sync);
+    let spawned = thread::Builder::new()
+        .name("livingprism-upd-chk".to_string())
+        .spawn(move || {
+            let clear_sync = || {
+                let mut s = sync_thread.lock().unwrap_or_else(|e| e.into_inner());
+                s.busy = false;
+                s.manual = false;
+            };
+            if startup_delay_ms > 0 {
+                let slices = startup_delay_ms.div_ceil(100);
+                for _ in 0..slices {
+                    if sync_thread.lock().unwrap_or_else(|e| e.into_inner()).manual {
+                        break;
+                    }
+                    if cancel.load(Ordering::Acquire)
+                        || live_hwnd_thread
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_none()
+                    {
+                        clear_sync();
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if cancel.load(Ordering::Acquire)
+                || live_hwnd_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            {
+                clear_sync();
+                return;
+            }
+            let outcome = check_for_github_update(&cancel);
+            *result_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+
+            let guard = live_hwnd_thread.lock().unwrap_or_else(|e| e.into_inner());
+            let posted = if let Some(raw) = *guard {
+                let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    PostMessageW(Some(target_hwnd), WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(0))
+                }
+                .is_ok()
+            } else {
+                false
+            };
+            if !posted {
+                clear_sync();
+            }
+        });
+    if spawned.is_err() {
+        *result_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Err("Failed starting update check thread.".to_string()));
+        let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        let posted = if let Some(raw) = *guard {
+            let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+            unsafe { PostMessageW(Some(target_hwnd), WM_APP_UPDATE_CHECKED, WPARAM(0), LPARAM(0)) }
+                .is_ok()
+        } else {
+            false
+        };
+        if !posted {
+            let mut s = sync.lock().unwrap_or_else(|e| e.into_inner());
+            s.busy = false;
+            s.manual = false;
+        }
+    }
+}
+
 /// One-time bilingual pre-launch prompt offering to configure NVIDIA's 2048 MiB driver shader
-/// heap (`0x001ABC0F`) for `LivingPrismEngine.exe` via UAC (`nv-profile --mb 2048`).
+/// heap (`0x001ABC0F`) for `LivingPrismEngine.exe` and `larp.exe` via UAC (`nv-profile --mb 2048`).
 fn confirm_nvidia_heap_prelaunch_dialog(
     owner: HWND,
     is_ar: bool,
     current_mb: Option<u32>,
+    fallback_cap_mb: Option<&str>,
 ) -> bool {
     let cur_en = match current_mb {
         Some(mb) => format!("{mb} MiB"),
@@ -7065,6 +8251,19 @@ fn confirm_nvidia_heap_prelaunch_dialog(
         Some(mb) => format!("{mb} MiB"),
         None => "512 MiB (افتراضي التعريف)".to_string(),
     };
+    let no_line_en = match fallback_cap_mb {
+        Some(cap) => format!(
+            "• No — Remember this choice (don't ask again) and launch with the safe {cap} MiB fallback cap."
+        ),
+        None => "• No — Remember this choice (don't ask again) and launch with the current shader heap."
+            .to_string(),
+    };
+    let no_line_ar = match fallback_cap_mb {
+        Some(cap) => format!(
+            "• لا — حفظ اختيارك وعدم السؤال مجدداً، والتشغيل الآن مع الحماية التلقائية ({cap} MiB)."
+        ),
+        None => "• لا — حفظ اختيارك وعدم السؤال مجدداً، والتشغيل بالإعداد الحالي.".to_string(),
+    };
     let (title, body) = if is_ar {
         (
             "إعداد ذاكرة شيدر NVIDIA (2048 MiB) — LivingPrism",
@@ -7073,7 +8272,7 @@ fn confirm_nvidia_heap_prelaunch_dialog(
                  رفع ذاكرة الشيدر إلى 2048 MiB لمرة واحدة يمنع تقطّع الشيدر وكراش 0x887A0005 بأعلى FPS.\n\n\
                  هل تريد تطبيق ملف NVIDIA 2048 MiB الآن (طلب مسؤول UAC لمرة واحدة)؟\n\n\
                  • نعم — تطبيق 2048 MiB مرة واحدة ثم تشغيل اللعبة فوراً.\n\
-                 • لا — حفظ اختيارك وعدم السؤال مجدداً، والتشغيل الآن مع الحماية التلقائية (250 MiB)."
+                 {no_line_ar}"
             ),
         )
     } else {
@@ -7084,7 +8283,7 @@ fn confirm_nvidia_heap_prelaunch_dialog(
                  Raising the NVIDIA driver profile to 2048 MiB once prevents shader-heap thrash and 0x887A0005 crashes at full FPS.\n\n\
                  Apply the one-time 2048 MiB NVIDIA profile now (Administrator UAC prompt)?\n\n\
                  • Yes — Configure 2048 MiB once, then launch the game.\n\
-                 • No — Remember this choice (don't ask again) and launch with the safe 250 MiB fallback cap."
+                 {no_line_en}"
             ),
         )
     };
@@ -7523,6 +8722,22 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
             }
         }
         PostWindowOp::ApplyNvidiaHeap2048(root) => {
+            let busy_guard_opt = unsafe {
+                with_app(hwnd, |app| {
+                    if app.state.is_updating() {
+                        return None;
+                    }
+                    Some(NvHeapBusyGuard::acquire(Arc::clone(
+                        &app.state.nv_heap_probe_count,
+                    )))
+                })
+            }
+            .flatten();
+            let Some(busy_guard) = busy_guard_opt else {
+                return;
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+
             let res = launch_nvidia_shader_heap_2048_elevated(&root);
             let mut proc_handle_opt: Option<ElevatedProcessHandle> = None;
             let probe_ctx = unsafe {
@@ -7542,14 +8757,19 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                     Ok(ElevatedLaunchOutcome::UserCancelled) => {
                         let _ = mark_nvidia_heap_prompt_declined(&root);
                         app.state.nv_heap_prompt_declined = true;
-                        if should_inject_nvidia_resident_cap(
+                        if let Some(cap_mb) = nvidia_resident_cap_fallback_mb(
                             app.state.specs.gpu.vendor,
                             app.state.nv_shader_heap_mb,
+                            app.state.specs.gpu.vram_mb,
                         ) {
                             app.set_toast(
                                 ToastKind::Warning,
-                                "UAC declined — automatic safe fallback (LARP_MAX_RESIDENT_MB=250) stays active.",
-                                "تم إلغاء صلاحيات المسؤول — الحماية التلقائية (LARP_MAX_RESIDENT_MB=250) نشطة لمنع الكراش.",
+                                format!(
+                                    "UAC declined — automatic safe fallback (LARP_MAX_RESIDENT_MB={cap_mb}) stays active."
+                                ),
+                                format!(
+                                    "تم إلغاء صلاحيات المسؤول — الحماية التلقائية (LARP_MAX_RESIDENT_MB={cap_mb}) نشطة لمنع الكراش."
+                                ),
                             );
                         } else {
                             app.set_toast(
@@ -7571,11 +8791,13 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                 })
             }
             .flatten();
-            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 
             if let Some((exe, live_hwnd)) = probe_ctx {
-                spawn_nvidia_heap_probe(exe, live_hwnd, proc_handle_opt, true, true);
+                spawn_nvidia_heap_probe(exe, live_hwnd, proc_handle_opt, true, true, busy_guard);
+            } else {
+                drop(busy_guard);
             }
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
         PostWindowOp::PromptNvidiaHeapAndLaunch => {
             // Atomically claim the pending-launch slot so double-clicks / concurrent launches
@@ -7589,6 +8811,8 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                     Some((
                         app.state.root.clone(),
                         app.state.lang == Lang::Ar,
+                        app.state.specs.gpu.vendor,
+                        app.state.specs.gpu.vram_mb,
                         app.state.nv_shader_heap_mb,
                         app.state.workspace.engine_exe(),
                         Arc::clone(&app.live_hwnd),
@@ -7596,13 +8820,17 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                 })
             }
             .flatten();
-            let Some((root, is_ar, current_mb, exe_opt, live_hwnd)) = snap else {
+            let Some((root, is_ar, gpu_vendor, gpu_vram_mb, current_mb, exe_opt, live_hwnd)) = snap
+            else {
                 return;
             };
+            let fallback_cap =
+                nvidia_resident_cap_fallback_mb(gpu_vendor, current_mb, gpu_vram_mb);
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 
             if let Some(exe) = exe_opt {
-                let accepted = confirm_nvidia_heap_prelaunch_dialog(hwnd, is_ar, current_mb);
+                let accepted =
+                    confirm_nvidia_heap_prelaunch_dialog(hwnd, is_ar, current_mb, fallback_cap);
                 if accepted {
                     match launch_nvidia_shader_heap_2048_elevated(&root) {
                         Ok(ElevatedLaunchOutcome::Started(proc_opt)) => {
@@ -7639,11 +8867,23 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                                 with_app(hwnd, |app| {
                                     app.state.nv_heap_launch_pending = false;
                                     app.state.nv_heap_prompt_declined = true;
-                                    app.set_toast(
-                                        ToastKind::Warning,
-                                        "UAC declined — launching with safe LARP_MAX_RESIDENT_MB=250 fallback.",
-                                        "تم إلغاء صلاحيات المسؤول — التشغيل مع الحماية التلقائية (LARP_MAX_RESIDENT_MB=250).",
-                                    );
+                                    if let Some(cap_mb) = fallback_cap {
+                                        app.set_toast(
+                                            ToastKind::Warning,
+                                            format!(
+                                                "UAC declined — launching with safe LARP_MAX_RESIDENT_MB={cap_mb} fallback."
+                                            ),
+                                            format!(
+                                                "تم إلغاء صلاحيات المسؤول — التشغيل مع الحماية التلقائية (LARP_MAX_RESIDENT_MB={cap_mb})."
+                                            ),
+                                        );
+                                    } else {
+                                        app.set_toast(
+                                            ToastKind::Warning,
+                                            "UAC declined — launching with current NVIDIA shader heap.",
+                                            "تم إلغاء صلاحيات المسؤول — التشغيل بذاكرة شيدر NVIDIA الحالية.",
+                                        );
+                                    }
                                 })
                             };
                         }
@@ -7667,11 +8907,23 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
                         with_app(hwnd, |app| {
                             app.state.nv_heap_launch_pending = false;
                             app.state.nv_heap_prompt_declined = true;
-                            app.set_toast(
-                                ToastKind::Warning,
-                                "Skipped 2048 MB NVIDIA heap setup — safe LARP_MAX_RESIDENT_MB=250 fallback active.",
-                                "تم تخطي رفع ذاكرة الشيدر — الحماية التلقائية (LARP_MAX_RESIDENT_MB=250) نشطة.",
-                            );
+                            if let Some(cap_mb) = fallback_cap {
+                                app.set_toast(
+                                    ToastKind::Warning,
+                                    format!(
+                                        "Skipped 2048 MB NVIDIA heap setup — safe LARP_MAX_RESIDENT_MB={cap_mb} fallback active."
+                                    ),
+                                    format!(
+                                        "تم تخطي رفع ذاكرة الشيدر — الحماية التلقائية (LARP_MAX_RESIDENT_MB={cap_mb}) نشطة."
+                                    ),
+                                );
+                            } else {
+                                app.set_toast(
+                                    ToastKind::Warning,
+                                    "Skipped 2048 MB NVIDIA heap setup — launching with current shader heap.",
+                                    "تم تخطي رفع ذاكرة الشيدر — التشغيل بذاكرة الشيدر الحالية.",
+                                );
+                            }
                         })
                     };
                 }
@@ -7744,6 +8996,15 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
         PostWindowOp::OpenUrl(url) => {
             let res = open_url(&url);
             let _ = unsafe { with_app(hwnd, |app| app.finish_open_url(res)) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        PostWindowOp::OpenReleaseNotes(url) => {
+            let res = if crate::updater::validate_release_page_url(&url) {
+                open_url(&url)
+            } else {
+                Err("Refusing non-LivingPrism release notes URL".to_string())
+            };
+            let _ = unsafe { with_app(hwnd, |app| app.finish_open_release_notes(res)) };
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
         PostWindowOp::FetchAndOpenAmdnrRelease => {
@@ -8116,6 +9377,26 @@ unsafe extern "system" fn wnd_proc(
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
+        WM_APP_UPDATE_CHECKED => {
+            let _ = unsafe { with_app(hwnd, AppWindow::on_update_checked) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_PROGRESS => {
+            let _ = unsafe { with_app(hwnd, AppWindow::on_update_progress) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_DONE => {
+            let should_relaunch_close =
+                unsafe { with_app(hwnd, AppWindow::on_update_done) }.unwrap_or(false);
+            if should_relaunch_close {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            } else {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
         WM_APP_NV_HEAP_PROBED => {
             let mb_opt = if wparam.0 == 0 {
                 None
@@ -8299,10 +9580,32 @@ unsafe extern "system" fn wnd_proc(
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
+        WM_CLOSE => {
+            let blocked = unsafe {
+                with_app(hwnd, |app| {
+                    if !app.request_update_cancel_if_not_committing() {
+                        true
+                    } else {
+                        app.dl_cancel.store(true, Ordering::Release);
+                        app.update_check_cancel.store(true, Ordering::Release);
+                        false
+                    }
+                })
+            }
+            .unwrap_or(false);
+            if blocked {
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                return LRESULT(0);
+            }
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
         WM_DESTROY => {
             let had_timer = unsafe {
                 with_app(hwnd, |app| {
                     app.dl_cancel.store(true, Ordering::Release);
+                    app.update_check_cancel.store(true, Ordering::Release);
+                    app.update_apply_cancel.store(true, Ordering::SeqCst);
                     *app.live_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let t = app.anim.timer_active;
                     app.anim.timer_active = false;
@@ -8324,6 +9627,23 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Format the Mods-tab `ArabicVice` pack badge and whether it represents a missing-pack warning.
+/// When `ArabicVice` is installed (`ArabicVice.dll` / `.disabled` + `ArabicVice.ini`) but
+/// `arabic_pack.bin` is absent, surfaces an explicit bilingual warning so players never think
+/// in-game Arabic localization is active when the pack file is missing.
+fn arabic_vice_pack_badge(addons: &AddonsStatus, is_ar: bool) -> (String, bool) {
+    if addons.arabic_vice_installed && !addons.arabic_pack.present {
+        let msg = if is_ar {
+            "حزمة التعريب (arabic_pack.bin) غير موجودة".to_string()
+        } else {
+            "Arabic pack missing (arabic_pack.bin)".to_string()
+        };
+        (msg, true)
+    } else {
+        (addons.arabic_pack.badge(is_ar), false)
     }
 }
 
@@ -8427,6 +9747,210 @@ mod tests {
         st.nv_heap_launch_pending = false;
         assert!(find_enabled(&st, ControlId::BtnNvidiaHeap2048));
         assert!(find_enabled(&st, ControlId::BtnUninstall));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn updater_buttons_enforce_mutual_exclusion_with_game_and_runtime_downloads() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_updater_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let mut st =
+            UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Play, false);
+        st.health.has_engine = true;
+        st.health.game_dir_valid = true;
+
+        let rel = ReleaseInfo {
+            tag_name: "v1.0.0-beta.9".to_string(),
+            prerelease: true,
+            html_url: "https://github.com/LivingPrism/LivingPrism/releases/tag/v1.0.0-beta.9"
+                .to_string(),
+            summary: "Performance & stability fixes".to_string(),
+            zip_asset_name: "LivingPrism-v1.0.0-beta.9-win64.zip".to_string(),
+            zip_download_url: "https://github.com/LivingPrism/LivingPrism/releases/download/v1.0.0-beta.9/LivingPrism-v1.0.0-beta.9-win64.zip".to_string(),
+            zip_size: 22 * 1024 * 1024,
+            sha256sums_url: "https://github.com/LivingPrism/LivingPrism/releases/download/v1.0.0-beta.9/SHA256SUMS.txt".to_string(),
+        };
+        st.update = UpdateUiState::Available(Box::new(rel.clone()));
+
+        let find_enabled = |s: &UiState, id: ControlId| {
+            s.hit_boxes()
+                .into_iter()
+                .find(|b| b.id == id)
+                .map(|b| b.enabled)
+                .unwrap_or(false)
+        };
+
+        // Idle: Update Now & Release Notes both enabled on Play tab and Runtime tab.
+        assert!(find_enabled(&st, ControlId::BtnUpdateNow));
+        assert!(find_enabled(&st, ControlId::BtnUpdateReleaseNotes));
+        assert!(find_enabled(&st, ControlId::BtnCheckUpdates));
+
+        // While game is running: Update Now MUST be disabled, Release Notes stays enabled.
+        st.game_running = true;
+        assert!(!find_enabled(&st, ControlId::BtnUpdateNow));
+        assert!(find_enabled(&st, ControlId::BtnUpdateReleaseNotes));
+        st.game_running = false;
+
+        // While Setup Runtimes is active: Update Now MUST be disabled.
+        st.download = DownloadState::Running {
+            stage_en: "Downloading...".to_string(),
+            stage_ar: "جارٍ التنزيل...".to_string(),
+            downloaded_bytes: 1024,
+            total_bytes: Some(4096),
+        };
+        assert!(!find_enabled(&st, ControlId::BtnUpdateNow));
+        st.download = DownloadState::Idle;
+        assert!(find_enabled(&st, ControlId::BtnUpdateNow));
+
+        // While Updating is active: Play, Check Updates, Setup Runtimes, Uninstall, and Mods controls MUST be disabled!
+        st.addons.living_vice = AddonState::Enabled;
+        st.addons.arabic_vice_installed = true;
+        st.addons.arabic_vice_enabled = true;
+        st.active_tab = ActiveTab::Mods;
+        assert!(find_enabled(&st, ControlId::BtnToggleLivingVice));
+        assert!(find_enabled(&st, ControlId::BtnCycleFont));
+        assert!(find_enabled(&st, ControlId::BtnToggleArabicVice));
+
+        // While nv_heap_probe_count > 0 (including overlapping probes): Update Now MUST be disabled!
+        st.active_tab = ActiveTab::Play;
+        let g1 = NvHeapBusyGuard::acquire(Arc::clone(&st.nv_heap_probe_count));
+        let g2 = NvHeapBusyGuard::acquire(Arc::clone(&st.nv_heap_probe_count));
+        assert!(!find_enabled(&st, ControlId::BtnUpdateNow));
+        drop(g1);
+        assert!(
+            !find_enabled(&st, ControlId::BtnUpdateNow),
+            "Update Now must stay disabled until all overlapping NvHeapBusyGuards drop"
+        );
+        drop(g2);
+        assert!(find_enabled(&st, ControlId::BtnUpdateNow));
+        st.nv_heap_probe_count.store(1, Ordering::Release);
+        assert!(!find_enabled(&st, ControlId::BtnUpdateNow));
+        st.nv_heap_probe_count.store(0, Ordering::Release);
+        assert!(find_enabled(&st, ControlId::BtnUpdateNow));
+
+        st.update = UpdateUiState::Updating {
+            release: Box::new(rel),
+            stage_en: "Downloading v1.0.0-beta.9...".to_string(),
+            stage_ar: "جارٍ تنزيل v1.0.0-beta.9...".to_string(),
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+        };
+        assert!(!find_enabled(&st, ControlId::BtnPlay));
+        assert!(!find_enabled(&st, ControlId::BtnCheckUpdates));
+        assert!(find_enabled(&st, ControlId::BtnCancelUpdate));
+
+        // While update_committing is active: BtnCancelUpdate MUST be disabled on Play & Runtime tabs!
+        st.update_committing.store(true, Ordering::Release);
+        assert!(!find_enabled(&st, ControlId::BtnCancelUpdate));
+        st.active_tab = ActiveTab::Runtime;
+        assert!(!find_enabled(&st, ControlId::BtnCancelUpdate));
+        st.update_committing.store(false, Ordering::Release);
+        assert!(!find_enabled(&st, ControlId::BtnUninstall));
+        assert!(!find_enabled(&st, ControlId::BtnDownloadAgilitySdk));
+        assert!(!find_enabled(&st, ControlId::BtnDownloadFsr));
+        assert!(find_enabled(&st, ControlId::BtnCancelUpdate));
+
+        // Mods tab controls MUST be disabled while Updating!
+        st.active_tab = ActiveTab::Mods;
+        assert!(!find_enabled(&st, ControlId::BtnToggleLivingVice));
+        assert!(!find_enabled(&st, ControlId::BtnCycleFont));
+        assert!(!find_enabled(&st, ControlId::BtnToggleArabicVice));
+
+        // Dedicated MB/% formatter produces clean non-truncated metrics.
+        assert_eq!(
+            format_update_progress_metrics(12 * 1024 * 1024, Some(24 * 1024 * 1024)),
+            "12.0 / 24.0 MB · 50%"
+        );
+        assert_eq!(format_update_progress_metrics(3, Some(6)), "50%");
+        assert_eq!(format_update_progress_metrics(0, None), "");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arabic_lang_toggle_toast_and_missing_pack_warning_badge() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_arabic_hints_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let mut st =
+            UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Mods, false);
+
+        // 1. ArabicVice installed & OFF -> switching UI to Arabic shows informative Arabic toast
+        //    WITHOUT silently auto-enabling ArabicVice.
+        st.addons.arabic_vice_installed = true;
+        st.addons.arabic_vice_enabled = false;
+        st.addons.arabic_pack.present = false;
+        st.toggle_lang_with_hint();
+        assert_eq!(st.lang, Lang::Ar);
+        assert!(
+            !st.addons.arabic_vice_enabled,
+            "BtnLang must NEVER silently auto-enable ArabicVice"
+        );
+        let toast = st
+            .toast
+            .as_ref()
+            .expect("switching to Arabic while ArabicVice is OFF must show hint toast");
+        assert_eq!(toast.kind, ToastKind::Warning);
+        assert_eq!(
+            toast.text,
+            "تم تحويل واجهة اللانشر للعربية — لتعريب اللعبة نفسها فعّل ArabicVice من تبويب (المودات والإضافات)."
+        );
+
+        // Switching back to English clears toast cleanly.
+        st.toggle_lang_with_hint();
+        assert_eq!(st.lang, Lang::En);
+        assert!(st.toast.is_none());
+
+        // 2. When ArabicVice is already enabled, switching to Arabic shows no redundant warning toast.
+        st.addons.arabic_vice_enabled = true;
+        st.toggle_lang_with_hint();
+        assert_eq!(st.lang, Lang::Ar);
+        assert!(st.toast.is_none());
+        st.toggle_lang_with_hint();
+        assert_eq!(st.lang, Lang::En);
+
+        // 3. When ArabicVice is NOT installed, switching to Arabic shows no toast.
+        st.addons.arabic_vice_installed = false;
+        st.addons.arabic_vice_enabled = false;
+        st.toggle_lang_with_hint();
+        assert_eq!(st.lang, Lang::Ar);
+        assert!(st.toast.is_none());
+
+        // 4. Mods tab badge warns explicitly when ArabicVice is installed without arabic_pack.bin.
+        st.addons.arabic_vice_installed = true;
+        st.addons.arabic_pack.present = false;
+        let (en_msg, en_warn) = arabic_vice_pack_badge(&st.addons, false);
+        let (ar_msg, ar_warn) = arabic_vice_pack_badge(&st.addons, true);
+        assert!(en_warn);
+        assert!(ar_warn);
+        assert_eq!(en_msg, "Arabic pack missing (arabic_pack.bin)");
+        assert_eq!(ar_msg, "حزمة التعريب (arabic_pack.bin) غير موجودة");
+
+        // When arabic_pack.bin IS present, normal AVPK badge is returned without warning.
+        st.addons.arabic_pack.present = true;
+        st.addons.arabic_pack.version = 2;
+        st.addons.arabic_pack.label_count = 123_456;
+        let (ok_en, ok_warn_en) = arabic_vice_pack_badge(&st.addons, false);
+        let (ok_ar, ok_warn_ar) = arabic_vice_pack_badge(&st.addons, true);
+        assert!(!ok_warn_en);
+        assert!(!ok_warn_ar);
+        assert!(ok_en.contains("AVPK v2"));
+        assert!(ok_ar.contains("AVPK v2"));
+
+        // When ArabicVice is not installed at all, neutral "Not Installed" badge without warning.
+        st.addons.arabic_vice_installed = false;
+        st.addons.arabic_pack.present = false;
+        let (ni_en, ni_warn) = arabic_vice_pack_badge(&st.addons, false);
+        assert!(!ni_warn);
+        assert_eq!(ni_en, "Not Installed");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

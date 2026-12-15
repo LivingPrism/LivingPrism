@@ -32,6 +32,7 @@ pub mod crashguard;
 pub mod firstperson;
 pub mod fov;
 mod host;
+pub mod joinwake;
 pub mod mousehook;
 pub mod screenfx;
 pub mod modules;

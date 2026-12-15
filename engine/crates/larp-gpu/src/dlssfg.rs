@@ -98,6 +98,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
+use crate::reflex::Presentation;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -371,6 +372,12 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+/// Whether larp's own frame-generation pacer (`dlssfg` — FSR-FG, direct NGX
+/// DLSS-FG, or MVFG) is currently generating frames.
+pub(crate) fn active() -> bool {
+    generated_each() != 0
 }
 
 /// The generator that generates now.
@@ -938,30 +945,71 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some((depth_copy, _)), Some((vectors_copy, _))) =
+        (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
+    else {
+        discard_recording(title_list);
         return;
     };
-    let Some(copies) = input_copies(&depth, &vectors) else { return };
+    let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
+    let Some(copies) = input_copies(depth, vectors) else {
+        discard_recording(title_list);
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    const DEPTH_READ: u32 = 0x20;
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    let keep_srv = crate::barriers::keep_srv_layout();
+    let (Some((mut to_copy, mut back_from_copy, depth_is_dsr)), Some((v_to, v_back, vectors_is_dsr))) = (
+        crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
+        crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
+    ) else {
+        // Under `LARP_KEEP_SRV_LAYOUT`, skip the input copy when this list
+        // did not establish the layout of depth/vectors rather than guessing.
+        discard_recording(title_list);
+        return;
+    };
+    to_copy.extend(v_to);
+    back_from_copy.extend(v_back);
+    // When `LARP_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
+    // are bracketed into `LAYOUT_COPY_SOURCE` below; report the matching read state
+    // (`DEPTH_READ` or `NON_PIXEL_SHADER_RESOURCE`) to `uses` so diagnostics
+    // match the actual layout. When disabled, reports `COPY_SOURCE` unchanged.
+    list.uses(
+        d.depth,
+        &depth_copy,
+        if keep_srv && depth_copy.rest().is_none() {
+            if depth_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
+        } else {
+            COPY_SOURCE
+        },
+    );
+    list.uses(
+        d.vectors,
+        &vectors_copy,
+        if keep_srv && vectors_copy.rest().is_none() {
+            if vectors_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
+        } else {
+            COPY_SOURCE
+        },
+    );
     crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    // SAFETY: an open host list; title textures are bracketed into a copy-source
+    // layout when needed; our two copies rest in `INPUT_REST`.
     list.mark_gpu_work();
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, &depth);
-        list.list.CopyResource(&copies.vectors, &vectors);
+        list.list.CopyResource(&copies.depth, depth);
+        list.list.CopyResource(&copies.vectors, vectors);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &back_from_copy);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -993,7 +1041,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
-fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+/// Remove only the dispatch recorded on this list.
+pub(super) fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
     let index = pending.iter().position(|(key, _)| *key == list)?;
     Some(pending.remove(index).1)
 }
@@ -1452,22 +1501,41 @@ struct Presenting {
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
-/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
-/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
-/// single graphics queue, and off on native Windows).
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x/3x/4x+ FG
+/// (`LARP_FG_MIDFRAME`, [`midframe_asked`]; ported from `Voidopcode/Vilocity`
+/// PR #48 `6192c7fc` + `74a08633`, GPL-3.0-or-later).
 fn midframe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::host::on_wine(),
-    })
+    *ON.get_or_init(|| midframe_asked(std::env::var("LARP_FG_MIDFRAME").ok().as_deref()))
+}
+
+/// `LARP_FG_MIDFRAME`'s value `asked`: ON by default on native Windows and Wine
+/// unless explicitly set to `0`. Our lists run on the title's graphics queue on
+/// Windows too, so when GPU-bound a timer-queued picture lands behind Frame
+/// N+1's work, pairing frames unevenly; midpoint injection spaces all waiting
+/// pictures evenly across Frame N+1's command lists.
+fn midframe_asked(asked: Option<&str>) -> bool {
+    asked.map(str::trim) != Some("0")
+}
+
+#[cfg(test)]
+#[test]
+fn midframe_pacing_is_on_unless_asked_off() {
+    assert!(midframe_asked(None));
+    assert!(midframe_asked(Some("1")));
+    assert!(midframe_asked(Some("")));
+    assert!(!midframe_asked(Some("0")));
+    assert!(!midframe_asked(Some(" 0 ")));
 }
 
 struct Midframe {
     prev_lists: f64,
     split_frac: f64,
+    /// Generated pictures to each of the title's in the frame armed last.
+    each: u32,
+    /// Subsequent injection thresholds after the currently armed one (`targets`
+    /// for waiting pictures `j = 2..=each` at 3x/4x+).
+    targets: VecDeque<usize>,
     /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
     observe: VecDeque<(u64, bool, bool)>,
     last_gpu_gen: Option<Instant>,
@@ -1480,6 +1548,8 @@ impl Midframe {
         Self {
             prev_lists: 0.0,
             split_frac: 0.50,
+            each: 1,
+            targets: VecDeque::new(),
             observe: VecDeque::new(),
             last_gpu_gen: None,
             last_gpu_kept: None,
@@ -1488,7 +1558,9 @@ impl Midframe {
     }
 
     /// Updates smoothed command-list count from the completed frame and returns
-    /// the next frame's injection threshold (0 when midframe pacing should not arm).
+    /// the next frame's first injection threshold (0 when midframe pacing should
+    /// not arm); remaining thresholds for 3x/4x+ wait in `targets`
+    /// ([`midframe_targets`]).
     fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
         if prev > 0 {
             self.prev_lists = if self.prev_lists == 0.0 {
@@ -1497,11 +1569,9 @@ impl Midframe {
                 self.prev_lists * 0.85 + prev as f64 * 0.15
             };
         }
-        if each == 1 && self.prev_lists >= 4.0 {
-            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
-        } else {
-            0
-        }
+        self.each = each;
+        self.targets = midframe_targets(self.prev_lists, each, self.split_frac).into();
+        self.targets.pop_front().unwrap_or(0)
     }
 
     fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
@@ -1512,8 +1582,12 @@ impl Midframe {
     }
 
     /// Records one completed GPU present timestamp and nudges `split_frac` so
-    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split.
+    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split (2x
+    /// only: from 3x+ pictures inject at even `j/(each+1)` shares of the lists).
     fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if self.each != 1 {
+            return;
+        }
         if is_gen {
             if let Some(t_kept) = self.last_gpu_kept {
                 let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
@@ -1553,6 +1627,56 @@ impl Midframe {
             self.record_gpu_completion(now, is_gen, injected);
         }
     }
+}
+
+/// Command-list thresholds of the next frame submitted (of `lists` seen) at
+/// which each waiting picture after `Generated(0)` is injected: with `each`
+/// generated pictures per title frame, picture `j` (`1..=each`) injects at
+/// `j / (each + 1)` of `lists` (`1/3, 2/3` at 3x; `1/4, 2/4, 3/4` at 4x); at 2x
+/// (`each == 1`) uses the GPU-fed-back `split`. Returns empty below 2 lists per
+/// shown picture (`Voidopcode/Vilocity@74a08633`, GPL-3.0-or-later).
+fn midframe_targets(lists: f64, each: u32, split: f64) -> Vec<usize> {
+    if each == 0 || lists < 2.0 * f64::from(each + 1) {
+        return Vec::new();
+    }
+    (1..=each)
+        .map(|j| {
+            let share = if each == 1 { split } else { f64::from(j) / f64::from(each + 1) };
+            (lists * share).round().clamp(1.0, lists) as usize
+        })
+        .collect()
+}
+
+/// Staggered safety fallback deadlines for the `n` waiting pictures when
+/// midpoint pacing is armed (`safety + step * j`).
+fn midframe_fallbacks(safety: Instant, step: Duration, n: usize) -> Vec<Instant> {
+    (0..n).map(|j| safety + step * j as u32).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn the_pictures_go_in_at_even_shares_of_the_next_frames_lists() {
+    // 2x: fed-back share; 3x: thirds; 4x: quarters; 5x: fifths.
+    assert_eq!(midframe_targets(10.0, 1, 0.5), vec![5]);
+    assert_eq!(midframe_targets(10.0, 1, 0.3), vec![3]);
+    assert_eq!(midframe_targets(4.0, 1, 0.1), vec![1]);
+    assert_eq!(midframe_targets(9.0, 2, 0.5), vec![3, 6]);
+    assert_eq!(midframe_targets(10.0, 3, 0.5), vec![3, 5, 8]);
+    assert_eq!(midframe_targets(25.0, 4, 0.5), vec![5, 10, 15, 20]);
+    assert_eq!(midframe_targets(10.0, 4, 0.5), vec![2, 4, 6, 8]);
+    // Under two lists per picture (and off): none.
+    assert_eq!(midframe_targets(3.0, 1, 0.5), Vec::<usize>::new());
+    assert_eq!(midframe_targets(7.0, 3, 0.5), Vec::<usize>::new());
+    assert_eq!(midframe_targets(50.0, 0, 0.5), Vec::<usize>::new());
+}
+
+#[cfg(test)]
+#[test]
+fn the_pictures_that_wait_fall_back_a_step_apart() {
+    let at = Instant::now();
+    let step = Duration::from_millis(7);
+    assert_eq!(midframe_fallbacks(at, step, 1), vec![at]);
+    assert_eq!(midframe_fallbacks(at, step, 3), vec![at, at + step, at + step * 2]);
 }
 
 impl Drop for Presenting {
@@ -1595,14 +1719,20 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.anchor = None;
         let before = p.sent;
-        let sc = p.submit_show(host, shown);
+        let sc = p.submit_show(host, shown, None);
         if p.sent > before {
-            p.mid.push_observe(p.sent, false, true);
+            p.mid.push_observe(p.sent, matches!(shown, Shown::Generated(_)), true);
+        }
+        // Arm the next waiting picture's share threshold (3x/4x+ MFG).
+        if !p.waiting.is_empty()
+            && let Some(next) = p.mid.targets.pop_front()
+        {
+            MIDFRAME_TARGET.store(next, Release);
         }
         drop(presenting);
         WAITING.notify_one();
         if let Some(sc) = sc {
-            finish_present(host, &sc, &present_turn);
+            finish_present(host, &sc, &present_turn, None);
         }
     }
 }
@@ -1666,21 +1796,22 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run. The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
-    fn run(
+    /// Only a complete display list returns the current Reflex frame from `record`.
+    fn run<'a, 'frame: 'a>(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<&'a mut Presentation<'frame>>,
     ) -> bool {
         self.run_touching(host, name, &[], record)
     }
 
-    fn run_touching(
+    fn run_touching<'a, 'frame: 'a>(
         &mut self,
         host: &Host,
         name: &'static str,
         textures: &[usize],
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<&'a mut Presentation<'frame>>,
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
@@ -1725,10 +1856,10 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
+                let reflex = record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own_touching(&own.list, &self.fence, self.sent + 1, textures)
+                host.run_own_touching(&own.list, &self.fence, self.sent + 1, textures, reflex)
             })()
         };
         match ran {
@@ -1755,7 +1886,12 @@ impl Presenting {
     /// to present outside [`PRESENTING`] via [`finish_present`]. Caller MUST hold
     /// `host.lock_present_turn()` across `submit_show` + `finish_present` so no
     /// concurrent `Present` or `ResizeBuffers` can race back-buffer selection.
-    fn submit_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
+    fn submit_show(
+        &mut self,
+        host: &Host,
+        shown: Shown,
+        mut reflex: Option<&mut Presentation<'_>>,
+    ) -> Option<IDXGISwapChain3> {
         let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1776,6 +1912,7 @@ impl Presenting {
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let mut loading_retire = crate::loading_screen::RetiredResources::default();
+        let display = reflex.as_deref_mut();
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1813,6 +1950,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            display
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -1830,6 +1968,7 @@ impl Presenting {
     /// (presented by caller outside [`PRESENTING`] via [`finish_present`]).
     fn catch_up(&mut self, host: &Host) -> Option<IDXGISwapChain3> {
         MIDFRAME_TARGET.store(0, Release);
+        self.mid.targets.clear();
         self.anchor = None;
         self.epoch = self.epoch.wrapping_add(1);
         let waiting = std::mem::take(&mut self.waiting);
@@ -1841,7 +1980,11 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    to_present = self.submit_show(host, Shown::Kept);
+                    let before = self.sent;
+                    to_present = self.submit_show(host, Shown::Kept, None);
+                    if midframe_on() && self.sent > before {
+                        self.mid.push_observe(self.sent, false, false);
+                    }
                 }
             }
         }
@@ -1995,8 +2138,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    map.set_u32(c"CreationNodeMask", 1);
-    map.set_u32(c"VisibilityNodeMask", 1);
+    map.set_creation_keys();
     map.set_u32(c"Width", picture.0);
     map.set_u32(c"Height", picture.1);
     map.set_u32(c"DLSSG.BackbufferFormat", picture.2 as u32);
@@ -2370,9 +2512,10 @@ fn finish_present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     present_turn: &std::sync::MutexGuard<'_, ()>,
+    reflex: Option<&mut Presentation<'_>>,
 ) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-    crate::host::presented(host.present_swap_chain_with_turn(swap_chain, present_turn));
+    crate::host::presented(host.present_swap_chain_with_turn(swap_chain, present_turn, reflex));
     PRESENTED.fetch_add(1, Relaxed);
 }
 
@@ -2447,6 +2590,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    reflex: &mut Presentation<'_>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -2469,7 +2613,7 @@ pub(crate) fn present(
     if let Some((mut old, sc)) = stopped {
         drop(presenting);
         if let Some(sc) = sc {
-            finish_present(host, &sc, &present_turn);
+            finish_present(host, &sc, &present_turn, None);
         }
         old.wait();
         old.land();
@@ -2491,7 +2635,7 @@ pub(crate) fn present(
     };
     if let Some(sc) = catch_up_sc {
         drop(presenting);
-        finish_present(host, &sc, &present_turn);
+        finish_present(host, &sc, &present_turn, None);
         presenting = held(&PRESENTING);
         if crate::dlss::is_shutting_down() {
             return false;
@@ -2743,6 +2887,7 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        None
     });
     // What the list names, until it has run (including `shown` and `over`, so
     // concurrent release under `late()` cannot free them while FG's copy is in flight).
@@ -2779,10 +2924,10 @@ pub(crate) fn present(
         // recording a spurious error or scheduling more generated frames.
         p.anew = true;
         p.earlier = None;
-        let sc = p.submit_show(host, Shown::Kept);
+        let sc = p.submit_show(host, Shown::Kept, Some(&mut *reflex));
         drop(presenting);
         if let Some(sc) = sc {
-            finish_present(host, &sc, &present_turn);
+            finish_present(host, &sc, &present_turn, Some(reflex));
         }
         return true;
     }
@@ -2814,10 +2959,10 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        let sc = p.submit_show(host, Shown::Kept);
+        let sc = p.submit_show(host, Shown::Kept, Some(&mut *reflex));
         drop(presenting);
         if let Some(sc) = sc {
-            finish_present(host, &sc, &present_turn);
+            finish_present(host, &sc, &present_turn, Some(reflex));
         }
         return true;
     }
@@ -2830,7 +2975,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
-    let first_sc = p.submit_show(host, Shown::Generated(0));
+    let first_sc = p.submit_show(host, Shown::Generated(0), Some(&mut *reflex));
     if midframe_on() {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
@@ -2851,7 +2996,7 @@ pub(crate) fn present(
     drop(presenting);
     WAITING.notify_one();
     if let Some(sc) = first_sc {
-        finish_present(host, &sc, &present_turn);
+        finish_present(host, &sc, &present_turn, Some(reflex));
     }
     true
 }
@@ -2871,6 +3016,7 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     p.epoch = p.epoch.wrapping_add(1);
+    p.mid.targets.clear();
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2890,6 +3036,7 @@ pub(crate) fn before_frame_reset() {
         let mut presenting = held(&PRESENTING);
         if let Some(p) = presenting.as_mut() {
             p.epoch = p.epoch.wrapping_add(1);
+            p.mid.targets.clear();
             p.mid.observe.clear();
             DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
             p.waiting.clear();
@@ -3027,8 +3174,9 @@ fn pacer() {
                         // bound the fallback timer to `Gen_completed + step` so a CPU
                         // hitch before the 50% mark never leaves the GPU sitting idle.
                         let safety = midframe_safety_deadline(since, took, step);
-                        for (at, _) in p.waiting.iter_mut() {
-                            *at = safety;
+                        let fallbacks = midframe_fallbacks(safety, step, p.waiting.len());
+                        for ((at, _), fallback) in p.waiting.iter_mut().zip(fallbacks) {
+                            *at = fallback;
                         }
                     }
                 } else {
@@ -3080,11 +3228,13 @@ fn pacer() {
                             if p.epoch == epoch {
                                 let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                                 let before = p.sent;
-                                let sc = p.submit_show(host, shown);
+                                let sc = p.submit_show(host, shown, None);
                                 if midframe_on() {
-                                    MIDFRAME_TARGET.store(0, Release);
+                                    // Shown by its timer: arm the next waiting picture's share (if any).
+                                    let next = if p.waiting.is_empty() { None } else { p.mid.targets.pop_front() };
+                                    MIDFRAME_TARGET.store(next.unwrap_or(0), Release);
                                     if p.sent > before {
-                                        p.mid.push_observe(p.sent, false, false);
+                                        p.mid.push_observe(p.sent, matches!(shown, Shown::Generated(_)), false);
                                     }
                                 }
                                 sc
@@ -3097,7 +3247,7 @@ fn pacer() {
                         };
                         drop(guard);
                         if let Some(sc) = sc {
-                            finish_present(host, &sc, &present_turn);
+                            finish_present(host, &sc, &present_turn, None);
                         }
                         drop(present_turn);
                         held(&PRESENTING)
@@ -3372,19 +3522,26 @@ fn streamline_projection_rejects_invalid_inputs() {
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let frame = streamline_frame(enabled);
+    take_streamline_frame(enabled, &SUBMITTED, &SL_EARLIER, streamline_frame)
+}
+
+/// Take this present's submission once, even if it cannot be tagged (`larpcity/larp#6869`).
+pub(super) fn take_streamline_frame<I, C, F>(
+    enabled: bool,
+    submitted: &Mutex<Option<I>>,
+    earlier: &Mutex<Option<C>>,
+    make_frame: impl FnOnce(I) -> Option<F>,
+) -> Option<F> {
+    let inputs = held(submitted).take();
+    let frame = inputs.filter(|_| enabled).and_then(make_frame);
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
-        *held(&SL_EARLIER) = None;
+        *held(earlier) = None;
     }
     frame
 }
 
-fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
-    if !enabled {
-        return None;
-    }
+fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
         if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
             return None;
@@ -3707,12 +3864,35 @@ mod midframe_tests {
     }
 
     #[test]
-    fn midframe_arms_only_for_2x_with_enough_lists() {
+    fn midframe_arms_with_enough_lists_and_keeps_the_later_shares() {
         let mut mid = Midframe::new();
         assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames should not arm midframe");
-        assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+        assert!(mid.targets.is_empty(), "2x has one picture to put in");
+        // 3x on 30 lists a frame: second generated picture at 1/3, title's at 2/3.
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(30, 2), 10);
+        assert_eq!(mid.targets, [20]);
+        // 4x on 40 lists a frame: 1/4, 2/4, 3/4.
+        let mut mid4 = Midframe::new();
+        assert_eq!(mid4.arm_for_next_frame(40, 3), 10);
+        assert_eq!(mid4.targets, [20, 30]);
+    }
+
+    #[test]
+    fn from_3x_the_split_is_not_fed_back() {
+        let mut mid = Midframe::new();
+        mid.arm_for_next_frame(30, 2);
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        for _ in 0..10 {
+            t += Duration::from_millis(20);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(5);
+            mid.record_gpu_completion(t, true, true);
+        }
+        assert_eq!(mid.split_frac, 0.50);
     }
 
     #[test]

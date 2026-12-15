@@ -1100,12 +1100,29 @@ impl Shader {
             group < 32 || group % 32 != 0
         });
         self.m.set_partial_wave32_group(partial_w32);
-        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            if super::w32_barrier_opt_for(self.wave_size) {
-                passes |= super::bitcode::opt::W34_BARRIERS;
+        let opt_bits = super::shader_opt();
+        let mut passes = opt_bits & super::bitcode::opt::MODULE;
+        // Restrict `LARP_SKIP_GATES` (`WaveActiveAnyTrue` select-cone gating) to
+        // pure compute shaders only: pixel shaders need intact quad helper lanes,
+        // and vertex/geometry/mesh shaders that had zero wave ops must not gain
+        // divergent wave-vote branches or `WAVE_OPS` flags on geometry/skinning stages.
+        let is_compute = !self.pixel
+            && self.threads.is_some()
+            && self.mesh.is_none()
+            && self.geometry.is_none();
+        let run_gates = (opt_bits & super::bitcode::opt::GATES != 0)
+            && super::skip_gates_enabled()
+            && is_compute;
+        if passes != 0 || run_gates {
+            if passes != 0 {
+                if super::w32_barrier_opt_for(self.wave_size) {
+                    passes |= super::bitcode::opt::W34_BARRIERS;
+                }
+                self.m.optimise(passes);
             }
-            self.m.optimise(passes);
+            if run_gates {
+                self.m.gate();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -2006,6 +2023,60 @@ mod tests {
             build(true, false, true, "", true, false),
             vec![false],
             "RDNA 4 without LARP_HEAP_NONUNIFORM promotion must keep folding uniform nonUniform handles"
+        );
+    }
+
+    #[test]
+    fn skip_gates_runs_on_compute_only_and_leaves_vertex_shaders_untouched() {
+        use crate::emit::bitcode::{Cast, pred};
+        let build_vs = |enable_gates: bool| -> Vec<u8> {
+            let prev = super::super::TEST_SKIP_GATES.replace(Some(enable_gates));
+            let mut s = Shader::new(false);
+            s.outputs = vec![crate::emit::container::SigElement {
+                name: "SV_Position".to_owned(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            }];
+            let b = s.entry;
+            let srv = s.root_srv_handle(0);
+            let k0 = s.m.i32(0);
+            let k4 = s.m.i32(4);
+            let k8 = s.m.i32(8);
+            let r0 = s.raw_buffer_load_i32(b, srv, k0, 1, 4, true);
+            let w0 = s.m.extract(b, r0, 0);
+            let cond = s.m.cmp(b, pred::IULT, w0, k8);
+            let r1 = s.raw_buffer_load_i32(b, srv, k4, 1, 4, true);
+            let start_i = s.m.extract(b, r1, 0);
+            let start = s.m.cast(b, Cast::Bitcast, start_i, s.t.f32);
+            let half = s.m.f32(0.5f32.to_bits());
+            let mut val = start;
+            for _ in 0..20 {
+                val = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[val, half, start]);
+            }
+            let zero_f = s.m.f32(0);
+            let chosen = s.m.select(b, cond, val, zero_f);
+            let voidt = s.t.void;
+            for col in 0..4u8 {
+                let c = s.m.i8(col);
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[k0, k0, c, chosen]);
+            }
+            s.m.terminate(b, Term::Ret);
+            let dxil = s.finish();
+            super::super::TEST_SKIP_GATES.set(prev);
+            dxil
+        };
+        let vs_on = build_vs(true);
+        let vs_off = build_vs(false);
+        assert_eq!(
+            vs_on, vs_off,
+            "vertex shader must stay bit-exact untouched when LARP_SKIP_GATES is ON"
         );
     }
 }

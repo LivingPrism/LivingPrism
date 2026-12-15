@@ -738,9 +738,38 @@ impl Stage {
     }
 }
 
+/// Parses `LARP_MESH_DEPTH_ONLY` (default ON; `0`/`off`/`false`/`no` disables).
+fn parse_mesh_depth_only_enabled(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn mesh_depth_only_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mesh_depth_only_enabled(std::env::var("LARP_MESH_DEPTH_ONLY").ok().as_deref());
+        if !on {
+            tracing::info!("pipelines: MeshDepthOnly depth-only mesh variant disabled (LARP_MESH_DEPTH_ONLY=0)");
+        }
+        on
+    })
+}
+
+#[inline]
+fn should_use_mesh_depth_only_with(
+    enabled: bool,
+    has_mesh: bool,
+    has_pixel: bool,
+    has_quad_stage: bool,
+    mesh_replaced: bool,
+) -> bool {
+    enabled && has_mesh && !has_pixel && !has_quad_stage && !mesh_replaced
+}
+
 /// Whether a graphics pipeline should select [`larp_shader::emit::TranslateVariant::MeshDepthOnly`]
-/// for its mesh stage: strictly requires a mesh shader, no pixel shader, no synthetic
-/// quad-mask pixel stage, and an unreplaced mesh translation.
+/// for its mesh stage: requires `LARP_MESH_DEPTH_ONLY` enabled (default ON), a mesh shader,
+/// no pixel shader, no synthetic quad-mask pixel stage, and an unreplaced mesh translation.
 #[inline]
 fn should_use_mesh_depth_only(
     has_mesh: bool,
@@ -748,7 +777,13 @@ fn should_use_mesh_depth_only(
     has_quad_stage: bool,
     mesh_replaced: bool,
 ) -> bool {
-    has_mesh && !has_pixel && !has_quad_stage && !mesh_replaced
+    should_use_mesh_depth_only_with(
+        mesh_depth_only_enabled(),
+        has_mesh,
+        has_pixel,
+        has_quad_stage,
+        mesh_replaced,
+    )
 }
 
 pub(crate) struct HostPipeline {
@@ -2277,6 +2312,15 @@ mod quad_mask_tests {
 
     #[test]
     fn mesh_depth_only_gate_requires_unreplaced_mesh_without_pixel_or_quad_stage() {
+        assert!(parse_mesh_depth_only_enabled(None));
+        assert!(parse_mesh_depth_only_enabled(Some("")));
+        assert!(parse_mesh_depth_only_enabled(Some("1")));
+        assert!(parse_mesh_depth_only_enabled(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "FALSE", "no", "No"] {
+            assert!(!parse_mesh_depth_only_enabled(Some(off)), "{off:?}");
+        }
+        assert!(should_use_mesh_depth_only_with(true, true, false, false, false));
+        assert!(!should_use_mesh_depth_only_with(false, true, false, false, false), "env toggle disabled");
         assert!(should_use_mesh_depth_only(true, false, false, false));
         assert!(!should_use_mesh_depth_only(false, false, false, false), "non-mesh stage");
         assert!(!should_use_mesh_depth_only(true, true, false, false), "pipeline has pixel stage");

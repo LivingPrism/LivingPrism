@@ -1480,11 +1480,96 @@ fn apply_live_to_row(
     }
 }
 
+/// Whether turning `frame_generation` off (`Default` = `0` or `Off` = `1`)
+/// should also sync `antilag2` off (`On` = `2` -> `Off` = `1`) so disabling
+/// Frame Generation live in the Pause Menu never silently activates AMD
+/// Anti-Lag 2 on non-FG gameplay (respecting `LARP_ANTILAG2` env locks).
+fn should_sync_antilag2_off(
+    setting_key: &str,
+    new_fg_index: usize,
+    antilag_state: larp_hle::settings::NativeAaaOptionState,
+) -> bool {
+    setting_key == "frame_generation"
+        && new_fg_index <= 1
+        && !antilag_state.locked
+        && antilag_state.index == 2
+}
+
+/// Refreshes a live sibling `CustomStepperRow` matching `target_key` inside the
+/// active `CSettingsScreen` (skipping `exclude_row` to prevent aliasing) so
+/// coupled live setting syncs reflect immediately in Rockstar's Scaleform UI.
+unsafe fn sync_sibling_row_in_screen(
+    screen: *mut c_void,
+    exclude_row: *const CustomStepperRow,
+    target_key: &str,
+    live: larp_hle::settings::NativeAaaOptionState,
+) {
+    if screen.is_null() {
+        return;
+    }
+    let Some(&spec) = SPEC.get() else {
+        return;
+    };
+    let Some(vtables) = ROW_VTABLES.get() else {
+        return;
+    };
+    let expected_vt0 = &raw const vtables.vt0;
+    // SAFETY: `screen + 0x1224` (`m_sections.len`) and `screen + 0x1228` (`m_sections.ptr`)
+    // are live between `OnEnter` and `Shutdown` on the UI thread.
+    unsafe {
+        let sec_len = *((screen as usize + spec.screen_sections_len_at) as *const u32) as usize;
+        let sec_ptr = *((screen as usize + spec.screen_sections_ptr_at) as *const *const RawSection);
+        if sec_ptr.is_null() || sec_len > 64 {
+            return;
+        }
+        for s in 0..sec_len {
+            let sec = &*sec_ptr.add(s);
+            if sec.rows.is_null() {
+                continue;
+            }
+            let row_count = (sec.len as usize).min(256);
+            for r in 0..row_count {
+                let row_ptr = *sec.rows.add(r);
+                if row_ptr.cast::<CustomStepperRow>() as *const CustomStepperRow == exclude_row {
+                    continue;
+                }
+                if is_our_custom_row(row_ptr, expected_vt0) {
+                    let sibling = &mut *row_ptr.cast::<CustomStepperRow>();
+                    if sibling.setting_key == target_key {
+                        apply_live_to_row(sibling, live);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sync_antilag2_after_fg_change(
+    row_ptr: *const CustomStepperRow,
+    setting_key: &str,
+    new_index: usize,
+    screen: usize,
+) {
+    if let Some(al_state) = larp_hle::settings::get_aaa_option_state("antilag2")
+        && should_sync_antilag2_off(setting_key, new_index, al_state)
+        && let Some(al_live) = larp_hle::settings::set_aaa_option_by_index("antilag2", 1)
+        && screen != 0
+    {
+        // SAFETY: `ACTIVE_SETTINGS_SCREEN` is live between `OnEnter` and `Shutdown` on the UI thread.
+        unsafe { sync_sibling_row_in_screen(screen as *mut c_void, row_ptr, "antilag2", al_live) };
+    }
+}
+
 fn reset_custom_row(row: &mut CustomStepperRow) {
     let Some(live) = larp_hle::settings::set_aaa_option_by_index(row.setting_key, 0) else {
         return;
     };
     apply_live_to_row(row, live);
+    let row_ptr: *const CustomStepperRow = row;
+    let key = row.setting_key;
+    let screen = ACTIVE_SETTINGS_SCREEN.load(Ordering::Acquire);
+    sync_antilag2_after_fg_change(row_ptr, key, live.index, screen);
 }
 
 extern "system" fn custom_stepper_on_change(
@@ -1509,6 +1594,9 @@ extern "system" fn custom_stepper_on_change(
     };
     apply_live_to_row(row, live);
     let screen = ACTIVE_SETTINGS_SCREEN.load(Ordering::Acquire);
+    let row_ptr: *const CustomStepperRow = row;
+    let key = row.setting_key;
+    sync_antilag2_after_fg_change(row_ptr, key, live.index, screen);
     if screen != 0 {
         // SAFETY: `ACTIVE_SETTINGS_SCREEN` is live between `OnEnter` and `Shutdown` on the UI thread.
         unsafe { refresh_has_modified(screen as *mut c_void) };
@@ -3098,5 +3186,28 @@ mod tests {
             },
             None
         );
+    }
+
+    #[test]
+    fn turning_frame_generation_off_syncs_unlocked_antilag2_off() {
+        let state = |index, locked| larp_hle::settings::NativeAaaOptionState {
+            index,
+            count: 3,
+            locked,
+            modified: index != 0,
+        };
+        // Turning frame_generation to Off (1) or Default (0) disables unlocked antilag2 = On (2).
+        assert!(should_sync_antilag2_off("frame_generation", 1, state(2, false)));
+        assert!(should_sync_antilag2_off("frame_generation", 0, state(2, false)));
+        // Env-locked antilag2 is respected and never overwritten.
+        assert!(!should_sync_antilag2_off("frame_generation", 1, state(2, true)));
+        // Already Default (0) or Off (1) needs no change.
+        assert!(!should_sync_antilag2_off("frame_generation", 1, state(0, false)));
+        assert!(!should_sync_antilag2_off("frame_generation", 1, state(1, false)));
+        // Enabling FG (2x..6x) or editing unrelated keys never touches antilag2.
+        assert!(!should_sync_antilag2_off("frame_generation", 2, state(2, false)));
+        assert!(!should_sync_antilag2_off("frame_generation", 3, state(2, false)));
+        assert!(!should_sync_antilag2_off("antilag2", 1, state(2, false)));
+        assert!(!should_sync_antilag2_off("upscaler", 1, state(2, false)));
     }
 }

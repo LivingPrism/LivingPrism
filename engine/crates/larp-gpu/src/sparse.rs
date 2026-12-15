@@ -133,16 +133,17 @@ const DEFER_FRAMES: u64 = 4;
 enum Defer {
     /// `0`/`off`/`false`/`no`: legacy immediate unmap after `IDLE_US` / on drop.
     Off,
-    /// `1`/`on` (default: 4 frames) or `N >= 2` (clamped `1..=600` frames): wait
-    /// until every submission started at release finishes plus `frames` frames,
-    /// reclaiming idle RT sparse VRAM without live-frame TDR risk.
+    /// `1`/`on` (4 frames) or `N >= 2` (clamped `1..=600` frames): wait until
+    /// every submission started at release finishes plus `frames` frames before
+    /// reclaiming idle RT sparse chunks.
     After { frames: u64 },
-    /// `never`/`jamais`: never unmap idle chunks of a live RT buffer;
-    /// ended RT buffers still wait for submission completion + [`DEFER_FRAMES`].
+    /// `never`/`jamais` (default): never unmap idle chunks of a live RT buffer;
+    /// ended RT buffers still wait for `submitahead` drain + submission
+    /// completion + [`DEFER_FRAMES`].
     Never,
 }
 
-const DEFER_DEFAULT: Defer = Defer::After { frames: DEFER_FRAMES };
+const DEFER_DEFAULT: Defer = Defer::Never;
 
 fn parse_defer(raw: Option<&str>) -> Defer {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -191,6 +192,56 @@ impl Defer {
     }
 }
 
+/// Two-phase release timestamp that stays race-free under `LARP_SUBMIT_AHEAD`:
+/// if work items pushed before the drop have not yet run `Host::submit` on
+/// `larp-submit-ahead`, `host::started()` has not yet incremented past them.
+/// Wait until `submitahead::done() >= ahead` first, then promote to `Submitted`
+/// with the current `host::started()` so every prior queued submission is covered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseStamp {
+    WaitingAhead { ahead: u64, frame: u64 },
+    Submitted { started: u64, frame: u64 },
+}
+
+impl ReleaseStamp {
+    #[inline]
+    fn capture() -> Self {
+        let ahead = crate::submitahead::pushed();
+        let frame = crate::frame::current();
+        if crate::submitahead::done() < ahead {
+            Self::WaitingAhead { ahead, frame }
+        } else {
+            Self::Submitted { started: crate::host::started(), frame }
+        }
+    }
+
+    #[inline]
+    fn poll_ready(
+        &mut self,
+        defer: Defer,
+        ahead_done: u64,
+        started_now: u64,
+        finished: u64,
+        frame: u64,
+    ) -> bool {
+        if defer == Defer::Off {
+            return true;
+        }
+        match *self {
+            Self::WaitingAhead { ahead, frame: rel_frame } => {
+                if ahead_done < ahead {
+                    return false;
+                }
+                *self = Self::Submitted { started: started_now, frame: rel_frame };
+                defer.ready((started_now, rel_frame), finished, frame)
+            }
+            Self::Submitted { started, frame: rel_frame } => {
+                defer.ready((started, rel_frame), finished, frame)
+            }
+        }
+    }
+}
+
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
 /// it: the owner and every [`Span`] of it.
 pub(crate) struct Sparse {
@@ -222,7 +273,7 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
-    released: Option<(u64, u64)>,
+    released: Option<ReleaseStamp>,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
@@ -234,7 +285,7 @@ struct Entry {
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
-    dead_at: Option<(u64, u64)>,
+    dead_at: Option<ReleaseStamp>,
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
@@ -586,7 +637,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
-                entry.dead_at = Some((crate::host::started(), crate::frame::current()));
+                entry.dead_at = Some(ReleaseStamp::capture());
                 r.dead.push(self.id);
                 PENDING.store(true, Ordering::Release);
                 None
@@ -621,8 +672,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let now = crate::host::now_us();
     let defer = rt_defer_unmap();
     let rt_keep_live = entry.class.rt() && defer == Defer::Never;
-    let release_stamp = (entry.class.rt() && defer != Defer::Off)
-        .then(|| (crate::host::started(), crate::frame::current()));
+    let release_stamp = (entry.class.rt() && defer != Defer::Off).then(ReleaseStamp::capture);
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -673,6 +723,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let defer = rt_defer_unmap();
+    let ahead_done = crate::submitahead::done();
+    let started_now = crate::host::started();
     let finished = crate::host::finished();
     let frame = crate::frame::current();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
@@ -709,15 +761,19 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            let Some(k_ref) = e.chunks.get(&c).filter(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) else {
+            let Some(k_ref) = e
+                .chunks
+                .get_mut(&c)
+                .filter(|k| k.mapped && k.users == 0 && k.idle_at == Some(at))
+            else {
                 continue;
             };
             if e.class.rt() {
                 if defer == Defer::Never {
                     continue;
                 }
-                if let Some(released) = k_ref.released
-                    && !defer.ready(released, finished, frame)
+                if let Some(released) = k_ref.released.as_mut()
+                    && !released.poll_ready(defer, ahead_done, started_now, finished, frame)
                 {
                     deferred_idle.push((at, id, c));
                     continue;
@@ -738,8 +794,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         let mut keep_dead = Vec::new();
         for id in std::mem::take(dead) {
-            let ready = buffers.get(&id).is_none_or(|e| {
-                !e.class.rt() || e.dead_at.is_none_or(|at| defer.ready(at, finished, frame))
+            let ready = buffers.get_mut(&id).is_none_or(|e| {
+                !e.class.rt()
+                    || e.dead_at
+                        .as_mut()
+                        .is_none_or(|at| at.poll_ready(defer, ahead_done, started_now, finished, frame))
             });
             if !ready {
                 keep_dead.push(id);
@@ -1006,13 +1065,13 @@ mod span_tests {
 
     #[test]
     fn rt_defer_unmap_parses_defaults_and_overrides() {
-        use super::{Class, DEFER_DEFAULT, DEFER_FRAMES, Defer, parse_defer};
-        assert_eq!(DEFER_DEFAULT, Defer::After { frames: DEFER_FRAMES });
-        assert_eq!(parse_defer(None), Defer::After { frames: DEFER_FRAMES });
-        assert_eq!(parse_defer(Some("")), Defer::After { frames: DEFER_FRAMES });
+        use super::{Class, DEFER_DEFAULT, DEFER_FRAMES, Defer, ReleaseStamp, parse_defer};
+        assert_eq!(DEFER_DEFAULT, Defer::Never);
+        assert_eq!(parse_defer(None), Defer::Never);
+        assert_eq!(parse_defer(Some("")), Defer::Never);
         assert_eq!(parse_defer(Some("never")), Defer::Never);
         assert_eq!(parse_defer(Some(" JAMAIS ")), Defer::Never);
-        assert_eq!(parse_defer(Some("bogus")), Defer::After { frames: DEFER_FRAMES });
+        assert_eq!(parse_defer(Some("bogus")), Defer::Never);
         assert_eq!(parse_defer(Some("0")), Defer::Off);
         assert_eq!(parse_defer(Some("off")), Defer::Off);
         assert_eq!(parse_defer(Some("false")), Defer::Off);
@@ -1033,5 +1092,16 @@ mod span_tests {
         assert!(Defer::Never.ready((10, 100), 10, 100 + DEFER_FRAMES));
         assert!(Defer::Off.ready((10, 100), 0, 0));
         assert!(Class::Structures.rt() && Class::Positions.rt() && !Class::Geometry.rt());
+
+        // Two-phase submitahead guard: must stay blocked while ahead_done < ahead,
+        // then promote to Submitted(started_now) and wait until finished >= started_now.
+        let mut stamp = ReleaseStamp::WaitingAhead { ahead: 500, frame: 100 };
+        assert!(!stamp.poll_ready(Defer::Never, 499, 10, 10, 200));
+        assert_eq!(stamp, ReleaseStamp::WaitingAhead { ahead: 500, frame: 100 });
+        // Once ahead_done reaches 500, started_now=12 covers the queued submission;
+        // finished=10 is still behind 12 so it must NOT be ready yet.
+        assert!(!stamp.poll_ready(Defer::Never, 500, 12, 10, 200));
+        assert_eq!(stamp, ReleaseStamp::Submitted { started: 12, frame: 100 });
+        assert!(stamp.poll_ready(Defer::Never, 500, 14, 12, 100 + DEFER_FRAMES));
     }
 }

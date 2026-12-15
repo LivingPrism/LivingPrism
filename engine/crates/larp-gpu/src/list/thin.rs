@@ -492,11 +492,16 @@ impl ReadyQueue {
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
-// Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
-// draining a non-required background list yields every 4 chunks to balance
-// preemption responsiveness against per-chunk lock/requeue churn.
+// Ordinary hand-offs stay FIFO. With `LARP_THIN_YIELD_TO_DUE` (default ON,
+// matching `v1.0.0-beta.7`'s glass-smooth 1% lows; set `0`/`off` to disable),
+// a worker draining a non-required background list yields every 4 chunks
+// (`WORKER_QUANTUM = 4`) whenever a blocking submission has a `required` list
+// waiting in `READY`, balancing preemption responsiveness against per-chunk
+// lock/requeue churn.
 const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Count of background recordings yielded between chunks for a due submission.
+static YIELDED: AtomicU64 = AtomicU64::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
     !asked.map(str::trim).is_some_and(|v| {
@@ -512,6 +517,26 @@ fn early_priority() -> bool {
     *ENABLED.get_or_init(|| {
         default_on_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref())
     })
+}
+
+/// Whether a worker translating a background (non-required) recording yields
+/// every `WORKER_QUANTUM` chunks while a submitted (`required`) recording waits
+/// in `READY`: `LARP_THIN_YIELD_TO_DUE` (default ON; `0`/`off`/`false`/`no` opts out).
+fn yield_to_due() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        default_on_flag(std::env::var("LARP_THIN_YIELD_TO_DUE").ok().as_deref())
+    })
+}
+
+/// Resolves `LARP_THIN_DUE_LARGEST` (default ON; `0`/`off`/`false`/`no` opts out),
+/// falling back to the legacy `LARP_THIN_LARGEST_FIRST` flag when unset/empty.
+fn parse_due_largest(due_largest: Option<&str>, legacy_largest_first: Option<&str>) -> bool {
+    if let Some(raw) = due_largest.map(str::trim).filter(|v| !v.is_empty()) {
+        default_on_flag(Some(raw))
+    } else {
+        default_on_flag(legacy_largest_first)
+    }
 }
 
 struct Submission;
@@ -573,12 +598,14 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Normal` (default / `0` / `normal` / `off`): strictly `NORMAL` (0) at all
-///   times, preventing title-thread starvation hitches on `<= 12T` CPUs (#2486).
-/// - `Demand` (`demand` / `demand_above_normal` / `auto`): steady-state `NORMAL`
-///   with priority inheritance to `ABOVE_NORMAL` (+1) while translating a
-///   `required` recording for a blocked submission.
-/// - `AboveNormal` (`1` / `on` / `above` / `always`): permanently `ABOVE_NORMAL` (+1).
+/// - Default: `Normal` (0) across all CPU thread counts.
+/// - `Normal` (`0` / `normal` / `off` / `false` / `no`): strictly `NORMAL` (0)
+///   at all times.
+/// - `Demand` (`demand` / `demand_above_normal` / `auto`): opt-in steady-state
+///   `NORMAL` with priority inheritance to `ABOVE_NORMAL` (+1) while
+///   translating a `required` recording for a blocked submission.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): opt-in permanently
+///   `ABOVE_NORMAL` (+1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -587,11 +614,16 @@ enum PriorityMode {
 }
 
 impl PriorityMode {
-    fn parse(asked: Option<&str>) -> Self {
+    fn default_for(_logical_threads: usize) -> Self {
+        Self::Normal
+    }
+
+    fn parse(asked: Option<&str>, logical_threads: usize) -> Self {
         match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no" | "normal") => Self::Normal,
             Some("demand" | "demand_above_normal" | "auto") => Self::Demand,
             Some("1" | "on" | "true" | "above" | "above_normal" | "always") => Self::AboveNormal,
-            _ => Self::Normal,
+            _ => Self::default_for(logical_threads),
         }
     }
 
@@ -614,12 +646,15 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+        PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref(), logical)
+    })
 }
 
 #[cfg(test)]
-fn priority_for(asked: Option<&str>) -> i32 {
-    PriorityMode::parse(asked).peak_priority()
+fn priority_for(asked: Option<&str>, logical_threads: usize) -> i32 {
+    PriorityMode::parse(asked, logical_threads).peak_priority()
 }
 
 #[inline]
@@ -1109,6 +1144,18 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run_inner(self: &Arc<Self>, worker: bool, slot: Option<usize>) -> Option<Arc<Self>> {
+        self.run_inner_with(worker, slot, &READY, &SUBMITTING, yield_to_due(), largest_first())
+    }
+
+    fn run_inner_with(
+        self: &Arc<Self>,
+        worker: bool,
+        slot: Option<usize>,
+        ready_queue: &Mutex<ReadyQueue>,
+        submitting: &std::sync::atomic::AtomicUsize,
+        yield_due: bool,
+        by_size: bool,
+    ) -> Option<Arc<Self>> {
         let demand_prio = slot.is_some() && priority_mode() == PriorityMode::Demand;
         let active_epoch = slot.map(|s| (s, WORKER_SLOTS[s].begin_recording()));
         let _owner_guard = active_epoch.map(|(s, ep)| {
@@ -1123,12 +1170,11 @@ impl Recording {
         if demand_prio
             && let Some((s, ep)) = active_epoch
             && self.required.load(Acquire)
-            && SUBMITTING.load(Acquire) != 0
+            && submitting.load(Acquire) != 0
         {
             WORKER_SLOTS[s].boost_if_epoch(ep, true);
         }
 
-        let by_size = largest_first();
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let tracing = trace_us() != 0;
@@ -1177,16 +1223,19 @@ impl Recording {
                     } else {
                         completed += 1;
                         if worker
-                            && SUBMITTING.load(Acquire) != 0
+                            && yield_due
+                            && submitting.load(Acquire) != 0
                             && completed.is_multiple_of(WORKER_QUANTUM)
                             && !self.required.load(Acquire)
+                            && self.waiters.load(Acquire) == 0
                             && inner.has_pending()
                             && !wake
-                            && let Ok(mut ready) = READY.try_lock()
+                            && let Ok(mut ready) = ready_queue.try_lock()
                             && let Some(next) = handoff(&mut ready.queue, self, by_size)
                         {
                             // Exchange one active recording for one queued one.
                             // The number of runnable jobs has not changed.
+                            YIELDED.fetch_add(1, Relaxed);
                             if let Some(t) = &mut inner.trace {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
@@ -1240,7 +1289,7 @@ impl Recording {
                 && let Some((s, ep)) = active_epoch
                 && !WORKER_SLOTS[s].is_boosted()
                 && self.required.load(Acquire)
-                && SUBMITTING.load(Acquire) != 0
+                && submitting.load(Acquire) != 0
             {
                 WORKER_SLOTS[s].boost_if_epoch(ep, true);
             }
@@ -1425,7 +1474,8 @@ fn start() {
     tracing::info!(
         threads = n,
         early_priority = early_priority(),
-        largest_first = by_size,
+        due_largest = by_size,
+        yield_to_due = yield_to_due(),
         priority = prio_mode.label(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
@@ -1482,7 +1532,9 @@ pub(crate) fn submitted_as(this: This) -> This {
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        default_on_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref())
+        let due_largest = std::env::var("LARP_THIN_DUE_LARGEST").ok();
+        let legacy = std::env::var("LARP_THIN_LARGEST_FIRST").ok();
+        parse_due_largest(due_largest.as_deref(), legacy.as_deref())
     })
 }
 
@@ -1732,6 +1784,13 @@ struct Shard(std::sync::RwLock<()>);
 const SHARDS: usize = MOST_THREADS + 1;
 static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(std::sync::RwLock::new(())) }; SHARDS] }; TABLES];
 
+/// Lock-free 128-bit bitmask of persistent tables currently write-locked by an
+/// active [`Rewriting`] scope. Each bit is set AFTER acquiring all shard write
+/// locks in [`table_writing`] and cleared BEFORE dropping `HELD` in
+/// [`Rewriting::drop`], so `StageListsCache::lookup` avoids acquiring per-draw
+/// SRWLocks on the 99.99% uncontended fast path.
+static REWRITING_TABLES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// The locks a table has in use: one for each translating thread and one for
 /// the others.
 fn lanes() -> usize {
@@ -1764,10 +1823,29 @@ impl Rewriting {
 
 impl Drop for Rewriting {
     fn drop(&mut self) {
+        let locked = LOCKED.replace(0);
+        let low = locked as u64;
+        let high = (locked >> 64) as u64;
+        // Clear active-rewrite bits while still holding the exclusive write
+        // guards in `HELD`, so no concurrent `Rewriting` on the same table can
+        // race our bit clear.
+        if low != 0 {
+            REWRITING_TABLES[0].fetch_and(!low, Release);
+        }
+        if high != 0 {
+            REWRITING_TABLES[1].fetch_and(!high, Release);
+        }
         REWRITING.set(false);
-        LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
     }
+}
+
+/// Whether persistent table `i` is currently write-locked by an active
+/// [`Rewriting`] scope (lock-free `Acquire` read of [`REWRITING_TABLES`]).
+#[inline]
+pub(crate) fn table_is_rewriting(i: u32) -> bool {
+    let table = i as usize % TABLES;
+    (REWRITING_TABLES[table / 64].load(Acquire) >> (table % 64)) & 1 != 0
 }
 
 /// Whether this thread is rewriting a global table.
@@ -1800,6 +1878,7 @@ pub(crate) fn table_writing(i: u32) {
         held.reserve(shards.len());
         held.extend(shards.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
     });
+    REWRITING_TABLES[table / 64].fetch_or(1u64 << (table % 64), Release);
     LOCKED.set(LOCKED.get() | 1 << table);
 }
 
@@ -2626,30 +2705,101 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn translator_priority_defaults_to_normal_and_preserves_overrides() {
+    fn translator_priority_defaults_normal_and_preserves_opt_in_overrides() {
         assert_eq!(WORKER_QUANTUM, 4);
-        for asked in [None, Some(""), Some("normal"), Some("NORMAL"), Some(" normal "), Some("0"), Some("off"), Some("OFF"), Some("unknown")] {
-            assert_eq!(priority_for(asked), 0, "{asked:?}");
-            assert_eq!(PriorityMode::parse(asked), PriorityMode::Normal, "{asked:?}");
+        // Default is Normal across all CPU thread counts.
+        for threads in [4usize, 6, 8, 9, 12, 16, 32] {
+            for asked in [None, Some(""), Some("unknown")] {
+                assert_eq!(priority_for(asked, threads), 0, "{asked:?} @ {threads}T");
+                assert_eq!(PriorityMode::parse(asked, threads), PriorityMode::Normal, "{asked:?} @ {threads}T");
+            }
         }
-        for asked in ["demand", "DEMAND", "demand_above_normal", "auto", " AUTO "] {
-            assert_eq!(priority_for(Some(asked)), 1, "{asked:?}");
-            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Demand, "{asked:?}");
-        }
-        for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
-            assert_eq!(priority_for(Some(asked)), 1, "{asked:?}");
-            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal, "{asked:?}");
+        // Explicit overrides work identically on any CPU thread count.
+        for threads in [4usize, 8, 16] {
+            for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF", "false", "no"] {
+                assert_eq!(priority_for(Some(asked), threads), 0, "{asked:?} @ {threads}T");
+                assert_eq!(PriorityMode::parse(Some(asked), threads), PriorityMode::Normal, "{asked:?} @ {threads}T");
+            }
+            for asked in ["demand", "DEMAND", "demand_above_normal", "auto", " AUTO "] {
+                assert_eq!(priority_for(Some(asked), threads), 1, "{asked:?} @ {threads}T");
+                assert_eq!(PriorityMode::parse(Some(asked), threads), PriorityMode::Demand, "{asked:?} @ {threads}T");
+            }
+            for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
+                assert_eq!(priority_for(Some(asked), threads), 1, "{asked:?} @ {threads}T");
+                assert_eq!(
+                    PriorityMode::parse(Some(asked), threads),
+                    PriorityMode::AboveNormal,
+                    "{asked:?} @ {threads}T"
+                );
+            }
         }
     }
 
     #[test]
-    fn early_priority_and_largest_first_default_on_with_opt_out() {
+    fn early_priority_yield_and_due_largest_default_on() {
         for asked in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
             assert!(default_on_flag(asked));
         }
         for asked in ["0", "off", "OFF", "false", "FALSE", "no", " NO "] {
             assert!(!default_on_flag(Some(asked)));
         }
+        assert!(parse_due_largest(None, None));
+        assert!(!parse_due_largest(Some("0"), None));
+        assert!(!parse_due_largest(Some("0"), Some("1")));
+        assert!(parse_due_largest(Some("1"), Some("0")));
+        assert!(parse_due_largest(None, Some("1")));
+        assert!(!parse_due_largest(None, Some("0")));
+        assert!(parse_due_largest(Some("  "), Some("1")));
+        assert!(!parse_due_largest(Some("  "), Some("0")));
+    }
+
+    #[test]
+    fn yield_to_due_hands_off_after_quantum_and_picks_largest_due_recording() {
+        let bg = job(false);
+        let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
+        {
+            let mut inner = held(&bg.inner);
+            inner.back = back;
+            inner.scheduled = true;
+            inner.chunks.extend([vec![], vec![], vec![], vec![], vec![]]);
+            inner.advance_by(&bg.handed, 5);
+        }
+        bg.back_ptr.store(back, Release);
+
+        let small_due = job(true);
+        small_due.handed.store(1, Release);
+        let large_due = job(true);
+        large_due.handed.store(5, Release);
+
+        let ready = Mutex::new(ReadyQueue {
+            queue: VecDeque::from([small_due.clone(), large_due.clone()]),
+            idle: 0,
+        });
+        let submitting = std::sync::atomic::AtomicUsize::new(1);
+
+        // With `yield_due = true` and `by_size = true`, the worker yields right
+        // after `WORKER_QUANTUM` (4) chunks and returns the largest due recording.
+        let handed_off = bg.run_inner_with(true, None, &ready, &submitting, true, true);
+        assert!(Arc::ptr_eq(&handed_off.unwrap(), &large_due));
+        assert_eq!(bg.translated.load(Acquire), WORKER_QUANTUM as u64);
+        {
+            let rq = held(&ready);
+            assert_eq!(rq.queue.len(), 2);
+            assert!(Arc::ptr_eq(&rq.queue[0], &small_due));
+            assert!(Arc::ptr_eq(&rq.queue[1], &bg));
+        }
+
+        // With `yield_due = false`, the worker finishes all remaining chunks
+        // without yielding even though `small_due` is still waiting in `ready`.
+        let popped_bg = held(&ready).queue.pop_back().unwrap();
+        assert!(Arc::ptr_eq(&popped_bg, &bg));
+        assert!(bg.run_inner_with(true, None, &ready, &submitting, false, true).is_none());
+        assert_eq!(bg.translated.load(Acquire), 5);
+
+        let back = std::mem::take(&mut held(&bg.inner).back);
+        bg.back_ptr.store(0, Release);
+        // SAFETY: exclusive test fixture; reclaim instead of returning to `BACKS`.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
     }
 
     #[test]

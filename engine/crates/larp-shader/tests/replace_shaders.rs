@@ -95,7 +95,6 @@ fn wave1_rebuilt_replacement_dxils_validate_with_dxil_dll() {
         "191ecaed66eea3b1.compute.dxil",
         "456f02b52910aabc.pixel.dxil",
         "7c649c422f6208e4.pixel.dxil",
-        "32ed072b9f845048.compute.dxil",
         "6871d6e4b3ac9a10.compute.dxil",
         "926c46bab3b86bd6.compute.dxil",
         "a10179ab7eda0dc3.compute.dxil",
@@ -144,11 +143,7 @@ fn consolidated_rayquery_shaders_have_no_static_globals_and_validate_with_dxil_d
     let src_dir = repo.join("shaders").join("replace");
     let out_dir = shader_replace_out_dir(&repo);
     let expected = [
-        ("3592426e3e9142d8.compute", 1usize),
-        ("b58eb3ca6ee46427.compute", 1usize),
         ("306e8053bb5c7b83.compute", 2usize),
-        ("f22a76fcb967ee59.compute", 2usize),
-        ("36f04a4ed0ad1d9b.compute", 2usize),
         ("a74a0746279f960d.compute", 1usize),
         ("aeb93e0888250bd3.compute", 1usize),
         ("be59cd593738e557.compute", 1usize),
@@ -212,7 +207,7 @@ fn consolidated_rayquery_shaders_have_no_static_globals_and_validate_with_dxil_d
             validated += 1;
         }
     }
-    assert_eq!(validated, 16);
+    assert_eq!(validated, 8);
 }
 
 #[test]

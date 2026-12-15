@@ -322,6 +322,13 @@ fn allocate_staging<T>(
     }
 }
 
+/// DRED debug name for a staging upload buffer (`own` dedicated buffers get a
+/// distinct label; arena buffers use the staging pool's `name`).
+#[inline]
+const fn upload_buffer_name(own: bool, name: &'static str) -> &'static str {
+    if own { "upload memory (own buffer)" } else { name }
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
@@ -340,10 +347,8 @@ impl Want {
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
-        if !self.own {
-            let name = self.name;
-            crate::host::name(&buffer, || name.into());
-        }
+        let label = upload_buffer_name(self.own, self.name);
+        crate::host::name(&buffer, || label.into());
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
@@ -387,6 +392,12 @@ mod tests {
         assert_eq!(parse_idle_ms(Some("5000")), 5_000);
         assert_eq!(parse_idle_ms(Some(" 60000 ")), 60_000);
         assert_eq!(parse_idle_ms(Some("9999999")), 600_000);
+    }
+
+    #[test]
+    fn upload_buffer_name_labels_own_buffers_and_arenas() {
+        assert_eq!(upload_buffer_name(true, "staging arena"), "upload memory (own buffer)");
+        assert_eq!(upload_buffer_name(false, "staging arena"), "staging arena");
     }
 
     #[test]

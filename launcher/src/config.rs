@@ -15,7 +15,49 @@ pub const MANIFEST_ACTIVE: &str = "manifest.tsv";
 pub const MANIFEST_RESTORED: &str = "manifest.restored.tsv";
 pub const PS1_BLOCK_START: &str = "# >>> LivingPrism Managed Settings >>>";
 pub const PS1_BLOCK_END: &str = "# <<< LivingPrism Managed Settings <<<";
+pub const PS1_MIGRATION_STAMP_V100: &str = "# lp-migrated: v1.0.0";
 pub const ARABIC_VICE_FONTS: [&str; 3] = ["Tahoma", "Segoe UI", "Arial"];
+
+/// Retired LivingPrism-managed `user.ps1` env vars that are always stripped from inside
+/// the LivingPrism managed block when not explicitly requested.
+pub const RETIRED_MANAGED_PS1_KEYS: [&str; 4] = [
+    "LARP_HOST_FLOAT",
+    "LARP_TRUE_ASYNC_COMPUTE",
+    "LARP_UI_THEME",
+    "LARP_DARK_TITLE",
+];
+
+/// Recommender/preset-owned `user.ps1` env vars. When a preset/recommender update is applied
+/// via `patch_user_ps1`, any previously managed key in this set that the newly applied preset
+/// intentionally omits (e.g. `LARP_ALIAS_SHARE` / `LARP_PACK_COPIES` after a GPU upgrade or
+/// vendor switch) is cleanly stripped from inside the managed block while preserving
+/// independent experience toggles (`LARP_CUSTOM_LOADING`, `LARP_PREWARM_MODE`,
+/// `LP_SHADER_CACHE_CAP_GB`) and all lines outside the managed block.
+pub const RECOMMENDER_MANAGED_PS1_KEYS: [&str; 11] = [
+    "LARP_AUTO_FPS",
+    "LARP_DSTORAGE_STAGING_MB",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_DISPLAY_MODE",
+    "LARP_PROMPTS",
+    "LARP_DS_TRIGGERS",
+    "LARP_PACK_COPIES",
+    "LARP_ALIAS_SHARE",
+    "LARP_MFG_UNLOCKER",
+    "LARP_DLSS_PRESET",
+    "LARP_CVV",
+];
+
+fn is_retired_managed_ps1_key(name: &str) -> bool {
+    RETIRED_MANAGED_PS1_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(name))
+}
+
+fn is_recommender_managed_ps1_key(name: &str) -> bool {
+    RECOMMENDER_MANAGED_PS1_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(name))
+}
 
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -792,10 +834,25 @@ pub fn patch_user_ps1(original: &str, vars: &[(&str, &str)]) -> String {
     }
 
     // Merge previously managed lines with the requested updates (preserving untouched managed vars).
-    // Stale theme disable overrides (`LARP_UI_THEME` / `LARP_DARK_TITLE`) inside the managed block
-    // are cleared automatically so the LivingPrism Matte Charcoal & Warm Gold theme stays 100% ON.
-    let mut merged_managed: Vec<String> = Vec::with_capacity(existing_managed.len() + vars.len());
+    // - Always strip retired managed keys (`LARP_HOST_FLOAT`, `LARP_TRUE_ASYNC_COMPUTE`,
+    //   `LARP_UI_THEME`, `LARP_DARK_TITLE`) inside the managed block unless explicitly requested.
+    // - When applying a preset/recommender update, also strip any previously recommender-managed
+    //   key that the new preset intentionally omits (e.g. `LARP_ALIAS_SHARE` / `LARP_PACK_COPIES`
+    //   when upgrading from an 8 GB GPU to a 16 GB / different-vendor GPU).
+    // - Never touch lines outside `# >>> LivingPrism Managed Settings >>> ... # <<< LivingPrism Managed Settings <<<`.
+    let is_recommender_update = vars
+        .iter()
+        .any(|(k, _)| is_recommender_managed_ps1_key(k));
+    let mut merged_managed: Vec<String> = Vec::with_capacity(existing_managed.len() + vars.len() + 1);
+    let mut saw_v100_stamp = false;
     for line in existing_managed {
+        if line.trim() == PS1_MIGRATION_STAMP_V100 {
+            if !saw_v100_stamp {
+                merged_managed.push(PS1_MIGRATION_STAMP_V100.to_string());
+                saw_v100_stamp = true;
+            }
+            continue;
+        }
         if let Some((var_name, _, _)) = parse_ps1_env_assignment(&line) {
             if handled_outside_keys
                 .iter()
@@ -803,9 +860,13 @@ pub fn patch_user_ps1(original: &str, vars: &[(&str, &str)]) -> String {
             {
                 continue;
             }
-            if (var_name.eq_ignore_ascii_case("LARP_UI_THEME")
-                || var_name.eq_ignore_ascii_case("LARP_DARK_TITLE"))
-                && !vars.iter().any(|(k, _)| k.eq_ignore_ascii_case(&var_name))
+            let in_requested_vars = vars.iter().any(|(k, _)| k.eq_ignore_ascii_case(&var_name));
+            if is_retired_managed_ps1_key(&var_name) && !in_requested_vars {
+                continue;
+            }
+            if is_recommender_update
+                && is_recommender_managed_ps1_key(&var_name)
+                && !in_requested_vars
             {
                 continue;
             }
@@ -830,6 +891,10 @@ pub fn patch_user_ps1(original: &str, vars: &[(&str, &str)]) -> String {
             let escaped = v.replace('\'', "''");
             merged_managed.push(format!("$env:{k} = '{escaped}'"));
         }
+    }
+
+    if !merged_managed.is_empty() && !saw_v100_stamp {
+        merged_managed.insert(0, PS1_MIGRATION_STAMP_V100.to_string());
     }
 
     // Trim excess trailing blank lines before appending the managed block.
@@ -888,6 +953,44 @@ fn parse_ps1_env_assignment(line: &str) -> Option<(String, String, String)> {
         var_name.to_string(),
         line[..leading_ws_len].to_string(),
         comment,
+    ))
+}
+
+fn parse_ps1_env_assignment_with_value(line: &str) -> Option<(String, String, String, String)> {
+    let leading_ws_len = line.len() - line.trim_start().len();
+    let trimmed = &line[leading_ws_len..];
+    if trimmed.starts_with('#') || !trimmed.to_ascii_lowercase().starts_with("$env:") {
+        return None;
+    }
+    let after_env = &trimmed[5..];
+    let eq_pos = after_env.find('=')?;
+    let var_name = after_env[..eq_pos].trim();
+    if var_name.is_empty()
+        || !var_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let rhs = &after_env[eq_pos + 1..];
+    if has_unquoted_semicolon_before_comment(rhs) {
+        return None;
+    }
+    let comment = extract_ps1_comment(rhs);
+    let val_part = rhs[..rhs.len() - comment.len()].trim();
+    let unquoted = if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'')
+    {
+        val_part[1..val_part.len() - 1].replace("''", "'")
+    } else if val_part.len() >= 2 && val_part.starts_with('"') && val_part.ends_with('"') {
+        val_part[1..val_part.len() - 1].to_string()
+    } else {
+        val_part.to_string()
+    };
+    Some((
+        var_name.to_string(),
+        line[..leading_ws_len].to_string(),
+        unquoted,
+        comment.to_string(),
     ))
 }
 
@@ -1629,6 +1732,222 @@ pub fn sync_arabic_vice_subtitles(root: &Path) -> Result<bool, ConfigError> {
 
     let patched = patch_ini_text(&orig, &[("General", "TranslateSubtitles", desired)]);
     atomic_write_bytes(&ini_path, patched.as_bytes())?;
+    Ok(true)
+}
+
+/// Returns `true` when `[picture] sync_interval` is missing, empty, `"default"`, or `"2"`
+/// (Xbox's 24/30 FPS half-refresh lock) and should be normalized to `"1"`.
+/// Strictly returns `false` for explicit `"0"` (VSync OFF) or `"1"` (full-rate VSync)
+/// or any other explicit non-lock value.
+pub fn sync_interval_needs_normalization(current: Option<&str>) -> bool {
+    match current.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => v.eq_ignore_ascii_case("default") || v == "2",
+    }
+}
+
+/// Upgrade backfill & normalization for `settings.ini` `[picture] sync_interval`:
+///
+/// If an active `settings.ini` already exists and `[picture] sync_interval` is missing,
+/// `"default"`, or `"2"` (Xbox's half-refresh 24/30 FPS lock / frame-time oscillations),
+/// losslessly writes `sync_interval = 1` via `patch_ini_text` + `atomic_write_bytes`.
+///
+/// Safety invariants:
+/// - Never creates a missing `settings.ini` (returns `Ok(false)` so first-run detection stays intact).
+/// - Strictly preserves explicit `sync_interval = 0` (VSync OFF) and `sync_interval = 1`.
+/// - Fails closed with `ConfigError::UnsafePath` if `root`, `data`, or any component leading to
+///   `settings.ini` is a link reparse point (symlink / junction).
+/// - Fails closed with `ConfigError::InvalidEncoding` on non-UTF-8/corrupt files without touching disk.
+/// - Strictly idempotent: returns `Ok(true)` only when `sync_interval = 1` was written, else `Ok(false)`.
+pub fn backfill_missing_sync_interval(root: &Path) -> Result<bool, ConfigError> {
+    if crate::uninstall::is_link_reparse_point(root) {
+        return Err(ConfigError::UnsafePath(root.display().to_string()));
+    }
+    let data_dir = root.join("data");
+    if crate::uninstall::is_link_reparse_point(&data_dir) {
+        return Err(ConfigError::UnsafePath(data_dir.display().to_string()));
+    }
+
+    let settings_path = resolve_settings_ini_path(root);
+    let rel = settings_path
+        .strip_prefix(root)
+        .map_err(|_| ConfigError::UnsafePath(settings_path.display().to_string()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if crate::uninstall::is_link_reparse_point(&cur) {
+            return Err(ConfigError::UnsafePath(cur.display().to_string()));
+        }
+    }
+
+    if !settings_path.is_file() {
+        return Ok(false);
+    }
+
+    let orig = read_config_text(&settings_path)?;
+    let existing = read_ini_value(&orig, "picture", "sync_interval");
+    if !sync_interval_needs_normalization(existing.as_deref()) {
+        return Ok(false);
+    }
+
+    let patched = patch_ini_text(&orig, &[("picture", "sync_interval", "1")]);
+    atomic_write_bytes(&settings_path, patched.as_bytes())?;
+    Ok(true)
+}
+
+/// Pure text transformation for [`migrate_legacy_managed_settings`].
+/// Returns `Some(updated)` only when at least one change was made inside a properly
+/// terminated LivingPrism managed block; otherwise returns `None`.
+fn migrate_legacy_managed_settings_text(original: &str) -> Option<String> {
+    let (has_bom, body) = match original.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, original),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let eol = detect_eol(body);
+    let trailing_newline = body.ends_with('\n');
+
+    let mut raw_lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if trailing_newline && raw_lines.last().is_some_and(|l| l.is_empty()) {
+        raw_lines.pop();
+    }
+
+    // First pass: detect properly terminated managed blocks and whether `# lp-migrated: v1.0.0`
+    // is already stamped inside any managed block.
+    let mut has_managed_block = false;
+    let mut already_v100_migrated = false;
+    let mut scan = 0usize;
+    while scan < raw_lines.len() {
+        if raw_lines[scan].trim() == PS1_BLOCK_START
+            && let Some(rel_end) = raw_lines[scan + 1..]
+                .iter()
+                .position(|l| l.trim() == PS1_BLOCK_END)
+        {
+            has_managed_block = true;
+            if raw_lines[scan + 1..scan + 1 + rel_end]
+                .iter()
+                .any(|l| l.trim() == PS1_MIGRATION_STAMP_V100)
+            {
+                already_v100_migrated = true;
+            }
+            scan += rel_end + 2;
+            continue;
+        }
+        scan += 1;
+    }
+
+    if !has_managed_block {
+        return None;
+    }
+
+    // Second pass: rebuild verbatim outside managed blocks, migrating strictly inside
+    // properly terminated managed blocks.
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 1);
+    let mut changed = false;
+    let mut stamped_in_output = false;
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        if raw_lines[idx].trim() == PS1_BLOCK_START
+            && let Some(rel_end) = raw_lines[idx + 1..]
+                .iter()
+                .position(|l| l.trim() == PS1_BLOCK_END)
+        {
+            out_lines.push(raw_lines[idx].to_string());
+            if !already_v100_migrated && !stamped_in_output {
+                out_lines.push(PS1_MIGRATION_STAMP_V100.to_string());
+                stamped_in_output = true;
+                changed = true;
+            }
+            for &m_line in &raw_lines[idx + 1..idx + 1 + rel_end] {
+                if m_line.trim() == PS1_MIGRATION_STAMP_V100 {
+                    if !stamped_in_output {
+                        out_lines.push(m_line.to_string());
+                        stamped_in_output = true;
+                    } else {
+                        changed = true;
+                    }
+                    continue;
+                }
+                if let Some((var_name, prefix, value, trailing_comment)) =
+                    parse_ps1_env_assignment_with_value(m_line)
+                {
+                    if is_retired_managed_ps1_key(&var_name) {
+                        changed = true;
+                        continue;
+                    }
+                    if !already_v100_migrated
+                        && var_name.eq_ignore_ascii_case("LARP_DLSS_PRESET")
+                        && value.trim().eq_ignore_ascii_case("M")
+                    {
+                        out_lines.push(format!("{prefix}$env:{var_name} = 'K'{trailing_comment}"));
+                        changed = true;
+                        continue;
+                    }
+                }
+                out_lines.push(m_line.to_string());
+            }
+            out_lines.push(raw_lines[idx + 1 + rel_end].to_string());
+            idx += rel_end + 2;
+            continue;
+        }
+        out_lines.push(raw_lines[idx].to_string());
+        idx += 1;
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let mut out = String::with_capacity(original.len() + 64);
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    for (i, line) in out_lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str(eol);
+        }
+        out.push_str(line);
+    }
+    if !out_lines.is_empty() && trailing_newline {
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+/// Safe, idempotent, version-stamped v1.0.0 startup/launch migration for `user.ps1` managed blocks:
+///
+/// - Strips retired managed keys (`LARP_HOST_FLOAT`, `LARP_TRUE_ASYNC_COMPUTE`, `LARP_UI_THEME`,
+///   `LARP_DARK_TITLE`) strictly inside `# >>> LivingPrism Managed Settings >>> ... # <<< LivingPrism Managed Settings <<<`.
+/// - One-shot migrates managed-block `LARP_DLSS_PRESET = 'M'` -> `'K'` and stamps
+///   `# lp-migrated: v1.0.0` inside the managed block so any later explicit user opt-in back to
+///   `'M'` is strictly preserved.
+/// - Never touches lines outside the managed block, never alters hand-written `user.ps1` files
+///   without a properly terminated managed block, and never creates a missing `user.ps1`.
+/// - Fails closed with `ConfigError::UnsafePath` on link reparse points (symlinks/junctions)
+///   and `ConfigError::InvalidEncoding` on non-UTF-8/corrupt files without touching disk.
+pub fn migrate_legacy_managed_settings(root: &Path) -> Result<bool, ConfigError> {
+    if crate::uninstall::is_link_reparse_point(root) {
+        return Err(ConfigError::UnsafePath(root.display().to_string()));
+    }
+    let ps1_path = root.join("user.ps1");
+    if crate::uninstall::is_link_reparse_point(&ps1_path) {
+        return Err(ConfigError::UnsafePath(ps1_path.display().to_string()));
+    }
+    if !ps1_path.is_file() {
+        return Ok(false);
+    }
+
+    let orig = read_config_text(&ps1_path)?;
+    let Some(patched) = migrate_legacy_managed_settings_text(&orig) else {
+        return Ok(false);
+    };
+
+    atomic_write_bytes(&ps1_path, patched.as_bytes())?;
     Ok(true)
 }
 

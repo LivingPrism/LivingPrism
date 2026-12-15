@@ -246,8 +246,11 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
-        .expect("full-object diagnostic compare");
+    let behind = match copyback::behind(host, &[&list], number, &mut Vec::new())
+        .expect("full-object diagnostic compare")
+    {
+        copyback::BehindList::Inline(list) | copyback::BehindList::OnDirect(list) => list,
+    };
     gpu_finished(
         host,
         queue,

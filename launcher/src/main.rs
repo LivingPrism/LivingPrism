@@ -10,8 +10,9 @@ use living_prism::bundle::{
 };
 use living_prism::cache_prune::{format_gb_short, inspect_shader_cache};
 use living_prism::config::{
-    WorkspaceMode, WorkspacePaths, discover_runtime_root, inspect_addons, inspect_engine_tweaks,
-    inspect_health, sync_arabic_vice_subtitles,
+    WorkspaceMode, WorkspacePaths, backfill_missing_sync_interval, discover_runtime_root,
+    inspect_addons, inspect_engine_tweaks, inspect_health, migrate_legacy_managed_settings,
+    sync_arabic_vice_subtitles,
 };
 use living_prism::diagnostics::{
     LAUNCHER_GUI_MUTEX_NAME, MutexAcquireOutcome, NamedMutexGuard, focus_existing_window_by_class,
@@ -19,15 +20,16 @@ use living_prism::diagnostics::{
 };
 use living_prism::hardware::{GpuVendor, detect_memory_commit_info, detect_system_specs};
 use living_prism::recommender::{Preset, recommend};
-use living_prism::runner::{probe_nvidia_shader_heap_mb, should_inject_nvidia_resident_cap};
+use living_prism::runner::{nvidia_resident_cap_fallback_mb, probe_nvidia_shader_heap_mb};
 use living_prism::runtime_dl::download_missing_official_runtimes_ext;
 use living_prism::saves::{discover_external_saves, inspect_workspace_saves, list_save_backups};
 use living_prism::ui::{
-    ActiveTab, Lang, MAIN_WINDOW_CLASS_NAME, render_snapshot_png_tab, run_gui_with_guard,
+    ActiveTab, Lang, MAIN_WINDOW_CLASS_NAME, render_snapshot_png_tab, run_gui_with_guard_and_args,
 };
 use living_prism::uninstall::{
     build_uninstall_plan, confirm_uninstall_dialog, default_shortcut_paths, execute_uninstall_plan,
 };
+use living_prism::updater::{absolutize_path, cleanup_stale_old_exe};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -162,7 +164,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let root = discover_runtime_root(args.root.as_deref());
+    let cli_root_abs = args.root.as_deref().map(absolutize_path);
+    let root = discover_runtime_root(cli_root_abs.as_deref());
 
     if args.uninstall {
         let ws = WorkspacePaths::from_root(&root);
@@ -226,6 +229,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        let _ = backfill_missing_sync_interval(&root);
+        let _ = migrate_legacy_managed_settings(&root);
         return ExitCode::SUCCESS;
     }
 
@@ -335,11 +340,15 @@ fn main() -> ExitCode {
         );
         if specs.gpu.vendor == GpuVendor::Nvidia {
             let nv_mb = ws.engine_exe().and_then(|exe| probe_nvidia_shader_heap_mb(&exe));
-            let auto_cap = should_inject_nvidia_resident_cap(specs.gpu.vendor, nv_mb);
+            let auto_cap = nvidia_resident_cap_fallback_mb(
+                specs.gpu.vendor,
+                nv_mb,
+                specs.gpu.vram_mb,
+            );
             println!(
-                "NVIDIA Heap: {} MiB (auto_resident_cap_250={})",
+                "NVIDIA Heap: {} MiB (auto_resident_cap={})",
                 nv_mb.map(|v| v.to_string()).unwrap_or_else(|| "unverified".to_string()),
-                auto_cap
+                auto_cap.unwrap_or("off")
             );
         }
         println!(
@@ -436,6 +445,15 @@ fn main() -> ExitCode {
         Err(_) => None,
     };
 
+    // Silently delete any stale `<LivingPrism.exe>.old` (and stray `.new`) strictly AFTER
+    // acquiring `LAUNCHER_GUI_MUTEX_NAME` so `--check` remains read-only and a second launch
+    // can never delete `LivingPrism.exe.new` mid-update.
+    if gui_mutex.is_some()
+        && let Ok(cur_exe) = std::env::current_exe()
+    {
+        let _ = cleanup_stale_old_exe(&cur_exe);
+    }
+
     // Automatic first-run self-extraction in Managed mode (`%LOCALAPPDATA%\LivingPrism\`).
     // Portable mode (`bin\LivingPrismEngine.exe` beside `LivingPrism.exe`) skips cleanly in 0 ms!
     let ws = WorkspacePaths::from_root(&root);
@@ -446,11 +464,18 @@ fn main() -> ExitCode {
             Ok(ExtractReport::Extracted { .. }) => {
                 let _ = sync_arabic_vice_subtitles(&root);
                 let _ = ensure_first_run_settings(&root);
+                let _ = backfill_missing_sync_interval(&root);
+                let _ = migrate_legacy_managed_settings(&root);
             }
             Ok(ExtractReport::AlreadyUpToDate) => {
                 let _ = ensure_first_run_settings(&root);
+                let _ = backfill_missing_sync_interval(&root);
+                let _ = migrate_legacy_managed_settings(&root);
             }
-            Ok(ExtractReport::NoEmbeddedBundle | ExtractReport::SkippedPortable) => {}
+            Ok(ExtractReport::NoEmbeddedBundle | ExtractReport::SkippedPortable) => {
+                let _ = backfill_missing_sync_interval(&root);
+                let _ = migrate_legacy_managed_settings(&root);
+            }
             Err(e) => {
                 show_error_dialog(
                     "LivingPrism v2.4.1 — Extraction Failed",
@@ -462,9 +487,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    } else {
+        let _ = backfill_missing_sync_interval(&root);
+        let _ = migrate_legacy_managed_settings(&root);
     }
 
-    if let Err(e) = run_gui_with_guard(root, args.tab, gui_mutex) {
+    if let Err(e) = run_gui_with_guard_and_args(root, args.tab, gui_mutex, cli_root_abs) {
         attach_parent_console_if_available();
         eprintln!("LivingPrism GUI error: {e}");
         let _ = unsafe {

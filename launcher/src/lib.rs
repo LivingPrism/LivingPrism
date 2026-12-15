@@ -11,3 +11,4 @@ pub mod runtime_dl;
 pub mod saves;
 pub mod ui;
 pub mod uninstall;
+pub mod updater;

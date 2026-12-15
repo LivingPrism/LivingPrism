@@ -1738,6 +1738,43 @@ impl HostHeap {
         cleared
     }
 
+    /// Re-creates every populated sampler slot in this shader-visible sampler
+    /// heap from its `VIEWS` table entry using the active `crate::mip_bias`
+    /// scale. Callers MUST guarantee the GPU is idle (`host::started() == 0` or
+    /// right after `host::drain_for_frame_reset()`). Lock order matches
+    /// [`Self::make_from`] (`made_locks -> VIEWS`).
+    pub(super) fn remirror_samplers(&self) -> u32 {
+        if !self.sampler {
+            return 0;
+        }
+        let mut remade = 0u32;
+        let limit = (self.count as usize).min(self.made_ready.len());
+        for i in 0..limit {
+            if self.made_ready[i].load(std::sync::atomic::Ordering::Acquire) == 0 {
+                continue;
+            }
+            let index = i as u32;
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current = self.made[i].load(std::sync::atomic::Ordering::Relaxed);
+            if current == 0 || current == REMADE_AWAY {
+                continue;
+            }
+            let Some(view) = view_at(current as u32, (current >> 32) as u32) else {
+                continue;
+            };
+            if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+                continue;
+            }
+            if make(&view, self.cpu(index)).is_some() {
+                remade += 1;
+            }
+        }
+        remade
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -4638,17 +4675,24 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::mip_bias::adjust(unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            });
+            };
+            let aniso = (desc.Filter.0 & 0x40) != 0;
+            desc.MaxAnisotropy = crate::sampler::raised(
+                desc.MaxAnisotropy,
+                aniso,
+                crate::sampler::anisotropy_floor(),
+            );
+            let desc = crate::mip_bias::adjust(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words);
+            let desc = crate::mip_bias::adjust_console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

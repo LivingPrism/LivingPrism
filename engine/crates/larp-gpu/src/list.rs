@@ -2017,12 +2017,65 @@ fn read_back(
     Ok(())
 }
 
+/// How [`copy_into_block`] synchronizes the source subresource around
+/// `CopyTextureRegion` (`larpcity/larp` PR #2259).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyBracket {
+    /// Subresource index is out of range for the host texture: fail closed.
+    Invalid,
+    /// Current layout already holds `ACCESS_COPY_SOURCE`: sync with global
+    /// `Wait::CopyBefore` / `Wait::CopyAfter`.
+    Unbracketed,
+    /// Current layout does not hold `ACCESS_COPY_SOURCE`: bracket with
+    /// enhanced barriers `layout -> COPY_SOURCE -> layout`.
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(l) if crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE) => {
+            CopyBracket::Unbracketed
+        }
+        Some(l) => CopyBracket::Around(l),
+    }
+}
+
+/// Legacy resource state matching a pre-bracket enhanced layout `layout` for
+/// [`uses`] when [`copy_into_block`] brackets `layout -> COPY_SOURCE -> layout`,
+/// keeping `named[copy].last` intact and preventing false diagnostics mismatches.
+fn copy_bracket_use_state(layout: u32) -> u32 {
+    use crate::barriers::{
+        LAYOUT_COPY_DEST, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
+        LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS,
+    };
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const DEPTH_WRITE: u32 = 0x10;
+    const DEPTH_READ: u32 = 0x20;
+    const SHADER_READ: u32 = 0x40 | 0x80;
+    const COPY_DEST: u32 = 0x400;
+    const RESOLVE_DEST: u32 = 0x1000;
+    const RESOLVE_SOURCE: u32 = 0x2000;
+    match layout {
+        LAYOUT_RENDER_TARGET => RENDER_TARGET,
+        LAYOUT_UNORDERED_ACCESS | 20 | 26 => UNORDERED_ACCESS,
+        LAYOUT_DEPTH_STENCIL_WRITE => DEPTH_WRITE,
+        LAYOUT_DEPTH_STENCIL_READ => DEPTH_READ,
+        LAYOUT_SHADER_RESOURCE | 21 | 27 => SHADER_READ,
+        LAYOUT_COPY_DEST | 23 | 29 => COPY_DEST,
+        9 => RESOLVE_SOURCE,
+        10 => RESOLVE_DEST,
+        _ => COPY_SOURCE,
+    }
+}
+
 /// The title's copy of a readback item's level, where it states it
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// False if there is no list or host copy, or `subresource` is out of range.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -2031,18 +2084,42 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    let texture = &copy.texture;
+    let (bracket, use_state) = if copy.rest().is_none() {
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Around(l) => (
+                Some(crate::barriers::around(
+                    texture,
+                    [subresource, 0, 0, 0, 0, 0],
+                    l,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                )),
+                copy_bracket_use_state(l),
+            ),
+            CopyBracket::Unbracketed => (None, COPY_SOURCE),
+        }
+    } else {
+        (None, COPY_SOURCE)
+    };
     #[cfg(feature = "diagnostics")]
-    if crate::texture::title_written(&texture) {
+    if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
-    uses(list, resource, COPY_SOURCE);
+    uses(list, resource, use_state);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     list.bump_indirect_epoch();
+    // Flush any pending enhanced barriers strictly ahead of `to_barrier` / `CopyBefore`.
     list.mark_gpu_work();
+    if let Some([to_barrier, _]) = bracket {
+        crate::barriers::record_textures7(&list.list7, &[to_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -2052,11 +2129,16 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&texture),
+            pResource: std::mem::transmute_copy(texture),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, from_barrier]) = bracket {
+        crate::barriers::record_textures7(&list.list7, &[from_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -3414,6 +3496,13 @@ pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
     thin::reading(i)
 }
 
+/// Lock-free check whether persistent table `i` is currently write-locked by an
+/// active global table rewrite (`thin`).
+#[inline]
+pub(crate) fn table_is_rewriting(i: u32) -> bool {
+    thin::table_is_rewriting(i)
+}
+
 /// Whether this thread is rewriting a global table.
 pub(crate) fn tables_rewriting() -> bool {
     thin::rewriting()
@@ -3865,5 +3954,78 @@ mod pix_table_tests {
             UNORDERED_ACCESS | BUFFER_ONLY_VERTEX,
             UNORDERED_ACCESS,
         ));
+    }
+}
+
+#[cfg(test)]
+mod copy_bracket_tests {
+    use super::{CopyBracket, copy_bracket};
+
+    #[test]
+    fn out_of_range_subresource_fails_closed() {
+        let resolved = crate::barriers::resolve_subresource_layout(
+            [2, 1, 1],
+            crate::barriers::LAYOUT_RENDER_TARGET,
+            [],
+            2,
+        );
+        assert_eq!(resolved, None);
+        assert_eq!(copy_bracket(resolved), CopyBracket::Invalid);
+    }
+
+    #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert_eq!(copy_bracket(None), CopyBracket::Invalid);
+        for held in [0u32, 1, 7, 18, 19, 22, 24, 25, 28] {
+            assert_eq!(
+                copy_bracket(Some(held)),
+                CopyBracket::Unbracketed,
+                "layout {held} holds COPY_SOURCE"
+            );
+        }
+        for unheld in [
+            crate::barriers::LAYOUT_UNDEFINED,
+            crate::barriers::LAYOUT_RENDER_TARGET,
+            crate::barriers::LAYOUT_UNORDERED_ACCESS,
+            crate::barriers::LAYOUT_SHADER_RESOURCE,
+            crate::barriers::LAYOUT_COPY_DEST,
+            crate::barriers::LAYOUT_DEPTH_STENCIL_READ,
+            21, // DIRECT_QUEUE_SHADER_RESOURCE
+            26, // COMPUTE_QUEUE_UNORDERED_ACCESS
+            27, // COMPUTE_QUEUE_SHADER_RESOURCE
+            29, // COMPUTE_QUEUE_COPY_DEST
+        ] {
+            assert_eq!(
+                copy_bracket(Some(unheld)),
+                CopyBracket::Around(unheld),
+                "layout {unheld} must bracket around COPY_SOURCE"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_bracket_use_state_matches_pre_bracket_layout() {
+        use super::{COPY_SOURCE, copy_bracket_use_state};
+        use crate::barriers::{
+            LAYOUT_COPY_DEST, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
+            LAYOUT_UNORDERED_ACCESS,
+        };
+
+        assert_eq!(copy_bracket_use_state(LAYOUT_RENDER_TARGET), 0x4);
+        assert_eq!(copy_bracket_use_state(LAYOUT_UNORDERED_ACCESS), 0x8);
+        assert_eq!(copy_bracket_use_state(20), 0x8); // DIRECT_QUEUE_UNORDERED_ACCESS
+        assert_eq!(copy_bracket_use_state(26), 0x8); // COMPUTE_QUEUE_UNORDERED_ACCESS
+        assert_eq!(copy_bracket_use_state(LAYOUT_DEPTH_STENCIL_WRITE), 0x10);
+        assert_eq!(copy_bracket_use_state(LAYOUT_DEPTH_STENCIL_READ), 0x20);
+        assert_eq!(copy_bracket_use_state(LAYOUT_SHADER_RESOURCE), 0x40 | 0x80);
+        assert_eq!(copy_bracket_use_state(21), 0x40 | 0x80); // DIRECT_QUEUE_SHADER_RESOURCE
+        assert_eq!(copy_bracket_use_state(27), 0x40 | 0x80); // COMPUTE_QUEUE_SHADER_RESOURCE
+        assert_eq!(copy_bracket_use_state(LAYOUT_COPY_DEST), 0x400);
+        assert_eq!(copy_bracket_use_state(23), 0x400); // DIRECT_QUEUE_COPY_DEST
+        assert_eq!(copy_bracket_use_state(29), 0x400); // COMPUTE_QUEUE_COPY_DEST
+        assert_eq!(copy_bracket_use_state(9), 0x2000); // RESOLVE_SOURCE
+        assert_eq!(copy_bracket_use_state(10), 0x1000); // RESOLVE_DEST
+        assert_eq!(copy_bracket_use_state(LAYOUT_UNDEFINED), COPY_SOURCE);
     }
 }

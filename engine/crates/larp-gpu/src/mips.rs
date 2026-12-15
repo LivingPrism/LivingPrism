@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -663,10 +663,62 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-/// Per-submission GPU copy byte budget for normal paced mip-handle drains
-/// (`Host::mips_send`). Keeps large streaming bursts from stalling `GRAPHICS`
-/// for 10+ ms in a single list while letting loaded/urgent handles pass at once.
+/// Baseline per-submission GPU copy byte budget for normal paced mip-handle
+/// drains (`Host::mips_send`) on `<= 10 GiB` GPUs and UMA APUs. Keeps large
+/// streaming bursts from stalling `GRAPHICS` for 10+ ms in a single list while
+/// letting loaded/urgent handles pass at once.
 const DRAIN_BUDGET_BYTES: u64 = 12 << 20;
+/// Raised per-submission GPU copy byte budget (`16 MiB`) on `>= 12 GiB`
+/// discrete GPUs (`11 GiB` floor accounts for WDDM/BIOS reservation on 12 GB cards).
+const DRAIN_BUDGET_HIGH_VRAM_BYTES: u64 = 16 << 20;
+const DRAIN_BUDGET_HIGH_VRAM_MIN: u64 = 11 << 30;
+const DRAIN_BUDGET_MAX_MB: u64 = 512;
+
+/// Consecutive submissions where non-urgent mip upgrades were deferred behind
+/// urgent ops (serialized under [`OPS`]).
+static NON_URGENT_DEFERRED: AtomicU32 = AtomicU32::new(0);
+
+/// Resolves the per-submission mip drain budget from optional
+/// `LARP_DRAIN_BUDGET_MB`, adapter dedicated VRAM, and UMA status.
+fn effective_drain_budget_bytes(env_value: Option<&str>, dedicated_vram_bytes: u64, uma: bool) -> u64 {
+    if let Some(mb) = env_value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    {
+        return mb.min(DRAIN_BUDGET_MAX_MB) << 20;
+    }
+    if !uma && dedicated_vram_bytes >= DRAIN_BUDGET_HIGH_VRAM_MIN {
+        DRAIN_BUDGET_HIGH_VRAM_BYTES
+    } else {
+        DRAIN_BUDGET_BYTES
+    }
+}
+
+/// Active per-submission GPU copy byte budget (`16 MiB` on `>= 12 GiB` discrete
+/// GPUs, `12 MiB` on `<= 10 GiB` / UMA, overrideable via `LARP_DRAIN_BUDGET_MB`).
+fn drain_budget_bytes() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    if let Some(&bytes) = BUDGET.get() {
+        return bytes;
+    }
+    let env = std::env::var("LARP_DRAIN_BUDGET_MB").ok();
+    let Some(host) = crate::host::host_if_initialized() else {
+        return effective_drain_budget_bytes(env.as_deref(), 0, false);
+    };
+    *BUDGET.get_or_init(|| {
+        let dedicated = host.adapter_memory();
+        let uma = host.is_uma() || crate::host::uma_opt();
+        let bytes = effective_drain_budget_bytes(env.as_deref(), dedicated, uma);
+        tracing::info!(
+            mb = bytes >> 20,
+            vram_mb = dedicated >> 20,
+            uma,
+            override_set = env.as_deref().is_some_and(|v| !v.trim().is_empty()),
+            "mip drain: per-submission GPU copy budget"
+        );
+        bytes
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpKind {
@@ -708,30 +760,45 @@ impl QueuedOp {
     }
 }
 
-/// Computes the exact indices of `ops` to drain in one submission.
+/// Length of the first complete non-urgent `Shows` chain in `ops` (or `1` if
+/// only standalone partial uploads are queued).
+fn first_non_urgent_chain(ops: &[(OpKind, u64, bool)]) -> usize {
+    if ops.is_empty() {
+        return 0;
+    }
+    ops.iter()
+        .position(|&(k, _, _)| k == OpKind::Shows)
+        .map_or(1, |pos| pos + 1)
+}
+
+/// Computes the exact indices of `ops` to drain in one submission, together
+/// with the updated consecutive non-urgent deferral count (`next_deferred`).
 ///
 /// When total bytes exceed `budget` and an `urgent` op sits behind unrelated
 /// non-urgent mip upgrades, extracts the transitive dependency closure of all
 /// urgent ops (any earlier op sharing a `Hosted` resource pointer or `handle`)
 /// in exact FIFO order without pulling unrelated non-urgent upgrades past
-/// `budget`. Remaining budget then paces the non-urgent prefix cleanly via
-/// [`plan_drain_count`].
-fn select_drain_indices(
+/// `budget` on the first submission. If non-urgent ops were already deferred
+/// on the prior submission (`deferred >= 1`), admits at least the first
+/// complete non-urgent `Shows` chain so large 2K/4K road mip-0 upgrades always
+/// make forward progress within at most 1 submission instead of starving.
+fn select_drain_indices_with_deferred(
     ops: &[(OpKind, u64, bool, u64, [usize; 2])],
     budget: u64,
-) -> Vec<usize> {
+    deferred: u32,
+) -> (Vec<usize>, u32) {
     let n = ops.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let total: u64 = ops.iter().map(|x| x.1).fold(0u64, u64::saturating_add);
     if total <= budget {
-        return (0..n).collect();
+        return ((0..n).collect(), 0);
     }
     let any_urgent = ops.iter().any(|x| x.2);
     if !any_urgent {
         let meta: Vec<(OpKind, u64, bool)> = ops.iter().map(|&(k, b, u, _, _)| (k, b, u)).collect();
-        return (0..plan_drain_count(&meta, budget)).collect();
+        return ((0..plan_drain_count(&meta, budget)).collect(), 0);
     }
 
     // Build transitive dependency closure of urgent entries walking backward so
@@ -769,22 +836,47 @@ fn select_drain_indices(
             non_urgent_meta.push((k, b, false));
         }
     }
-    if !non_urgent_meta.is_empty() && urgent_bytes < budget {
+    if non_urgent_meta.is_empty() {
+        return (selected, 0);
+    }
+    let next_deferred = if urgent_bytes < budget {
         let rem = budget.saturating_sub(urgent_bytes);
         let non_urgent_total: u64 = non_urgent_meta.iter().map(|x| x.1).fold(0u64, u64::saturating_add);
         if non_urgent_total <= rem {
             selected.extend(non_urgent_idx);
+            0
         } else {
             let cut = plan_drain_count(&non_urgent_meta, rem);
-            // Only append non-urgent ops that fit inside `rem` (don't exceed budget
-            // when urgent ops already made forward progress this submission).
             let cut_bytes: u64 = non_urgent_meta[..cut].iter().map(|x| x.1).fold(0u64, u64::saturating_add);
             if cut_bytes <= rem {
                 selected.extend(&non_urgent_idx[..cut]);
+                0
+            } else if deferred >= 1 {
+                // Guarantee forward progress for oversized non-urgent road mip-0
+                // upgrades after at most 1 deferred submission.
+                let chain = first_non_urgent_chain(&non_urgent_meta);
+                selected.extend(&non_urgent_idx[..chain]);
+                0
+            } else {
+                deferred.saturating_add(1)
             }
         }
-    }
-    selected
+    } else if deferred >= 1 {
+        let chain = first_non_urgent_chain(&non_urgent_meta);
+        selected.extend(&non_urgent_idx[..chain]);
+        0
+    } else {
+        deferred.saturating_add(1)
+    };
+    (selected, next_deferred)
+}
+
+#[cfg(test)]
+fn select_drain_indices(
+    ops: &[(OpKind, u64, bool, u64, [usize; 2])],
+    budget: u64,
+) -> Vec<usize> {
+    select_drain_indices_with_deferred(ops, budget, 0).0
 }
 
 /// Chooses how many leading entries of `ops` to drain in one submission,
@@ -865,7 +957,9 @@ pub(crate) fn take() -> Vec<Op> {
             (q.kind(), q.bytes, q.urgent, handle, res)
         })
         .collect();
-    let indices = select_drain_indices(&meta, DRAIN_BUDGET_BYTES);
+    let deferred = NON_URGENT_DEFERRED.load(Relaxed);
+    let (indices, next_deferred) = select_drain_indices_with_deferred(&meta, drain_budget_bytes(), deferred);
+    NON_URGENT_DEFERRED.store(next_deferred, Relaxed);
     if indices.len() == queued.len() && indices.iter().enumerate().all(|(a, &b)| a == b) {
         return queued.drain(..).map(|q| q.op).collect();
     }
@@ -891,6 +985,7 @@ pub(crate) fn take() -> Vec<Op> {
 /// submissions so nothing remains deferred across a settle).
 pub(crate) fn take_all() -> Vec<Op> {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    NON_URGENT_DEFERRED.store(0, Relaxed);
     queued.drain(..).map(|q| q.op).collect()
 }
 
@@ -1007,6 +1102,62 @@ mod urgent_extract_tests {
 
         assert_eq!(plan_drain_count(&queue, DRAIN_BUDGET_BYTES), 2);
         assert_eq!(plan_drain_count(&[], DRAIN_BUDGET_BYTES), 0);
+    }
+
+    #[test]
+    fn non_urgent_road_mip0_chain_never_starves_under_continuous_urgent_ops() {
+        use super::{effective_drain_budget_bytes, select_drain_indices_with_deferred};
+
+        // 14 MiB non-urgent road mip-0 upgrade chain (Upload 12 MiB + Copy 2 MiB + Shows)
+        // followed by a second 10 MiB non-urgent chain, paired with continuous 5 MiB urgent ops
+        // under a 12 MiB budget (`cut_bytes = 14 MiB > rem = 7 MiB`).
+        let ops = [
+            (OpKind::Upload, 12 * MIB, false, 0, [100, 0]),
+            (OpKind::Copy, 2 * MIB, false, 0, [100, 101]),
+            (OpKind::Shows, 0, false, 1, [101, 0]),
+            (OpKind::Upload, 10 * MIB, false, 0, [200, 0]),
+            (OpKind::Shows, 0, false, 2, [200, 0]),
+            (OpKind::Upload, 5 * MIB, true, 0, [300, 0]),
+            (OpKind::Shows, 0, true, 3, [300, 0]),
+        ];
+
+        // Submission 1 (`deferred = 0`): urgent [5, 6] drains; road chain deferred once -> `deferred = 1`.
+        let (picked1, deferred1) = select_drain_indices_with_deferred(&ops, 12 * MIB, 0);
+        assert_eq!(picked1, vec![5, 6]);
+        assert_eq!(deferred1, 1);
+
+        // Submission 2 (`deferred = 1`): even with another 5 MiB urgent op, the head road mip-0
+        // chain [0, 1, 2] MUST drain immediately and reset `deferred = 0` (never starves!).
+        let (picked2, deferred2) = select_drain_indices_with_deferred(&ops, 12 * MIB, deferred1);
+        assert_eq!(picked2, vec![5, 6, 0, 1, 2]);
+        assert_eq!(deferred2, 0);
+
+        // Even when continuous urgent bursts saturate the entire 12 MiB budget (`14 MiB >= 12 MiB`),
+        // a deferred non-urgent 16 MiB road mip-0 chain still makes forward progress on submission 2.
+        let saturated = [
+            (OpKind::Upload, 16 * MIB, false, 0, [400, 0]),
+            (OpKind::Shows, 0, false, 4, [400, 0]),
+            (OpKind::Upload, 14 * MIB, true, 0, [500, 0]),
+            (OpKind::Shows, 0, true, 5, [500, 0]),
+        ];
+        let (sat1, sat_d1) = select_drain_indices_with_deferred(&saturated, 12 * MIB, 0);
+        assert_eq!(sat1, vec![2, 3]);
+        assert_eq!(sat_d1, 1);
+        let (sat2, sat_d2) = select_drain_indices_with_deferred(&saturated, 12 * MIB, sat_d1);
+        assert_eq!(sat2, vec![2, 3, 0, 1]);
+        assert_eq!(sat_d2, 0);
+
+        // Dynamic budget scales to 16 MiB on >=12 GiB discrete GPUs, stays 12 MiB on <=10 GiB / UMA,
+        // and honors LARP_DRAIN_BUDGET_MB overrides.
+        const GIB: u64 = 1 << 30;
+        assert_eq!(effective_drain_budget_bytes(None, 8 * GIB, false), 12 * MIB);
+        assert_eq!(effective_drain_budget_bytes(None, 10 * GIB, false), 12 * MIB);
+        assert_eq!(effective_drain_budget_bytes(None, 11 * GIB + 512 * MIB, false), 16 * MIB);
+        assert_eq!(effective_drain_budget_bytes(None, 16 * GIB, false), 16 * MIB);
+        assert_eq!(effective_drain_budget_bytes(None, 16 * GIB, true), 12 * MIB);
+        assert_eq!(effective_drain_budget_bytes(Some("32"), 8 * GIB, true), 32 * MIB);
+        assert_eq!(effective_drain_budget_bytes(Some("0"), 16 * GIB, false), 16 * MIB);
+        assert_eq!(effective_drain_budget_bytes(Some("bad"), 8 * GIB, false), 12 * MIB);
     }
 }
 
@@ -2122,6 +2273,24 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+/// `LARP_WHOLE_LEVELS_STAY=1` (or `on`/`true`/`yes`) keeps a complete shown
+/// texture when a streaming mip change has missing pieces; off by default
+/// (ported from `iamsandakelum/ravana` `9606f6d8`, GPL-3.0-or-later).
+fn whole_levels_stay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_whole_levels_stay(std::env::var("LARP_WHOLE_LEVELS_STAY").ok().as_deref()))
+}
+
+fn parse_whole_levels_stay(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether an incomplete change leaves a complete shown texture untouched.
+#[inline]
+fn stays_back(whole: bool, shown_whole: bool, stay_enabled: bool) -> bool {
+    !whole && shown_whole && stay_enabled
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -2170,6 +2339,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut hashes = c.hashes;
     let urgent = r.shown.is_none();
     let mut ops = Vec::new();
+    let mut card_copies = 0u64;
+    let mut card_bytes = 0u64;
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
@@ -2196,8 +2367,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
-                add(CARD_COPIES, subresources.len() as u64);
-                add(CARD_BYTES, bytes);
+                card_copies = subresources.len() as u64;
+                card_bytes = bytes;
                 if !subresources.is_empty() {
                     ops.push(QueuedOp::new(
                         Op::Copy { from: old.clone(), into: hosted.clone(), subresources },
@@ -2213,6 +2384,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    if stays_back(whole, r.shown_whole, whole_levels_stay()) {
+        add(KEPT_BACK, 1);
+        return;
+    }
+    if card_copies > 0 {
+        add(CARD_COPIES, card_copies);
+        add(CARD_BYTES, card_bytes);
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, urgent);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -3890,7 +4069,8 @@ const EARLY_HELD_BACK: usize = 48;
 const EARLY_FULL: usize = 49;
 const EARLY_NO_THREAD: usize = 50;
 const EARLY_PANICKED: usize = 51;
-const COUNTS: usize = 52;
+const KEPT_BACK: usize = 52;
+const COUNTS: usize = 53;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3922,7 +4102,7 @@ pub(crate) fn line(frames: f64) {
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
+                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, kept back (incomplete) {:.2}, slots made again {:.1}; resource \
                  objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
@@ -3939,6 +4119,7 @@ pub(crate) fn line(frames: f64) {
                 c[VIEWS],
                 c[VIEWS_DEVICE],
                 c[EXCHANGED],
+                c[KEPT_BACK],
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
             );
@@ -4117,5 +4298,215 @@ mod read_pool_and_burst_tests {
                 });
             }
         });
+    }
+}
+
+/// Copy/upload operation index resolved to indices in `Host::mips_send`'s `seen`
+/// table (ported from `larpcity/larp` #4404, GPL-3.0-or-later).
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MipsStep {
+    Upload(usize),
+    Copy { from: usize, into: usize },
+}
+
+/// Per-texture wave usage tracker for [`emit_mips_waves`].
+#[derive(Clone, Copy)]
+struct MipsWaveSlot {
+    wave: u32,
+    state: D3D12_RESOURCE_STATES,
+}
+
+impl MipsWaveSlot {
+    fn new(state: D3D12_RESOURCE_STATES) -> Self {
+        Self { wave: 0, state }
+    }
+
+    #[inline]
+    fn conflicts(&self, wave_gen: u32, needed: D3D12_RESOURCE_STATES) -> bool {
+        self.wave == wave_gen && self.state != needed
+    }
+
+    #[inline]
+    fn mark(&mut self, wave_gen: u32, state: D3D12_RESOURCE_STATES) {
+        self.wave = wave_gen;
+        self.state = state;
+    }
+}
+
+/// Wave-batching scheduler shared by `Host::mips_send` and unit tests.
+/// Batches disjoint [`MipsStep::Upload`] / [`MipsStep::Copy`] transitions into a
+/// single `ResourceBarrier` wave while avoiding redundant transitions for
+/// sources already containing `COPY_SOURCE`.
+#[allow(dead_code)]
+pub(crate) fn emit_mips_waves(
+    states: &mut [D3D12_RESOURCE_STATES],
+    steps: &[MipsStep],
+    mut on_wave: impl FnMut(&[(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)], &[usize]),
+) {
+    if steps.is_empty() {
+        return;
+    }
+    let mut slots: Vec<MipsWaveSlot> = states.iter().copied().map(MipsWaveSlot::new).collect();
+    let mut barriers: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = Vec::new();
+    let mut wave_steps: Vec<usize> = Vec::new();
+    let mut wave_gen: u32 = 1;
+
+    let move_to = |states: &mut [D3D12_RESOURCE_STATES],
+                   barriers: &mut Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+                   i: usize,
+                   to: D3D12_RESOURCE_STATES| {
+        if states[i] != to {
+            barriers.push((i, states[i], to));
+            states[i] = to;
+        }
+    };
+
+    for (step_idx, &step) in steps.iter().enumerate() {
+        match step {
+            MipsStep::Upload(i) => {
+                if slots[i].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST) {
+                    on_wave(&barriers, &wave_steps);
+                    barriers.clear();
+                    wave_steps.clear();
+                    wave_gen += 1;
+                }
+                move_to(states, &mut barriers, i, D3D12_RESOURCE_STATE_COPY_DEST);
+                slots[i].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
+                wave_steps.push(step_idx);
+            }
+            MipsStep::Copy { from, into } => {
+                if from == into {
+                    continue;
+                }
+                if slots[from].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                    || slots[into].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST)
+                {
+                    on_wave(&barriers, &wave_steps);
+                    barriers.clear();
+                    wave_steps.clear();
+                    wave_gen += 1;
+                }
+                if (states[from].0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                    move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                }
+                move_to(states, &mut barriers, into, D3D12_RESOURCE_STATE_COPY_DEST);
+                slots[from].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                slots[into].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
+                wave_steps.push(step_idx);
+            }
+        }
+    }
+    if !barriers.is_empty() || !wave_steps.is_empty() {
+        on_wave(&barriers, &wave_steps);
+    }
+}
+
+#[cfg(test)]
+mod mips_send_wave_tests {
+    use super::*;
+
+    type RecordedWave = (Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>, Vec<usize>);
+
+    fn collect_waves(
+        initial: &[D3D12_RESOURCE_STATES],
+        steps: &[MipsStep],
+    ) -> (Vec<RecordedWave>, Vec<D3D12_RESOURCE_STATES>) {
+        let mut states = initial.to_vec();
+        let mut waves = Vec::new();
+        emit_mips_waves(&mut states, steps, |barriers, step_indices| {
+            waves.push((barriers.to_vec(), step_indices.to_vec()));
+        });
+        (waves, states)
+    }
+
+    #[test]
+    fn disjoint_copies_and_uploads_batch_into_one_barrier_wave() {
+        let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let initial = [srv, dst, srv, dst, srv, dst, srv];
+        let (waves, final_states) = collect_waves(
+            &initial,
+            &[
+                MipsStep::Copy { from: 0, into: 1 },
+                MipsStep::Copy { from: 2, into: 3 },
+                MipsStep::Copy { from: 4, into: 5 },
+                MipsStep::Upload(6),
+            ],
+        );
+        assert_eq!(waves.len(), 1, "disjoint ops must coalesce into 1 wave");
+        assert_eq!(waves[0].0, vec![(0, srv, src), (2, srv, src), (4, srv, src), (6, srv, dst)]);
+        assert_eq!(waves[0].1, vec![0, 1, 2, 3]);
+        assert_eq!(final_states, vec![src, dst, src, dst, src, dst, dst]);
+    }
+
+    #[test]
+    fn source_already_copy_source_skips_redundant_transition_but_still_splits_write_after_read() {
+        let srv_src = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let (waves, final_states) = collect_waves(
+            &[srv_src, dst],
+            &[MipsStep::Copy { from: 0, into: 1 }, MipsStep::Upload(0)],
+        );
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], (vec![], vec![0]));
+        assert_eq!(waves[1], (vec![(0, srv_src, dst)], vec![1]));
+        assert_eq!(final_states, vec![dst, dst]);
+    }
+
+    #[test]
+    fn chained_upload_then_copy_splits_into_two_ordered_waves() {
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let (waves, final_states) =
+            collect_waves(&[dst, dst], &[MipsStep::Upload(0), MipsStep::Copy { from: 0, into: 1 }]);
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], (vec![], vec![0]));
+        assert_eq!(waves[1], (vec![(0, dst, src)], vec![1]));
+        assert_eq!(final_states, vec![src, dst]);
+    }
+
+    #[test]
+    fn aliased_same_resource_copy_is_skipped_without_self_transition() {
+        let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let (waves, final_states) = collect_waves(
+            &[srv, dst],
+            &[
+                MipsStep::Upload(1),
+                MipsStep::Copy { from: 0, into: 0 },
+                MipsStep::Copy { from: 1, into: 0 },
+            ],
+        );
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0], (vec![], vec![0]));
+        assert_eq!(waves[1], (vec![(1, dst, src), (0, srv, dst)], vec![2]));
+        assert_eq!(final_states, vec![dst, src]);
+    }
+}
+
+#[cfg(test)]
+mod whole_levels_stay_tests {
+    use super::{parse_whole_levels_stay, stays_back};
+
+    #[test]
+    fn incomplete_change_leaves_complete_shown_texture_when_opted_in() {
+        assert!(!parse_whole_levels_stay(None));
+        assert!(!parse_whole_levels_stay(Some("")));
+        assert!(!parse_whole_levels_stay(Some("0")));
+        assert!(!parse_whole_levels_stay(Some("off")));
+        assert!(!parse_whole_levels_stay(Some("FALSE")));
+        assert!(parse_whole_levels_stay(Some("1")));
+        assert!(parse_whole_levels_stay(Some("on")));
+        assert!(parse_whole_levels_stay(Some("TRUE")));
+        assert!(parse_whole_levels_stay(Some(" yes ")));
+
+        assert!(stays_back(false, true, true));
+        assert!(!stays_back(false, true, false));
+        assert!(!stays_back(false, false, true));
+        assert!(!stays_back(true, true, true));
+        assert!(!stays_back(true, false, true));
     }
 }

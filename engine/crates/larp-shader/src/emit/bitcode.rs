@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod gates;
 pub mod opt;
 mod pairs;
 
@@ -778,74 +779,192 @@ impl Module {
 
     /// Provable power-of-2 byte alignment of an integer value `v`, capped at 16
     /// (returns one of `1, 2, 4, 8, 16`).
+    ///
+    /// Uses a monotone greatest-fixed-point worklist (`top = 16`, `meet = min`)
+    /// over the local dependency cone up to `depth`, so loop induction `Op::Phi`
+    /// nodes (e.g. `phi(base16, add(phi, 16))`) retain their true alignment
+    /// instead of collapsing to `1`.
     pub(crate) fn known_align(&self, v: V, depth: u32) -> u32 {
-        let mut visiting = Vec::new();
-        self.known_align_inner(v, depth, &mut visiting)
-    }
-
-    fn known_align_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
-        if let Some((_, k)) = self.int_k(v) {
-            return if k == 0 {
+        const MAX_NODES: usize = 256;
+        let const_align = |k: u64| -> u32 {
+            if k == 0 {
                 16
             } else {
                 1u32 << k.trailing_zeros().min(4)
-            };
+            }
+        };
+        if let Some((_, k)) = self.int_k(v) {
+            return const_align(k);
         }
         if depth == 0 {
             return 1;
         }
-        let V::Inst(idx) = v else {
+        let V::Inst(root_idx) = v else {
             return 1;
         };
-        let next = depth - 1;
-        match &self.insts[idx as usize].op {
-            Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
-                Some((_, s)) => {
-                    let s = (s.min(4)) as u32;
-                    let base = self.known_align_inner(*x, next, visiting);
-                    (base << s).min(16)
+
+        let push_children = |idx: u32, out: &mut Vec<u32>| match &self.insts[idx as usize].op {
+            Op::Bin(Bin::Shl, x, _) => {
+                if let V::Inst(c) = *x {
+                    out.push(c);
                 }
-                None => self.known_align_inner(*x, next, visiting),
-            },
-            Op::Bin(Bin::And, x, y) => self
-                .known_align_inner(*x, next, visiting)
-                .max(self.known_align_inner(*y, next, visiting)),
-            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, x, y) => self
-                .known_align_inner(*x, next, visiting)
-                .min(self.known_align_inner(*y, next, visiting)),
-            Op::Bin(Bin::Mul, x, y) => {
-                let a = self.known_align_inner(*x, next, visiting);
-                let b = self.known_align_inner(*y, next, visiting);
-                a.saturating_mul(b).min(16)
             }
-            Op::Select(_, x, y) => self
-                .known_align_inner(*x, next, visiting)
-                .min(self.known_align_inner(*y, next, visiting)),
-            Op::Phi(inc) => {
-                if inc.is_empty() || visiting.contains(&idx) {
-                    return 1;
+            Op::Bin(Bin::And | Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Mul, x, y)
+            | Op::Select(_, x, y) => {
+                if let V::Inst(c) = *x {
+                    out.push(c);
                 }
-                visiting.push(idx);
-                let mut best = 16u32;
+                if let V::Inst(c) = *y {
+                    out.push(c);
+                }
+            }
+            Op::Cast(Cast::ZExt | Cast::SExt, x) => {
+                if let V::Inst(c) = *x {
+                    out.push(c);
+                }
+            }
+            Op::Phi(inc) => {
                 for &(val, _) in inc {
-                    best = best.min(self.known_align_inner(val, next, visiting));
-                    if best <= 1 {
-                        break;
+                    if let V::Inst(c) = val {
+                        out.push(c);
                     }
                 }
-                visiting.pop();
-                best
             }
-            Op::Call(f, args)
-                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.binary.i32"
                     && args.len() == 3
-                    && matches!(self.int_value(args[0]), Some(39 | 40)) =>
-            {
-                self.known_align_inner(args[1], next, visiting)
-                    .min(self.known_align_inner(args[2], next, visiting))
+                    && matches!(self.int_value(args[0]), Some(37..=40))
+                {
+                    if let V::Inst(c) = args[1] {
+                        out.push(c);
+                    }
+                    if let V::Inst(c) = args[2] {
+                        out.push(c);
+                    }
+                } else if name == "dx.op.tertiary.i32"
+                    && args.len() == 4
+                    && matches!(self.int_value(args[0]), Some(48 | 49))
+                {
+                    for &a in &args[1..4] {
+                        if let V::Inst(c) = a {
+                            out.push(c);
+                        }
+                    }
+                }
             }
-            _ => 1,
+            _ => {}
+        };
+
+        let mut nodes: Vec<u32> = Vec::with_capacity(16);
+        let mut dists: Vec<u32> = Vec::with_capacity(16);
+        let mut node_pos: FxHashMap<u32, usize> = FxHashMap::default();
+        nodes.push(root_idx);
+        dists.push(0);
+        node_pos.insert(root_idx, 0);
+
+        let mut children_buf: Vec<u32> = Vec::with_capacity(8);
+        let mut head = 0usize;
+        while head < nodes.len() {
+            let idx = nodes[head];
+            let d = dists[head];
+            head += 1;
+            if d + 1 >= depth {
+                continue;
+            }
+            children_buf.clear();
+            push_children(idx, &mut children_buf);
+            for &c in &children_buf {
+                if node_pos.contains_key(&c) || nodes.len() >= MAX_NODES {
+                    continue;
+                }
+                let pos = nodes.len();
+                node_pos.insert(c, pos);
+                nodes.push(c);
+                dists.push(d + 1);
+            }
         }
+
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (pos, &idx) in nodes.iter().enumerate() {
+            children_buf.clear();
+            push_children(idx, &mut children_buf);
+            for &c in &children_buf {
+                if let Some(&cpos) = node_pos.get(&c) {
+                    users[cpos].push(pos);
+                }
+            }
+        }
+
+        let mut align = vec![16u32; nodes.len()];
+        let mut work: Vec<usize> = (0..nodes.len()).collect();
+        let mut in_work = vec![true; nodes.len()];
+
+        while let Some(pos) = work.pop() {
+            in_work[pos] = false;
+            let idx = nodes[pos];
+            let val_of = |operand: V| -> u32 {
+                if let Some((_, k)) = self.int_k(operand) {
+                    return const_align(k);
+                }
+                if let V::Inst(c) = operand
+                    && let Some(&cpos) = node_pos.get(&c)
+                {
+                    return align[cpos];
+                }
+                1
+            };
+            let new_val = match &self.insts[idx as usize].op {
+                Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
+                    Some((_, s)) => (val_of(*x) << (s.min(4) as u32)).min(16),
+                    None => val_of(*x),
+                },
+                Op::Bin(Bin::And, x, y) => val_of(*x).max(val_of(*y)),
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, x, y) => {
+                    val_of(*x).min(val_of(*y))
+                }
+                Op::Bin(Bin::Mul, x, y) => val_of(*x).saturating_mul(val_of(*y)).min(16),
+                Op::Select(_, x, y) => val_of(*x).min(val_of(*y)),
+                Op::Cast(Cast::ZExt | Cast::SExt, x) => val_of(*x),
+                Op::Phi(inc) => {
+                    if inc.is_empty() || inc.iter().all(|&(val, _)| val == V::Inst(idx)) {
+                        1
+                    } else {
+                        inc.iter().fold(16u32, |acc, &(val, _)| acc.min(val_of(val)))
+                    }
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.binary.i32"
+                        && args.len() == 3
+                        && matches!(self.int_value(args[0]), Some(37..=40))
+                    {
+                        val_of(args[1]).min(val_of(args[2]))
+                    } else if name == "dx.op.tertiary.i32"
+                        && args.len() == 4
+                        && matches!(self.int_value(args[0]), Some(48 | 49))
+                    {
+                        val_of(args[1])
+                            .saturating_mul(val_of(args[2]))
+                            .min(16)
+                            .min(val_of(args[3]))
+                    } else {
+                        1
+                    }
+                }
+                _ => 1,
+            };
+            if new_val < align[pos] {
+                align[pos] = new_val;
+                for &u in &users[pos] {
+                    if !in_work[u] {
+                        in_work[u] = true;
+                        work.push(u);
+                    }
+                }
+            }
+        }
+        align[0]
     }
 
     // ---- f32 value ranges ----
@@ -1532,10 +1651,69 @@ impl Module {
         }
     }
 
+    /// Whether `v` is an `f32` constant with value `>= +0.0` (never negative or `-0.0` or NaN).
+    fn is_nonneg_f32_const(&self, v: V) -> bool {
+        self.f32_value(v)
+            .is_some_and(|k| k >= 0.0 && !k.is_sign_negative())
+    }
+
+    /// Whether `v` is provably non-negative even under 0.5-ULP FMA / fast-math, so
+    /// feeding it to `Sqrt(24)` or `Rsqrt(25)` cannot turn a valid non-negative
+    /// radicand negative (`NaN`). Subtractive forms like `1 - x*x - y*y` return `false`.
+    fn is_nonneg_radicand(&self, v: V, depth: u32) -> bool {
+        if self.is_nonneg_f32_const(v) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Mul, a, b) => {
+                a == b || (self.is_nonneg_radicand(*a, next) && self.is_nonneg_radicand(*b, next))
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                self.is_nonneg_radicand(*a, next) && self.is_nonneg_radicand(*b, next)
+            }
+            Op::Select(_, t, f) => {
+                self.is_nonneg_radicand(*t, next) && self.is_nonneg_radicand(*f, next)
+            }
+            Op::Call(_, _) => match self.dx_call(idx) {
+                // FAbs(6), Saturate(7), Exp(21), Frc(22)
+                Some(("dx.op.unary.f32", 6 | 7 | 21 | 22, _)) => true,
+                // FMax(35): non-negative if either operand is `>= 0.0` or provably non-negative.
+                Some(("dx.op.binary.f32", 35, &[a, b])) => {
+                    self.is_nonneg_f32_const(a)
+                        || self.is_nonneg_f32_const(b)
+                        || self.is_nonneg_radicand(a, next)
+                        || self.is_nonneg_radicand(b, next)
+                }
+                // FMin(36): non-negative if both operands are non-negative.
+                Some(("dx.op.binary.f32", 36, &[a, b])) => {
+                    self.is_nonneg_radicand(a, next) && self.is_nonneg_radicand(b, next)
+                }
+                // FMad(46, a, b, c): `a*b + c` is non-negative when `a == b` (or both >= 0) and `c >= 0`.
+                Some(("dx.op.tertiary.f32", 46, &[a, b, c])) => {
+                    (a == b
+                        || (self.is_nonneg_radicand(a, next) && self.is_nonneg_radicand(b, next)))
+                        && self.is_nonneg_radicand(c, next)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Instructions whose f32 binary ops must stay strictly IEEE-exact.
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
-        let mut work: Vec<u32> = Vec::new();
+        let mut full_work: Vec<u32> = Vec::new();
+        let mut fp_seeds: Vec<V> = Vec::new();
+        let mut direct_strict: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
             if let V::Inst(idx) = v
                 && !strict[idx as usize]
@@ -1556,18 +1734,21 @@ impl Module {
                                 .f32_value(*b)
                                 .is_some_and(|y| y.is_normal() && (1.0f32 / y).is_normal()) =>
                     {
-                        strict[i as usize] = true;
+                        direct_strict.push(i);
                     }
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
                         if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && (self.may_be_non_finite(*a, 2)
                                 || self.may_be_non_finite(*b, 2)) =>
                     {
-                        strict[i as usize] = true;
+                        direct_strict.push(i);
                     }
                     Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
-                        mark(*a, &mut strict, &mut work);
-                        mark(*b, &mut strict, &mut work);
+                        mark(*a, &mut strict, &mut full_work);
+                        mark(*b, &mut strict, &mut full_work);
+                    }
+                    Op::Cast(Cast::FpToSi | Cast::FpToUi, x) => {
+                        fp_seeds.push(*x);
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
@@ -1581,22 +1762,30 @@ impl Module {
                                 .is_some_and(|id| self.strict_outputs.contains(&id))
                             && let Some(&val) = args.get(4)
                         {
-                            mark(val, &mut strict, &mut work);
+                            mark(val, &mut strict, &mut full_work);
                         } else if name.starts_with("dx.op.isSpecialFloat.")
                             && let Some(&val) = args.get(1)
                         {
-                            mark(val, &mut strict, &mut work);
+                            mark(val, &mut strict, &mut full_work);
                         } else if name == "dx.op.unary.f32"
-                            && args
-                                .first()
-                                .and_then(|&op| self.int_value(op))
-                                .is_some_and(|op| matches!(op, 26..=29))
+                            && let Some(op) = args.first().and_then(|&op| self.int_value(op))
                             && let Some(&val) = args.get(1)
                         {
-                            // Discontinuous rounding ops (Round_ne/floor/ceil/trunc):
-                            // keep their backward cone strictly IEEE-exact so 0.5-ULP
-                            // FMad contraction cannot flip integer tile/grid boundaries.
-                            mark(val, &mut strict, &mut work);
+                            match op {
+                                // `Sqrt`(24) / `Rsqrt`(25): skip when radicand is provably
+                                // non-negative under 0.5-ULP FMA (`dot(v,v)`, `FMax(>=0)`,
+                                // `Saturate`, `FAbs`, `UiToFp`, sums of squares). Subtractive
+                                // forms (`1 - x*x - y*y`) stay strictly exact.
+                                24 | 25 if !self.is_nonneg_radicand(val, 6) => {
+                                    fp_seeds.push(val);
+                                }
+                                // Discontinuous / domain-sensitive float ops:
+                                // `Frc`(22), `Log`(23), `Round_ne`/`ni`/`pi`/`z`(26..=29).
+                                22 | 23 | 26..=29 => {
+                                    fp_seeds.push(val);
+                                }
+                                _ => {}
+                            }
                         } else if name == "dx.op.tertiary.f32"
                             && args
                                 .first()
@@ -1608,28 +1797,107 @@ impl Module {
                             // Keep `Bin::Mul` feeding arg 3 of `dx.op.tertiary.f32(46)`
                             // strictly IEEE-exact so LLVM 3.7 `fast` (`0x1f`) reassociation
                             // never alters compensated 3-op FFMA UNORM unpacks (`p_lo`).
-                            strict[c_idx as usize] = true;
+                            direct_strict.push(c_idx);
                         }
                     }
                     _ => {}
                 }
             }
         }
+        // Phase 1: Full-cone strictness (`SV_Position` / `SV_Depth` / `strict_outputs`,
+        // `isSpecialFloat`, `fcmp ord|uno`), including conservative LDS propagation.
         let mut seeded_lds = false;
-        while let Some(i) = work.pop() {
+        while let Some(i) = full_work.pop() {
             if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
                 seeded_lds = true;
                 for blk in &self.blocks {
                     for &s in &blk.body {
                         if let Op::Store(_, val) = self.insts[s as usize].op {
-                            mark(val, &mut strict, &mut work);
+                            mark(val, &mut strict, &mut full_work);
                         }
                     }
                 }
             }
             for_each_operand(&self.insts[i as usize].op, |v| {
-                mark(v, &mut strict, &mut work);
+                mark(v, &mut strict, &mut full_work);
             });
+        }
+        // Phase 2: Float-dataflow-only strictness (`Sqrt`/`Rsqrt`/`Round`/`Log`/`Frc`/
+        // `FpToSi`/`FpToUi`). Stops at `FMax(>=0)`, `Saturate`, `FAbs`, int-to-float casts,
+        // load/extract results (never tainting load-address operands), and `Op::Load`
+        // (never propagating into unrelated LDS `Op::Store`s across the shader).
+        let mut fp_work: Vec<u32> = Vec::new();
+        for v in fp_seeds {
+            mark(v, &mut strict, &mut fp_work);
+        }
+        while let Some(i) = fp_work.pop() {
+            let inst = &self.insts[i as usize];
+            match &inst.op {
+                Op::Bin(_, a, b)
+                    if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                {
+                    mark(*a, &mut strict, &mut fp_work);
+                    mark(*b, &mut strict, &mut fp_work);
+                }
+                Op::Bin(Bin::Xor, a, b) => {
+                    if self.int_k(*b) == Some((32, 0x8000_0000)) {
+                        mark(*a, &mut strict, &mut fp_work);
+                    } else if self.int_k(*a) == Some((32, 0x8000_0000)) {
+                        mark(*b, &mut strict, &mut fp_work);
+                    }
+                }
+                Op::Cast(Cast::Bitcast, x) => {
+                    mark(*x, &mut strict, &mut fp_work);
+                }
+                Op::Select(_, t, f) => {
+                    mark(*t, &mut strict, &mut fp_work);
+                    mark(*f, &mut strict, &mut fp_work);
+                }
+                Op::Phi(arms) => {
+                    for &(v, _) in arms {
+                        mark(v, &mut strict, &mut fp_work);
+                    }
+                }
+                Op::Call(_, _) => match self.dx_call(i) {
+                    // Stop at `FAbs(6)`, `Saturate(7)`, and `FMax(35)` clamped `>= 0.0`.
+                    Some(("dx.op.unary.f32", 6 | 7, _)) => {}
+                    Some(("dx.op.binary.f32", 35, &[a, b]))
+                        if self.is_nonneg_f32_const(a) || self.is_nonneg_f32_const(b) => {}
+                    Some(("dx.op.unary.f32", _, &[a])) => {
+                        mark(a, &mut strict, &mut fp_work);
+                    }
+                    Some(("dx.op.binary.f32", 35 | 36, &[a, b])) => {
+                        mark(a, &mut strict, &mut fp_work);
+                        mark(b, &mut strict, &mut fp_work);
+                    }
+                    Some(("dx.op.tertiary.f32", 46, &[a, b, c])) => {
+                        mark(a, &mut strict, &mut fp_work);
+                        mark(b, &mut strict, &mut fp_work);
+                        mark(c, &mut strict, &mut fp_work);
+                    }
+                    Some(("dx.op.dot2" | "dx.op.dot3" | "dx.op.dot4", _, rest)) => {
+                        for &v in rest {
+                            mark(v, &mut strict, &mut fp_work);
+                        }
+                    }
+                    Some((name, _, rest))
+                        if name.ends_with(".f32")
+                            && (name.starts_with("dx.op.wave")
+                                || name.starts_with("dx.op.quad")) =>
+                    {
+                        if let Some(&v) = rest.first() {
+                            mark(v, &mut strict, &mut fp_work);
+                        }
+                    }
+                    // Stop at all memory/texture/cbuffer/input loads, handle ops, and int casts.
+                    _ => {}
+                },
+                // Stop at `SiToFp`/`UiToFp`, `Extract` (load tuples), `Load` (LDS), `Gep`, `Cmp`, etc.
+                _ => {}
+            }
+        }
+        for idx in direct_strict {
+            strict[idx as usize] = true;
         }
         for &idx in &self.pinned_strict {
             if (idx as usize) < strict.len() {
@@ -2134,10 +2402,10 @@ impl Module {
                                 // their result depends on which lanes are live.
                                 !name.starts_with("storeOutput")
                                     && (lane_sensitive
-                                        || matches!(
-                                            opt::effect(function),
-                                            opt::Effect::Lanes | opt::Effect::Writes
-                                        ))
+                                        || {
+                                            let eff = opt::effect(function);
+                                            eff == opt::Effect::Lanes || eff.is_write()
+                                        })
                             }
                             _ => false,
                         };
@@ -2673,17 +2941,19 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => {
-                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-strict f32 arithmetic so the
-                        // backend can fuse FMA/VOPD while keeping `SV_Position` / `SV_Depth*`
+                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-strict f32 arithmetic on AMD RDNA 4
+                        // so the backend can fuse FMA/VOPD while keeping `SV_Position` / `SV_Depth*`
                         // / clip / cull / barycentrics backward cones, `isSpecialFloat` /
                         // `ord` / `uno` inputs, `fdiv`, non-finite sources, and `fsub -0.0, x`
                         // sign-bit negations strictly IEEE-exact.
-                        // On AMD RDNA 2/3 (`amd_strict_fp()`), omit `UnsafeAlgebra` (0x01, which
+                        // On AMD RDNA 2/3 (`amd_strict_fp()`) and NVIDIA/non-AMD
+                        // (`nvidia_strict_fp()`, default ON), omit `UnsafeAlgebra` (0x01, which
                         // LLVM 3.7's BitcodeReader expands to full `fast` 0x1f), `nnan` (0x02),
-                        // and `ninf` (0x04), emitting only `0x18` (`nsz | arcp`) so `amdxc64.dll`
-                        // keeps NaN/Inf guards intact and does not spread black shadow patches
-                        // through indirect lighting, while RDNA 4 (RX 9000) and non-AMD keep
-                        // full `0x1f` (`fast`).
+                        // and `ninf` (0x04), emitting only `0x18` (`nsz | arcp`) so `amdxc64` and
+                        // `ptxas`/`nvwgf2umx` keep NaN/Inf guards intact.
+                        // Even on AMD RDNA 4 (`0x1f`), emit `0x18` on non-constant `fsub` when an
+                        // operand is `Bin::Mul` so `amdxc64` cannot re-contract what
+                        // `contract_non_strict_fmad` intentionally kept exact.
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                         if self.fast_fp
                             && !strict_fp[i as usize]
@@ -2691,7 +2961,34 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul)
                         {
-                            let fmf = if super::amd_strict_fp() { 0x18u64 } else { 0x1fu64 };
+                            let is_mul_op = |v: V| {
+                                matches!(
+                                    v,
+                                    V::Inst(id)
+                                        if matches!(
+                                            self.insts[id as usize].op,
+                                            Op::Bin(Bin::Mul, ..)
+                                        )
+                                )
+                            };
+                            let is_nonconst_fsub_mul = *op == Bin::Sub
+                                && ((is_mul_op(*a) && self.f32_value(*b).is_none())
+                                    || matches!(
+                                        *b,
+                                        V::Inst(id)
+                                            if matches!(
+                                                self.insts[id as usize].op,
+                                                Op::Bin(Bin::Mul, x, y)
+                                                    if self.f32_value(*a).is_none()
+                                                        || (self.f32_value(x).is_none()
+                                                            && self.f32_value(y).is_none())
+                                            )
+                                    ));
+                            let fmf = if super::safe_fast_fp() || is_nonconst_fsub_mul {
+                                0x18u64
+                            } else {
+                                0x1fu64
+                            };
                             w.record(2, &[rel(*a), rel(*b), *op as u64, fmf]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
@@ -3389,13 +3686,19 @@ mod pixel_discard_tests {
             s.m.terminate(e, Term::Ret);
             s
         };
-        let emit_under = |amd: bool, rdna4: bool, fast_fp_env: Option<bool>| -> (Vec<u8>, Vec<u8>) {
+        let emit_under = |amd: bool,
+                          rdna4: bool,
+                          amd_fast_env: Option<bool>,
+                          nv_strict_env: Option<bool>|
+         -> (Vec<u8>, Vec<u8>) {
             let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(amd));
             let prev_r4 = crate::emit::lower::TEST_HOST_AMD_RDNA4.replace(Some(rdna4));
-            let prev_env = crate::emit::TEST_AMD_FAST_FP.replace(Some(fast_fp_env));
+            let prev_env = crate::emit::TEST_AMD_FAST_FP.replace(Some(amd_fast_env));
+            let prev_nv = crate::emit::TEST_NVIDIA_STRICT_FP.replace(Some(nv_strict_env));
             let prev_sel = crate::emit::TEST_SELECTIVE_FAST_FP.replace(Some(true));
             let container = build_shader().finish();
             crate::emit::TEST_SELECTIVE_FAST_FP.set(prev_sel);
+            crate::emit::TEST_NVIDIA_STRICT_FP.set(prev_nv);
             crate::emit::TEST_AMD_FAST_FP.set(prev_env);
             crate::emit::lower::TEST_HOST_AMD_RDNA4.set(prev_r4);
             crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
@@ -3408,18 +3711,31 @@ mod pixel_discard_tests {
             let raw_bc = dxil_part[bc_offset..bc_offset + bc_size].to_vec();
             (raw_bc, container)
         };
-        let (non_amd_bc, mut non_amd_dxil) = emit_under(false, false, None);
-        let (rdna4_bc, mut rdna4_dxil) = emit_under(true, true, None);
-        let (rdna23_bc, mut rdna23_dxil) = emit_under(true, false, None);
-        let (rdna4_forced_strict_bc, _) = emit_under(true, true, Some(false));
-        let (rdna23_forced_fast_bc, _) = emit_under(true, false, Some(true));
+        let (non_amd_bc, mut non_amd_dxil) = emit_under(false, false, None, None);
+        let (non_amd_optout_bc, _) = emit_under(false, false, None, Some(false));
+        let (rdna4_bc, mut rdna4_dxil) = emit_under(true, true, None, None);
+        let (rdna23_bc, mut rdna23_dxil) = emit_under(true, false, None, None);
+        let (rdna4_forced_strict_bc, _) = emit_under(true, true, Some(false), None);
+        let (rdna23_forced_fast_bc, _) = emit_under(true, false, Some(true), None);
 
         let non_amd_ops = decode_binop_fmf(&non_amd_bc);
+        let non_amd_optout_ops = decode_binop_fmf(&non_amd_optout_bc);
         let rdna4_ops = decode_binop_fmf(&rdna4_bc);
         let rdna23_ops = decode_binop_fmf(&rdna23_bc);
         assert_eq!(non_amd_ops.len(), 2, "expected fmul + fadd binops in finished DXIL");
         for &(op, fmf) in &non_amd_ops {
-            assert_eq!(fmf, Some(0x1f), "non-AMD binop {op} must emit full fast 0x1f");
+            assert_eq!(
+                fmf,
+                Some(0x18),
+                "non-AMD (NVIDIA) default binop {op} MUST emit safe 0x18 (nsz | arcp), got {fmf:#x?}"
+            );
+        }
+        for &(op, fmf) in &non_amd_optout_ops {
+            assert_eq!(
+                fmf,
+                Some(0x1f),
+                "non-AMD with LARP_NVIDIA_STRICT_FP=0 binop {op} must emit full fast 0x1f"
+            );
         }
         for &(op, fmf) in &rdna4_ops {
             assert_eq!(fmf, Some(0x1f), "RDNA 4 binop {op} must emit full fast 0x1f");
@@ -3432,15 +3748,16 @@ mod pixel_discard_tests {
             );
         }
 
-        assert_eq!(rdna4_bc, non_amd_bc, "RDNA 4 must emit full fast-math (0x1f) matching non-AMD");
-        assert_ne!(rdna23_bc, non_amd_bc, "RDNA 2/3 must not emit full fast (0x1f)");
+        assert_eq!(non_amd_bc, rdna23_bc, "NVIDIA default safe FMF (0x18) must match RDNA 2/3");
+        assert_eq!(rdna4_bc, non_amd_optout_bc, "RDNA 4 must emit full fast-math (0x1f)");
+        assert_ne!(rdna23_bc, rdna4_bc, "RDNA 2/3 must not emit full fast (0x1f)");
         assert_eq!(rdna4_forced_strict_bc, rdna23_bc, "LARP_AMD_FAST_FP=0 forces safe FMF on RDNA 4");
-        assert_eq!(rdna23_forced_fast_bc, non_amd_bc, "LARP_AMD_FAST_FP=1 forces full fast (0x1f) on RDNA 2/3");
+        assert_eq!(rdna23_forced_fast_bc, rdna4_bc, "LARP_AMD_FAST_FP=1 forces full fast (0x1f) on RDNA 2/3");
 
         if let Ok(mut v) = crate::emit::validator::Validator::load(
             crate::emit::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut non_amd_dxil).expect("non-AMD DXIL validation failed");
+            v.validate(&mut non_amd_dxil).expect("non-AMD safe-FMF DXIL validation failed");
             v.validate(&mut rdna4_dxil).expect("RDNA 4 DXIL validation failed");
             v.validate(&mut rdna23_dxil).expect("RDNA 2/3 safe-FMF DXIL validation failed");
             if let Some(dxc) = crate::emit::validator::Validator::default_path()
@@ -3497,5 +3814,269 @@ mod pixel_discard_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rdna4_nonconst_fsub_with_mul_emits_safe_0x18_fmf() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 1;
+        let ud = s.user_data_handle();
+        let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let cbuf_ret = s.m.named_struct("dx.types.CBufRet.f32", vec![f32t; 4]);
+        let (k0, k4, k16) = (s.m.i32(0), s.m.i32(4), s.m.i32(16));
+        let cb = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+        let a = s.m.extract(e, cb, 0);
+        let b = s.m.extract(e, cb, 1);
+        let c = s.m.extract(e, cb, 2);
+        let one = s.m.f32(1.0f32.to_bits());
+
+        // Non-constant fsub with Bin::Mul operands -> MUST emit 0x18 even on RDNA 4!
+        let m1 = s.m.bin(e, Bin::Mul, a, b);
+        let sub_lhs = s.m.bin(e, Bin::Sub, m1, c);
+        let m2 = s.m.bin(e, Bin::Mul, b, c);
+        let sub_rhs = s.m.bin(e, Bin::Sub, a, m2);
+        let m3 = s.m.bin(e, Bin::Mul, a, c);
+        let sub_one_mul = s.m.bin(e, Bin::Sub, one, m3);
+        // Plain fsub without Mul operand & plain fadd -> stay 0x1f on RDNA 4!
+        let plain_sub = s.m.bin(e, Bin::Sub, a, b);
+        let plain_add = s.m.bin(e, Bin::Add, a, c);
+
+        let uav = s.root_uav_handle(0);
+        let undef_i = s.m.undef(i32t);
+        let undef_f = s.m.undef(f32t);
+        let m15 = s.m.i8(15);
+        let m1 = s.m.i8(1);
+        s.op(
+            e,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, k0, undef_i, sub_lhs, sub_rhs, sub_one_mul, plain_sub, m15, k4],
+        );
+        s.op(
+            e,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, k16, undef_i, plain_add, undef_f, undef_f, undef_f, m1, k4],
+        );
+        s.m.terminate(e, Term::Ret);
+
+        let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(true));
+        let prev_r4 = crate::emit::lower::TEST_HOST_AMD_RDNA4.replace(Some(true));
+        let prev_env = crate::emit::TEST_AMD_FAST_FP.replace(Some(None));
+        let prev_sel = crate::emit::TEST_SELECTIVE_FAST_FP.replace(Some(true));
+        let mut container = s.finish();
+        crate::emit::TEST_SELECTIVE_FAST_FP.set(prev_sel);
+        crate::emit::TEST_AMD_FAST_FP.set(prev_env);
+        crate::emit::lower::TEST_HOST_AMD_RDNA4.set(prev_r4);
+        crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
+
+        let parsed = crate::dxbc::Container::parse(&container).expect("valid DXBC");
+        let dxil_part = parsed.part(crate::dxbc::FourCC::DXIL).expect("DXIL part").data;
+        let bc_offset = u32::from_le_bytes(dxil_part[16..20].try_into().unwrap()) as usize + 8;
+        let bc_size = u32::from_le_bytes(dxil_part[20..24].try_into().unwrap()) as usize;
+        let ops = decode_binop_fmf(&dxil_part[bc_offset..bc_offset + bc_size]);
+        // Bin::Sub = 1, Bin::Mul = 2, Bin::Add = 0.
+        let sub_fmfs: Vec<Option<u64>> = ops.iter().filter(|&&(op, _)| op == 1).map(|&(_, f)| f).collect();
+        let add_fmfs: Vec<Option<u64>> = ops.iter().filter(|&&(op, _)| op == 0).map(|&(_, f)| f).collect();
+        let mul_fmfs: Vec<Option<u64>> = ops.iter().filter(|&&(op, _)| op == 2).map(|&(_, f)| f).collect();
+        assert_eq!(sub_fmfs, vec![Some(0x18), Some(0x18), Some(0x18), Some(0x1f)]);
+        assert_eq!(add_fmfs, vec![Some(0x1f)]);
+        assert_eq!(mul_fmfs, vec![Some(0x1f), Some(0x1f), Some(0x1f)]);
+
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut container)
+                .expect("RDNA 4 guarded fsub DXIL validation failed");
+        }
+    }
+
+    #[test]
+    fn strict_fp_insts_protects_sqrt_and_rsqrt_backward_cones() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.lds_dwords = 4;
+        s.user_data = 1;
+        let ud = s.user_data_handle();
+        let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+        let cbuf_ret = s.m.named_struct("dx.types.CBufRet.f32", vec![f32t; 4]);
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let cb = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, cbuf_ret, 59, &[ud, k0]);
+        let x = s.m.extract(e, cb, 0);
+        let y = s.m.extract(e, cb, 1);
+        let z = s.m.extract(e, cb, 2);
+        let w = s.m.extract(e, cb, 3);
+        let one = s.m.f32(1.0f32.to_bits());
+        let zero_f = s.m.f32(0.0f32.to_bits());
+        let scale = s.m.f32(255.0f32.to_bits());
+
+        // 1. Subtractive quaternion W reconstruction feeding Sqrt(24): 1.0 - x*x - y*y -> STRICT!
+        let xx = s.m.bin(e, Bin::Mul, x, x);
+        let yy = s.m.bin(e, Bin::Mul, y, y);
+        let rem1 = s.m.bin(e, Bin::Sub, one, xx);
+        let rem2 = s.m.bin(e, Bin::Sub, rem1, yy);
+        let _qw = s.op(e, "unary.f32", Attr::ReadNone, f32t, 24, &[rem2]);
+
+        // 2. Non-provable radicand feeding Rsqrt(25): z*z + w (w may be negative) -> STRICT!
+        let zz_strict = s.m.bin(e, Bin::Mul, z, z);
+        let ambig_rad = s.m.bin(e, Bin::Add, zz_strict, w);
+        let _inv_ambig = s.op(e, "unary.f32", Attr::ReadNone, f32t, 25, &[ambig_rad]);
+
+        // 3. Provably non-negative radicands feeding Sqrt/Rsqrt -> MUST NOT be over-tainted!
+        let ww = s.m.bin(e, Bin::Mul, w, w);
+        let dot_nn = s.m.bin(e, Bin::Add, ww, ww);
+        let _inv_len = s.op(e, "unary.f32", Attr::ReadNone, f32t, 25, &[dot_nn]);
+
+        let clamped_sub = s.m.bin(e, Bin::Sub, w, z);
+        let clamped_max = s.op(e, "binary.f32", Attr::ReadNone, f32t, 35, &[clamped_sub, zero_f]);
+        let _sqrt_max = s.op(e, "unary.f32", Attr::ReadNone, f32t, 24, &[clamped_max]);
+
+        let sat_arg = s.m.bin(e, Bin::Sub, z, w);
+        let sat_v = s.op(e, "unary.f32", Attr::ReadNone, f32t, 7, &[sat_arg]);
+        let _sqrt_sat = s.op(e, "unary.f32", Attr::ReadNone, f32t, 24, &[sat_v]);
+
+        let abs_arg = s.m.bin(e, Bin::Sub, y, z);
+        let abs_v = s.op(e, "unary.f32", Attr::ReadNone, f32t, 6, &[abs_arg]);
+        let _sqrt_abs = s.op(e, "unary.f32", Attr::ReadNone, f32t, 24, &[abs_v]);
+
+        let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let u_f = s.m.cast(e, Cast::UiToFp, tid, f32t);
+        let _sqrt_ui = s.op(e, "unary.f32", Attr::ReadNone, f32t, 24, &[u_f]);
+
+        // 4. FpToUi(saturate(shade_mul) * 255.0): marks `* 255.0` strict, STOPS at `saturate`!
+        let shade_mul = s.m.bin(e, Bin::Mul, y, w);
+        let shade_sat = s.op(e, "unary.f32", Attr::ReadNone, f32t, 7, &[shade_mul]);
+        let pack_mul = s.m.bin(e, Bin::Mul, shade_sat, scale);
+        let _packed = s.m.cast(e, Cast::FpToUi, pack_mul, i32t);
+
+        // 5. Log(23) / Frc(22) / Round(26) via LDS Op::Load MUST NOT taint unrelated LDS Op::Store!
+        let lds = s.lds();
+        let p0 = s.m.element(e, lds, k0);
+        let p1 = s.m.element(e, lds, k1);
+        let unrelated_mul = s.m.bin(e, Bin::Mul, x, z);
+        let unrelated_bits = s.m.cast(e, Cast::Bitcast, unrelated_mul, i32t);
+        s.m.store(e, p0, unrelated_bits);
+        let loaded_i = s.m.load(e, p1);
+        let loaded_f = s.m.cast(e, Cast::Bitcast, loaded_i, f32t);
+        let lds_sub = s.m.bin(e, Bin::Sub, loaded_f, one);
+        let _log_v = s.op(e, "unary.f32", Attr::ReadNone, f32t, 23, &[lds_sub]);
+
+        // 6. Float-dataflow walk stops at rawBufferLoad (never taints load address arithmetic).
+        let addr_f = s.m.bin(e, Bin::Add, x, w);
+        let addr_i = s.m.cast(e, Cast::Bitcast, addr_f, i32t);
+        let srv = s.root_srv_handle(0);
+        let rload = s.raw_buffer_load_i32(e, srv, addr_i, 1, 4, true);
+        let rval_i = s.m.extract(e, rload, 0);
+        let rval = s.m.cast(e, Cast::Bitcast, rval_i, f32t);
+        let frc_add = s.m.bin(e, Bin::Add, rval, one);
+        let _frc_v = s.op(e, "unary.f32", Attr::ReadNone, f32t, 22, &[frc_add]);
+
+        let strict = s.m.strict_fp_insts();
+        let is_strict = |v: V| matches!(v, V::Inst(id) if strict[id as usize]);
+        assert!(is_strict(xx), "x*x feeding subtractive Sqrt must be strict");
+        assert!(is_strict(yy), "y*y feeding subtractive Sqrt must be strict");
+        assert!(is_strict(rem1), "1 - x*x feeding Sqrt must be strict");
+        assert!(is_strict(rem2), "(1 - x*x) - y*y feeding Sqrt must be strict");
+        assert!(is_strict(zz_strict), "z*z feeding ambiguous Rsqrt(z*z + w) must be strict");
+        assert!(is_strict(ambig_rad), "z*z + w feeding Rsqrt must be strict");
+
+        assert!(!is_strict(ww), "w*w feeding non-negative Rsqrt(w*w + w*w) must NOT be strict");
+        assert!(!is_strict(dot_nn), "w*w + w*w feeding Rsqrt must NOT be strict");
+        assert!(!is_strict(clamped_sub), "FMax(>=0) radicand upstream must NOT be strict");
+        assert!(!is_strict(sat_arg), "Saturate radicand upstream must NOT be strict");
+        assert!(!is_strict(abs_arg), "FAbs radicand upstream must NOT be strict");
+
+        assert!(is_strict(pack_mul), "mul directly feeding FpToUi must be strict");
+        assert!(!is_strict(shade_mul), "shading mul behind Saturate must NOT be tainted by FpToUi");
+
+        assert!(is_strict(lds_sub), "sub directly feeding Log(23) must be strict");
+        assert!(
+            !is_strict(unrelated_mul),
+            "float-dataflow Log/Sqrt through Op::Load MUST NOT taint unrelated LDS Op::Store"
+        );
+
+        assert!(is_strict(frc_add), "add directly feeding Frc(22) must be strict");
+        assert!(
+            !is_strict(addr_f),
+            "float-dataflow Frc(22) MUST NOT walk into rawBufferLoad address operands"
+        );
+    }
+
+    #[test]
+    fn known_align_handles_loop_phis_imad_zext_sext_imin_imax() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let loop_b = s.m.new_block();
+        let exit = s.m.new_block();
+        let i16t = s.m.int(16);
+        let i32t = s.t.i32;
+        let (k0, k1, k2, k3, k4, k8, k16) = (
+            s.m.i32(0),
+            s.m.i32(1),
+            s.m.i32(2),
+            s.m.i32(3),
+            s.m.i32(4),
+            s.m.i32(8),
+            s.m.i32(16),
+        );
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let base16 = s.m.bin(entry, Bin::Shl, tid, k4);
+        let base8 = s.m.bin(entry, Bin::Shl, tid, k3);
+        let cond = s.m.cmp(entry, pred::NE, tid, k0);
+        s.m.terminate(entry, Term::Br(loop_b));
+
+        // 1. Loop induction phis with stride 16, 8, 4, 1.
+        let p16 = s.m.phi(loop_b, i32t);
+        let p8 = s.m.phi(loop_b, i32t);
+        let p4 = s.m.phi(loop_b, i32t);
+        let p1 = s.m.phi(loop_b, i32t);
+        let n16 = s.m.bin(loop_b, Bin::Add, p16, k16);
+        let n8 = s.m.bin(loop_b, Bin::Add, p8, k8);
+        let n4 = s.m.bin(loop_b, Bin::Add, p4, k4);
+        let n1 = s.m.bin(loop_b, Bin::Add, p1, k1);
+        s.m.set_phi(p16, vec![(base16, entry), (n16, loop_b)]);
+        s.m.set_phi(p8, vec![(base16, entry), (n8, loop_b)]);
+        s.m.set_phi(p4, vec![(base16, entry), (n4, loop_b)]);
+        s.m.set_phi(p1, vec![(base16, entry), (n1, loop_b)]);
+
+        // 2. IMad(48) / UMad(49)
+        let imad16 = s.op(loop_b, "tertiary.i32", Attr::ReadNone, i32t, 48, &[tid, k16, p16]);
+        let umad8 = s.op(loop_b, "tertiary.i32", Attr::ReadNone, i32t, 49, &[tid, k8, p16]);
+        let umad4 = s.op(loop_b, "tertiary.i32", Attr::ReadNone, i32t, 49, &[tid, k16, p4]);
+
+        // 3. ZExt / SExt from i16
+        let t16 = s.m.cast(loop_b, Cast::Trunc, tid, i16t);
+        let k16_4 = s.m.int_const(i16t, 4);
+        let k16_2 = s.m.int_const(i16t, 2);
+        let sh16_4 = s.m.bin(loop_b, Bin::Shl, t16, k16_4);
+        let sh16_2 = s.m.bin(loop_b, Bin::Shl, t16, k16_2);
+        let zext16 = s.m.cast(loop_b, Cast::ZExt, sh16_4, i32t);
+        let sext4 = s.m.cast(loop_b, Cast::SExt, sh16_2, i32t);
+
+        // 4. IMax(37) / IMin(38)
+        let imax16 = s.op(loop_b, "binary.i32", Attr::ReadNone, i32t, 37, &[p16, base16]);
+        let imin8 = s.op(loop_b, "binary.i32", Attr::ReadNone, i32t, 38, &[p16, base8]);
+        let _ = k2;
+        s.m.terminate(loop_b, Term::CondBr(cond, loop_b, exit));
+        s.m.terminate(exit, Term::Ret);
+
+        assert_eq!(s.m.known_align(p16, 12), 16, "stride-16 loop phi must retain align=16");
+        assert_eq!(s.m.known_align(p8, 12), 8, "stride-8 loop phi must retain align=8");
+        assert_eq!(s.m.known_align(p4, 12), 4, "stride-4 loop phi must retain align=4");
+        assert_eq!(s.m.known_align(p1, 12), 1, "stride-1 loop phi must degrade to align=1");
+        assert_eq!(s.m.known_align(imad16, 12), 16, "IMad(tid, 16, align16) -> 16");
+        assert_eq!(s.m.known_align(umad8, 12), 8, "UMad(tid, 8, align16) -> 8");
+        assert_eq!(s.m.known_align(umad4, 12), 4, "UMad(tid, 16, align4) -> 4");
+        assert_eq!(s.m.known_align(zext16, 12), 16, "ZExt(shl i16, 4) -> 16");
+        assert_eq!(s.m.known_align(sext4, 12), 4, "SExt(shl i16, 2) -> 4");
+        assert_eq!(s.m.known_align(imax16, 12), 16, "IMax(align16, align16) -> 16");
+        assert_eq!(s.m.known_align(imin8, 12), 8, "IMin(align16, align8) -> 8");
     }
 }

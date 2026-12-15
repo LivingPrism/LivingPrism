@@ -469,7 +469,7 @@ impl Module {
     fn effect(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => super::opt::effect(&self.funcs[*f as usize]) == super::opt::Effect::Writes,
+            Op::Call(f, _) => super::opt::effect(&self.funcs[*f as usize]).is_write(),
             _ => false,
         }
     }

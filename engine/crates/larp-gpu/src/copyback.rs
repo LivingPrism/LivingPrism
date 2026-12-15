@@ -49,6 +49,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
+use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -67,9 +68,13 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// A copy into a texture's readback buffer. Both ends (`Kept` readback buffer
+/// and source `HostTexture`) stay alive until [`ran`]; the frame is set by
+/// `buffers::sent` after recording succeeds (`larpcity/larp#6889`, GPL-3.0-or-later).
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
+
+/// Placeholder only: frame zero is valid too. `buffers::sent` overwrites it before deferral.
+const UNSENT: u64 = 0;
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -230,7 +235,7 @@ pub(crate) enum BehindList {
 /// post-submission texture layouts are applied so it can either fuse into the
 /// same-queue `card_before` compare command list or record standalone.
 pub(crate) struct BehindPlan {
-    kept: Vec<(Arc<buffers::Kept>, Arc<crate::resource::HostTexture>)>,
+    kept: Vec<Back>,
     buffer_copies: Vec<readbacks::Copy>,
     to: Vec<crate::barriers::Texture>,
     from: Vec<crate::barriers::Texture>,
@@ -270,10 +275,7 @@ impl BehindPlan {
     /// to `last` (the final list of the submission).
     pub(crate) fn finish_recorded(self, last: &HostList) {
         readbacks::recorded(last, self.buffer_copies, self.frame);
-        buffers::sent(&self.kept, self.frame);
-        if !self.kept.is_empty() {
-            last.defer_texture_backs(self.kept.into_iter().map(|(k, _)| Back(k, self.frame)).collect());
-        }
+        textures_recorded(last, self.kept, self.frame);
     }
 
     /// Records this plan into its own command list (`OnDirect` if
@@ -326,8 +328,8 @@ pub(crate) fn plan_behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+    for (i, Back(_, copy, _)) in kept.iter().enumerate() {
+        if !first_pointer(&kept, i, |Back(_, copy, _)| Arc::as_ptr(copy) as usize) {
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
@@ -342,6 +344,13 @@ pub(crate) fn plan_behind(
     Some(BehindPlan { kept, buffer_copies, to, from, needs_direct, frame, number })
 }
 
+fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {
+    if !kept.is_empty() {
+        buffers::sent(&mut kept, frame);
+        last.defer_texture_backs(kept);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn behind(
     host: &Host,
@@ -353,10 +362,10 @@ pub(crate) fn behind(
     plan_behind(host, runs, number, moved)?.record_standalone(host, last)
 }
 
-/// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// After the submission completes, count each copy and drop its references
+/// to the source texture and readback buffer.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _source, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

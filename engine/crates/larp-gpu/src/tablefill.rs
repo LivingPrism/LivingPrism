@@ -27,7 +27,7 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -254,51 +254,109 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
-/// The count of writes into persistent table `i` so far.
+/// Low 16 bits of each [`Persistent::writes`] word count concurrent active
+/// writers in `will_write..written` (`0` = quiescent / even; non-zero = write
+/// in flight, safe even under concurrent multi-threaded descriptor copies).
+const WRITE_ACTIVE_MASK: u64 = 0xFFFF;
+/// Added in [`written`] to atomically increment the upper 48-bit monotonic
+/// completed-write generation by 1 and decrement the low 16-bit active-writer
+/// count by 1.
+const WRITE_DONE_STEP: u64 = (1u64 << 16) - 1;
+
+/// Token returned by [`will_write`] and passed to [`written`] so both halves
+/// update the exact same `[from..to)` persistent table slice even if
+/// `PERSISTENT` initializes concurrently.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct WriteSpan {
+    from: u32,
+    to: u32,
+}
+
+/// Whether a word returned by [`writes`] represents a quiescent persistent
+/// table (no descriptor copy currently between [`will_write`] and [`written`]).
+#[inline]
+pub(crate) fn is_writes_quiescent(word: u64) -> bool {
+    (word & WRITE_ACTIVE_MASK) == 0
+}
+
+/// The seqlock generation word of persistent table `i` so far (`Acquire` load:
+/// pairs with [`will_write`]'s `AcqRel` and [`written`]'s `Release`).
+#[inline]
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT
+        .get()
+        .and_then(|p| p.writes.get(i as usize))
+        .map_or(0, |w| w.load(Acquire))
+}
+
+fn begin_write_in(p: &Persistent, dst: u64, len: u64, mut on_table: impl FnMut(u32)) -> WriteSpan {
+    if len == 0 {
+        return WriteSpan::default();
+    }
+    let end = dst.saturating_add(len);
+    if end <= p.low || dst >= p.high {
+        return WriteSpan::default();
+    }
+    // Tables are disjoint and sorted by `start`: find the exact `[from..to)`
+    // slice overlapping `[dst, end)`.
+    let mut from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    while from < p.tables.len() && p.tables[from].end <= dst {
+        from += 1;
+    }
+    let mut to = from;
+    while to < p.tables.len() && p.tables[to].start < end {
+        to += 1;
+    }
+    if from == to {
+        return WriteSpan::default();
+    }
+    for t in &p.tables[from..to] {
+        on_table(t.index);
+        p.writes[t.index as usize].fetch_add(1, AcqRel);
+    }
+    WriteSpan { from: from as u32, to: to as u32 }
+}
+
+fn end_write_in(p: &Persistent, span: WriteSpan) {
+    if span.from == span.to {
+        return;
+    }
+    for t in &p.tables[span.from as usize..span.to as usize] {
+        p.writes[t.index as usize].fetch_add(WRITE_DONE_STEP, Release);
+    }
 }
 
 /// The device is about to write the view descriptors `[dst, dst + len)`
-/// (bytes): in a rewrite of a global table, each persistent table they meet is
-/// kept from draws until the rewrite ends.
-pub(crate) fn will_write(dst: u64, len: u64) {
-    if !crate::list::tables_rewriting() {
-        return;
+/// (bytes): marks each overlapping persistent table's seqlock active (and,
+/// inside a global table rewrite, acquires its write lock via
+/// `crate::list::table_writing`). Pair with [`written`] using the returned
+/// [`WriteSpan`].
+pub(crate) fn will_write(dst: u64, len: u64) -> WriteSpan {
+    if len == 0 {
+        return WriteSpan::default();
     }
-    let Some(p) = persistent() else {
-        return;
+    let p = if crate::list::tables_rewriting() {
+        persistent()
+    } else {
+        PERSISTENT.get()
     };
-    let end = dst.saturating_add(len);
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            crate::list::table_writing(t.index);
-        }
-    }
+    let Some(p) = p else {
+        return WriteSpan::default();
+    };
+    begin_write_in(p, dst, len, crate::list::table_writing)
 }
 
-/// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
-/// persistent table it meets has its count of writes moved.
-pub(crate) fn written(dst: u64, len: u64) {
+/// The device finished writing the view descriptors whose span [`will_write`]
+/// returned: advances each overlapping persistent table's completed-write
+/// generation and clears its active-writer count with `Release` ordering.
+pub(crate) fn written(span: WriteSpan) {
+    if span.from == span.to {
+        return;
+    }
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst.saturating_add(len);
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            crate::list::table_writing(t.index);
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
-        }
-    }
+    end_write_in(p, span);
 }
 
 /// What is counted of tables' lists, since the start.
@@ -508,4 +566,63 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_persistent() -> Persistent {
+        Persistent {
+            tables: vec![
+                Table { start: 0x1000, end: 0x1200, index: 0 },
+                Table { start: 0x2000, end: 0x2400, index: 1 },
+            ],
+            layouts: vec![1, 2].into_boxed_slice(),
+            writes: vec![AtomicU64::new(0), AtomicU64::new(0)].into_boxed_slice(),
+            low: 0x1000,
+            high: 0x2400,
+        }
+    }
+
+    #[test]
+    fn seqlock_handles_concurrent_overlapping_writers_without_false_quiescence() {
+        let p = synthetic_persistent();
+        assert!(is_writes_quiescent(p.writes[0].load(Acquire)));
+        assert!(is_writes_quiescent(p.writes[1].load(Acquire)));
+
+        // Two overlapping writers enter table 0 concurrently: low 16-bit active
+        // count climbs 0 -> 1 -> 2 and MUST stay non-quiescent (unlike a 1-bit
+        // odd/even toggle that would falsely wrap to even at 2!).
+        let mut notified = Vec::new();
+        let s1 = begin_write_in(&p, 0x1000, 64, |id| notified.push(id));
+        assert_eq!(notified, vec![0]);
+        assert!(!is_writes_quiescent(p.writes[0].load(Acquire)));
+        assert!(is_writes_quiescent(p.writes[1].load(Acquire)));
+
+        let s2 = begin_write_in(&p, 0x1040, 0x1000, |id| notified.push(id));
+        assert_eq!(notified, vec![0, 0, 1]);
+        assert!(!is_writes_quiescent(p.writes[0].load(Acquire)), "2 concurrent writers must stay non-quiescent");
+        assert!(!is_writes_quiescent(p.writes[1].load(Acquire)));
+
+        // First writer finishes: table 0 still has writer 2 active!
+        end_write_in(&p, s1);
+        assert!(!is_writes_quiescent(p.writes[0].load(Acquire)));
+
+        // Second writer finishes: both tables become quiescent with exact monotonic generations.
+        end_write_in(&p, s2);
+        let w0 = p.writes[0].load(Acquire);
+        let w1 = p.writes[1].load(Acquire);
+        assert!(is_writes_quiescent(w0));
+        assert!(is_writes_quiescent(w1));
+        assert_eq!(w0 >> 16, 2, "table 0 completed 2 writes");
+        assert_eq!(w1 >> 16, 1, "table 1 completed 1 write");
+
+        // Non-overlapping / zero-length spans are no-ops.
+        let empty = begin_write_in(&p, 0x1500, 64, |_| panic!("gap must not match"));
+        assert_eq!(empty, WriteSpan::default());
+        end_write_in(&p, empty);
+        assert_eq!(p.writes[0].load(Acquire), w0);
+        assert_eq!(p.writes[1].load(Acquire), w1);
+    }
 }
