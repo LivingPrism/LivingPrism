@@ -57,7 +57,12 @@ use crate::runtime_dl::{
 use crate::uninstall::is_reparse_point;
 
 /// Current LivingPrism release tag compiled into this launcher binary.
-pub const CURRENT_RELEASE_TAG: &str = "v1.0.0-beta.8";
+/// Automatically injected from `LIVINGPRISM_RELEASE_TAG` by CI on tag builds
+/// so released binaries can never drift behind their own GitHub release tag.
+pub const CURRENT_RELEASE_TAG: &str = match option_env!("LIVINGPRISM_RELEASE_TAG") {
+    Some(tag) if !tag.is_empty() => tag,
+    _ => "v1.0.1",
+};
 
 /// Read-only GitHub Releases API endpoint (includes pre-releases; newest 5 releases).
 pub const GITHUB_RELEASES_API_URL: &str =

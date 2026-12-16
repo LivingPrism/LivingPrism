@@ -142,8 +142,16 @@ fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[test]
 fn compare_release_tags_handles_betas_rcs_stable_equal_and_invalid() {
-    assert_eq!(CURRENT_RELEASE_TAG, "v1.0.0-beta.8");
     assert!(parse_release_tag(CURRENT_RELEASE_TAG).is_some());
+    if let Some(expected) = option_env!("LIVINGPRISM_RELEASE_TAG").filter(|s| !s.is_empty()) {
+        assert_eq!(CURRENT_RELEASE_TAG, expected);
+    } else {
+        assert_eq!(CURRENT_RELEASE_TAG, "v1.0.1");
+    }
+    assert!(
+        !is_newer_release(CURRENT_RELEASE_TAG, CURRENT_RELEASE_TAG),
+        "compiled release tag must never report itself as an available update"
+    );
 
     // Strict total ordering across beta.8 < beta.9 < beta.10 < rc.1 < 1.0.0 < 1.0.1-beta.1 < 1.0.1
     let ordered = [
