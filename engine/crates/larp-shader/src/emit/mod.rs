@@ -132,12 +132,13 @@ pub use sampler::StaticSampler;
 pub use lower::{
     AmdWave32Mode, CoherentViewsMode, FMA_SPLIT_TARGET_HASH, FmaSplit, amd_wave32_cache_tag,
     amd_wave32_mode, bvh_fences_enabled, coherent_views_cache_tag, coherent_views_enabled,
-    coherent_views_mode, coherent_written_too_enabled, compute_wave32_enabled,
+    coherent_views_mode, coherent_written_too_enabled, compute_wave32_enabled, f16_math_enabled,
     fma_split_cache_tag, fma_split_enabled, fma_split_for_hash, fma_split_mode,
     heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4,
-    host_is_rdna2, host_is_rdna4, host_max_wave, host_nvidia, host_uses_wave32,
+    host_is_rdna2, host_is_rdna4, host_max_wave, host_native_16bit, host_nvidia, host_uses_wave32,
     plain_ints_enabled, set_host_amd, set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave,
-    set_host_min_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4, uav_fences_enabled,
+    set_host_min_wave, set_host_native_16bit, set_host_nvidia, set_host_rdna2, set_host_rdna4,
+    uav_fences_enabled,
 };
 
 /// Whether CFG-disjoint ray-query sites with identical static flags may reuse
@@ -162,9 +163,10 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DirectPlan, DirectSource, MEMORY_FAULTS,
     MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
-    USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER,
-    VIEW_SIGNED, VIEW_STRIDE_BITS, direct_plan, heap_view_slot, set_view_heap_limit,
+    SLOT_SHIFTS, SLOT_STRIDE_CBV, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, FIXED_DYNAMIC_SLOTS, direct_plan, heap_view_slot,
+    null_cbv_slot, null_raw_srv_slot, null_raw_uav_slot, set_view_heap_limit,
     set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -231,6 +233,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// For tests on this thread: overrides `LARP_SKIP_GATES`.
     pub(crate) static TEST_SKIP_GATES: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_UNIFORM_LOADS`.
+    pub(crate) static TEST_UNIFORM_LOADS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -317,6 +322,37 @@ pub fn skip_gates_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| bool_switch_default_on(std::env::var_os("LARP_SKIP_GATES").as_deref()))
+}
+
+fn parse_uniform_loads_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match value
+        .and_then(|v| v.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_UNIFORM_LOADS`: post-optimisation scalarization wrapping wave-uniform
+/// non-constant `dx.op.rawBufferLoad.{i32,f32}` byte offsets in deduplicated
+/// `dx.op.waveReadLaneFirst.i32(118, off)` so AMD emits scalar SMEM loads.
+///
+/// Default OFF (opt-in via `LARP_UNIFORM_LOADS=1`): setting `SFI0::WAVE_OPS`
+/// across ~2,000 shaders caused a 10x `amdxc64` cold-compile regression and an
+/// `amdxc64.dll+0x5fe26b` compiler crash on RDNA 4. Set `1`/`on`/`true`/`yes`
+/// to opt in, or `0`/`off`/`false`/`no` to force off.
+pub fn uniform_loads_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNIFORM_LOADS.get() {
+        return on;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE
+        .get_or_init(|| parse_uniform_loads_override(std::env::var_os("LARP_UNIFORM_LOADS").as_deref()));
+    ov.unwrap_or(false)
 }
 
 /// Reads the `LARP_W32_BARRIER_OPT` toggle (default ON unless `0`/`off`/`false`/`no`).
@@ -2421,5 +2457,38 @@ mod no_live_quads_tests {
             v.validate(&mut depth.dxil)
                 .expect("depth-only mesh DXIL must pass dxil.dll validation");
         }
+    }
+
+    #[test]
+    fn wave2a_uniform_loads_decision_table() {
+        use std::ffi::OsStr;
+
+        for on in ["1", "on", "ON", "true", "True", "yes", "  1  "] {
+            assert_eq!(
+                super::parse_uniform_loads_override(Some(OsStr::new(on))),
+                Some(true),
+                "expected Some(true) for {on:?}"
+            );
+        }
+        for off in ["0", "off", "OFF", "false", "False", "no", " 0 "] {
+            assert_eq!(
+                super::parse_uniform_loads_override(Some(OsStr::new(off))),
+                Some(false),
+                "expected Some(false) for {off:?}"
+            );
+        }
+        for unset in [None, Some(OsStr::new("")), Some(OsStr::new("auto")), Some(OsStr::new("2"))] {
+            assert_eq!(
+                super::parse_uniform_loads_override(unset),
+                None,
+                "expected None for {unset:?}"
+            );
+        }
+        // Thread-local test override takes precedence.
+        let prev = super::TEST_UNIFORM_LOADS.replace(Some(true));
+        assert!(super::uniform_loads_enabled());
+        super::TEST_UNIFORM_LOADS.set(Some(false));
+        assert!(!super::uniform_loads_enabled());
+        super::TEST_UNIFORM_LOADS.set(prev);
     }
 }

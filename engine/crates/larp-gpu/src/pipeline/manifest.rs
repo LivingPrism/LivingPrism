@@ -707,6 +707,8 @@ fn translation_settings_with(float_bits: u32, heap_nonuniform: Option<&str>) -> 
         u8::from(larp_shader::emit::w32_barrier_opt()),
         u8::from(larp_shader::emit::plain_ints_enabled()),
         u8::from(larp_shader::emit::share_rayquery_enabled()),
+        u8::from(larp_shader::emit::f16_math_enabled()),
+        u8::from(larp_shader::emit::uniform_loads_enabled()),
     ]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(larp_shader::emit::amd_wave32_cache_tag().as_bytes());

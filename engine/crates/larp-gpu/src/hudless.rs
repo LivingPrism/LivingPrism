@@ -131,7 +131,7 @@ pub(crate) const CARD_COPY: &str =
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
-pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
+pub(crate) fn before_target_draw(list: &mut HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let composite =
         triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     #[cfg(not(feature = "diagnostics"))]
@@ -175,9 +175,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    // The target's host copy and the layout it is in at this point of the
-    // list's recording: the copy's barriers bracket from and back to it.
-    let Some(layout) = list.layout_now(&host_texture) else {
+    if host_texture.shape() != [1, 1, 1] {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -186,29 +184,8 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             );
         }
         return;
-    };
-    let Some(copy) = hudless_texture(texture, id) else { return };
-    crate::cardzones::own(list, CARD_COPY);
-    // To a layout that holds the copy's read, transition our copy from its
-    // shader-resource rest state to COPY_DEST, copy, then restore both.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    list.mark_gpu_work();
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours rests in `REST_STATE` and transitions cleanly around the copy;
-    // same size, one level, formats of one family.
-    unsafe {
-        list.list.ResourceBarrier(&[transition(&copy, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        list.list.CopyResource(&*copy, texture);
-        list.list.ResourceBarrier(&[transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
     }
-    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&*copy);
-    // Keep the `Arc` reference until the recording list has finished on the GPU
-    // so `hudless_texture`'s `Arc::strong_count` check never recycles this slot early.
-    list.hold(Box::new(Arc::clone(&copy)));
-    // The host copy outlives the title's release of its resource until the
-    // list has run.
+    let Some(copy) = hudless_texture(texture, id) else { return };
     let desc_for_log = {
         static ONCE: AtomicBool = AtomicBool::new(false);
         (!ONCE.swap(true, Ordering::Relaxed)).then(|| {
@@ -216,7 +193,48 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
             unsafe { texture.GetDesc() }
         })
     };
-    list.hold(Box::new(host_texture));
+    if let Some(layout) = list.in_list_subresource_layout_covering(&host_texture, 0) {
+        crate::cardzones::own(list, CARD_COPY);
+        // Always bracket the presented target around `CopyResource` (even from
+        // `COMMON` / `GENERIC_READ`) so prior writes finish before the copy and
+        // subsequent UI composite draws wait for the copy to finish.
+        let [to, back] = crate::barriers::around(
+            texture,
+            crate::barriers::WHOLE,
+            layout,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        list.mark_gpu_work();
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+        // SAFETY: an open list; the source is in a copy-source layout in it,
+        // ours rests in `REST_STATE` and transitions cleanly around the copy;
+        // same size, one level, formats of one family.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&copy, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyResource(&*copy, texture);
+            list.list.ResourceBarrier(&[transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
+        }
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+        list.keep(&*copy);
+        // Keep the `Arc` reference until the recording list has finished on the GPU
+        // so `hudless_texture`'s `Arc::strong_count` check never recycles this slot early.
+        list.hold(Box::new(Arc::clone(&copy)));
+        // The host copy outlives the title's release of its resource until the
+        // list has run.
+        list.hold(Box::new(host_texture));
+    } else {
+        // Cross-list presented texture: never read `HostTexture::layouts()` at
+        // recording time; splice the copy at the submit boundary once all
+        // earlier lists' and segments' barrier entries have been applied.
+        list.note_named_read(&host_texture);
+        list.keep(&*copy);
+        list.hold(Box::new(Arc::clone(&copy)));
+        list.split_for_deferred_copy(crate::host::DeferredCopyOp::HudlessCopy {
+            src: host_texture,
+            dst: Arc::clone(&copy),
+            dst_rest: REST_STATE,
+        });
+    }
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
     pending.push(Copied { id, target: shown, texture: copy });

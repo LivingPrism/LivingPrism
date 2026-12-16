@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
+use windows::core::Interface;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -494,6 +495,12 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+/// Whether [`record`] must fall back to a global NULL UAV barrier because at
+/// least one readback shadow has typed-view grid aliases sharing its memory.
+pub(super) fn uses_global_uav(copies: &[Copy]) -> bool {
+    copies.iter().any(|c| c.shadow.has_grids())
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
@@ -503,7 +510,40 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        if uses_global_uav(copies) {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        } else {
+            let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
+            let mut enhanced: Vec<crate::barriers::Buffer> = Vec::with_capacity(copies.len());
+            for c in copies {
+                let raw = c.shadow.buffer.as_raw();
+                if !seen.contains(&raw) {
+                    seen.push(raw);
+                    enhanced.push(crate::barriers::buffer_whole(
+                        &c.shadow.buffer,
+                        [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+                        [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_SOURCE],
+                    ));
+                }
+            }
+            if !crate::barriers::record_buffers(list, &enhanced) {
+                let legacy: Vec<D3D12_RESOURCE_BARRIER> = seen
+                    .iter()
+                    .filter_map(|&raw| {
+                        copies
+                            .iter()
+                            .find(|c| c.shadow.buffer.as_raw() == raw)
+                            .map(|c| crate::host::uav_barrier_for(&c.shadow.buffer))
+                    })
+                    .collect();
+                if !legacy.is_empty() {
+                    list.ResourceBarrier(&legacy);
+                }
+            }
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

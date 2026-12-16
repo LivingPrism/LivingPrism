@@ -794,7 +794,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         "image_get_resinfo" => return 1,
         _ => {}
     }
-    let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    let (mut whole, mut derivs, mut packed, mut g16): (u8, u8, u8, bool) = (0, 0, coords, false);
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -804,15 +804,75 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    // On GFX10.3 (RDNA 2, FeatureG16=true), `a16` packs coordinates/LOD/clamp
+    // only while gradients are 16-bit strictly on `_g16` opcodes.
+    let deriv_regs = if g16 {
+        2 * derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
+        2 * derivs
+    };
+    let coord_regs = if a16 { packed.div_ceil(2) } else { packed };
+    whole + deriv_regs + coord_regs
+}
+
+#[cfg(test)]
+mod g16_tests {
+    use super::image_addr_dwords;
+
+    #[test]
+    fn image_addr_dwords_g16_packs_derivatives_only_while_keeping_coords_on_a16() {
+        // 1D (dim=0): coords=1, grads=1 -> deriv_regs(g16)=2*ceil(1/2)=2 (same as 32-bit 2*1=2)
+        // 2D (dim=1): coords=2, grads=2 -> deriv_regs(32)=4, deriv_regs(g16)=2*ceil(2/2)=2
+        // 3D (dim=2): coords=3, grads=3 -> deriv_regs(32)=6, deriv_regs(g16)=2*ceil(3/2)=4
+        // Cube (dim=3): coords=3, grads=2 -> deriv_regs(32)=4, deriv_regs(g16)=2
+        // 2DArray (dim=5): coords=3, grads=2 -> deriv_regs(32)=4, deriv_regs(g16)=2
+        for (dim, coords, grads) in [(0u8, 1u8, 1u8), (1, 2, 2), (2, 3, 3), (3, 3, 2), (5, 3, 2)] {
+            let d16 = 2 * grads.div_ceil(2);
+            let d32 = 2 * grads;
+            // image_sample_d vs image_sample_d_g16 (a16=false vs a16=true):
+            // on GFX10.3, a16 packs coords only while gradients stay 32-bit without _g16.
+            assert_eq!(image_addr_dwords("image_sample_d", dim, false), d32 + coords);
+            assert_eq!(image_addr_dwords("image_sample_d", dim, true), d32 + coords.div_ceil(2));
+            assert_eq!(image_addr_dwords("image_sample_d_g16", dim, false), d16 + coords);
+            assert_eq!(
+                image_addr_dwords("image_sample_d_g16", dim, true),
+                d16 + coords.div_ceil(2)
+            );
+            // _cl_g16: clamp adds 1 to packed coords (not packed unless a16=true!)
+            assert_eq!(
+                image_addr_dwords("image_sample_d_cl_g16", dim, false),
+                d16 + coords + 1
+            );
+            assert_eq!(
+                image_addr_dwords("image_sample_d_cl_g16", dim, true),
+                d16 + (coords + 1).div_ceil(2)
+            );
+            // _o_g16: offset adds 1 whole dword
+            assert_eq!(
+                image_addr_dwords("image_sample_d_o_g16", dim, false),
+                1 + d16 + coords
+            );
+            // _cl_o_g16: offset (1 whole) + g16 derivs + coords+clamp
+            assert_eq!(
+                image_addr_dwords("image_sample_d_cl_o_g16", dim, false),
+                1 + d16 + coords + 1
+            );
+            assert_eq!(
+                image_addr_dwords("image_sample_d_cl_o_g16", dim, true),
+                1 + d16 + (coords + 1).div_ceil(2)
+            );
+            // comparison variants: _c_d_cl_o_g16 adds 2 whole dwords (o + c)
+            assert_eq!(
+                image_addr_dwords("image_sample_c_d_cl_o_g16", dim, false),
+                2 + d16 + coords + 1
+            );
+        }
     }
 }

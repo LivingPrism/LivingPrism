@@ -798,6 +798,29 @@ fn release_card_heap(kind: Kind, released: Option<Heap>) {
     }
 }
 
+/// Releases every completely empty spare heap across all [`Kind`] pools
+/// synchronously (called during F10 / frame reset right after `bury_inner`
+/// returns settled pieces so no empty 64–128 MiB spare heaps inflate VRAM
+/// across target/upscaler rebuilds).
+pub(crate) fn release_empty_spares() {
+    let mut released: Vec<(Kind, Heap)> = Vec::new();
+    {
+        let mut pools = pools();
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed] {
+            for slot in &mut pools[kind as usize].heaps {
+                if slot.as_ref().is_some_and(Heap::empty)
+                    && let Some(h) = slot.take()
+                {
+                    released.push((kind, h));
+                }
+            }
+        }
+    }
+    for (kind, h) in released {
+        release_card_heap(kind, Some(h));
+    }
+}
+
 /// Releases cold, fully empty `DEFAULT` card heaps under local memory pressure
 /// (5 s idle on `< 10 GiB` cards at/past target; 1 s idle whenever VRAM exceeds
 /// the OS budget). The pool lock covers the age check and removal so a racing
@@ -1353,5 +1376,13 @@ mod tests {
         );
         assert_eq!(race_dropped, vec![11]);
         assert!(queue.lock().unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn release_empty_spares_is_safe_on_empty_pools() {
+        let before = counts();
+        release_empty_spares();
+        let after = counts();
+        assert_eq!(after[3], before[3]);
     }
 }

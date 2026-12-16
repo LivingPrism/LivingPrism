@@ -92,6 +92,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -125,6 +126,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -171,6 +173,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -287,7 +291,9 @@ pub(crate) struct Module {
     ty_void: Option<Ty>,
     ty_i1: Option<Ty>,
     ty_i8: Option<Ty>,
+    ty_i16: Option<Ty>,
     ty_i32: Option<Ty>,
+    ty_half: Option<Ty>,
     ty_f32: Option<Ty>,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
@@ -324,6 +330,9 @@ pub(crate) struct Module {
     /// True when a compute shader's thread-group size is `< 32` or not a multiple of 32,
     /// so cooperative 32-lane wave scans (`iter_k += 32`) cannot assume all 32 lanes are active.
     partial_wave32_group: bool,
+    /// True when the module emits SM 6.2 native 16-bit (`half` / `i16`) instructions,
+    /// switching `target datalayout` to `i8:8-i16:16-...-f16:16`.
+    native_low_precision: bool,
 }
 
 /// How many instructions deep the f32 value-range analyses look
@@ -368,7 +377,9 @@ impl Module {
             TypeDef::Void => self.ty_void = Some(t),
             TypeDef::Int(1) => self.ty_i1 = Some(t),
             TypeDef::Int(8) => self.ty_i8 = Some(t),
+            TypeDef::Int(16) => self.ty_i16 = Some(t),
             TypeDef::Int(32) => self.ty_i32 = Some(t),
+            TypeDef::Half => self.ty_half = Some(t),
             TypeDef::Float => self.ty_f32 = Some(t),
             _ => {}
         }
@@ -395,6 +406,11 @@ impl Module {
                     return t;
                 }
             }
+            16 => {
+                if let Some(t) = self.ty_i16 {
+                    return t;
+                }
+            }
             32 => {
                 if let Some(t) = self.ty_i32 {
                     return t;
@@ -403,6 +419,12 @@ impl Module {
             _ => {}
         }
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        if let Some(t) = self.ty_half {
+            return t;
+        }
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
@@ -455,9 +477,17 @@ impl Module {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -483,6 +513,17 @@ impl Module {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The raw 16-bit payload of an f16 constant; `None` for anything else.
+    pub fn f16_bits_value(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Half(bits) => Some(bits),
                 _ => None,
             },
             _ => None,
@@ -1574,6 +1615,10 @@ impl Module {
 
     pub(crate) fn set_partial_wave32_group(&mut self, partial: bool) {
         self.partial_wave32_group = partial;
+    }
+
+    pub(crate) fn set_native_low_precision(&mut self, on: bool) {
+        self.native_low_precision = on;
     }
 
     /// For tests: returns the post-optimisation `nonUniform` boolean argument of
@@ -2678,6 +2723,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -2706,11 +2752,12 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        let datalayout: &[u8] = if self.native_low_precision {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], datalayout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -2771,6 +2818,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();

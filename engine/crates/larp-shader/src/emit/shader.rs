@@ -40,6 +40,11 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Sentinel stride written into [`SLOT_STRIDES`] (`t255`) for a constant-buffer
+/// view (`View::Constant`), distinguishing a live CBV slot from a freed/null/
+/// texture slot (`0`) and from a structured/raw/typed buffer SRV/UAV slot
+/// (`1..SLOT_STRIDE_CBV`) (`larp-amd#209` `ad98a29`).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
@@ -150,14 +155,16 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// The bit of a buffer view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its bytes lie in title memory the card reads in place, in the
 /// form of [`CONSTANTS_IN_HEAP`]: the view's first byte is at the offset in
-/// the dword's low 28 bits, in units of 16 bytes, of the raw view at heap
-/// slot [`heap_view_slot`]. The view has no end there: a read past its
-/// bytes reads what lies after them in the title's memory. At no entry of
+/// the dword's low 28 bits (in units of 16 bytes) plus bits `29..=28` (in
+/// units of 4 bytes: `0, 4, 8, 12`) of the raw view at heap slot
+/// [`heap_view_slot`]. The view has no end there: a read past its bytes
+/// reads what lies after them in the title's memory. At no entry of
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
-/// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
+/// names an offset in 28 bits of 16 bytes (plus optional 2-bit sub-16B
+/// 4-byte step in bits `29..=28` for [`BYTES_IN_HEAP`]), and the
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
@@ -229,6 +236,33 @@ pub mod mesh_report_cell {
 pub fn mesh_report_slot() -> u32 {
     heap_view_slot() + 2
 }
+
+/// Permanent null raw-buffer SRV slot (`D3D12_SRV_DIMENSION_BUFFER`,
+/// `DXGI_FORMAT_R32_TYPELESS`, `D3D12_BUFFER_SRV_FLAG_RAW`, `None` resource)
+/// reserved in `HostHeap`'s fixed dynamic region so `ResourceHeap` raw buffer
+/// reads redirect freed/null/texture/CBV slots branchlessly via `select`
+/// without splitting basic blocks (`larp-amd#209`).
+pub fn null_raw_srv_slot() -> u32 {
+    heap_view_slot() + 3
+}
+
+/// Permanent null raw-buffer UAV slot (`D3D12_UAV_DIMENSION_BUFFER`,
+/// `DXGI_FORMAT_R32_TYPELESS`, `D3D12_BUFFER_UAV_FLAG_RAW`, `None` resource)
+/// for branchless `select` redirection of `ResourceHeap` raw UAV accesses.
+pub fn null_raw_uav_slot() -> u32 {
+    heap_view_slot() + 4
+}
+
+/// Permanent null constant-buffer view slot (`BufferLocation = 0, SizeInBytes = 0`)
+/// for branchless `select` redirection of `ResourceHeap` CBV loads (`s_buffer_load`).
+pub fn null_cbv_slot() -> u32 {
+    heap_view_slot() + 5
+}
+
+/// Number of fixed dynamic view-heap slots starting at [`heap_view_slot`] that
+/// `HostHeap` reserves permanently (`heap_view`, `loop_report`, `mesh_report`,
+/// `null_raw_srv`, `null_raw_uav`, `null_cbv`).
+pub const FIXED_DYNAMIC_SLOTS: u32 = 6;
 
 /// What the loop at console offset `offset` of program `hash` stores when a
 /// lane of it is stopped by the iteration limit: the entry it stores to,
@@ -325,6 +359,9 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// SM 6.2 native 16-bit shader ops: `LowPrecisionPresent` (bit 5) +
+    /// `UseNativeLowPrecision` (bit 23) in `ShaderFlags`, `SFI0` bit 18 (`0x4_0000`).
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 5) | (1 << 23);
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -1113,7 +1150,9 @@ impl Shader {
         let run_gates = (opt_bits & super::bitcode::opt::GATES != 0)
             && super::skip_gates_enabled()
             && is_compute;
-        if passes != 0 || run_gates {
+        let run_uniform_loads =
+            passes != 0 && super::uniform_loads_enabled() && !super::lower::in_lane_pairs();
+        let used = if passes != 0 || run_gates {
             if passes != 0 {
                 if super::w32_barrier_opt_for(self.wave_size) {
                     passes |= super::bitcode::opt::W34_BARRIERS;
@@ -1122,6 +1161,9 @@ impl Shader {
             }
             if run_gates {
                 self.m.gate();
+            }
+            if run_uniform_loads {
+                self.m.scalarize_uniform_loads();
             }
             let used = self.m.usage();
             for (flag, used) in [
@@ -1140,7 +1182,16 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            used
+        } else {
+            self.m.usage()
+        };
+        if used.native_16bit {
+            self.flags |= flags::NATIVE_LOW_PRECISION;
+        } else {
+            self.flags &= !flags::NATIVE_LOW_PRECISION;
         }
+        self.m.set_native_low_precision(used.native_16bit);
         #[cfg(test)]
         POST_OPT_HEAP_NONUNIFORM.with(|v| *v.borrow_mut() = self.m.heap_nonuniform_args());
         let mut resources = None;
@@ -1507,6 +1558,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

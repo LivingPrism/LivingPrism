@@ -820,9 +820,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             let (a, b) = (&ones[i], &ones[j]);
             let conflict = if tiled {
                 incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
+                    || incompatible_float_alias_lazy((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             } else {
-                is_shoreline_float_pair(&a.desc, &b.desc)
-                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
+                incompatible_float_alias_lazy((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             };
             if !conflict {
                 continue;
@@ -1277,38 +1277,55 @@ fn alias_overlap_limit() -> bool {
 }
 
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
-/// R11G11B10_FLOAT RT+UAV pair (PR #443; issues #295 / #322).
-fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+/// Whether `d` is a 2D `R11G11B10_FLOAT` texture with both render-target and
+/// unordered-access flags (`Ravana@74e3ae83`): on D3D12 these packed-float
+/// targets use opaque native tiling/compression layouts whose cross-format or
+/// partial aliases cause store-door / shoreline / water stippling on both AMD
+/// and NVIDIA.
+fn is_r11g11b10_rt_uav(d: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    };
-    let (storage, target) = match (a.Format, b.Format) {
-        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
-        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
-        _ => return false,
-    };
-    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && d.Flags.contains(
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
 }
 
-/// The shoreline pass writes an RGBA32F UAV and later samples it while a
-/// packed-float render target aliases part of it on the console. On D3D12
-/// those textures have opaque native layouts: keep partial overlaps disjoint
-/// to prevent shoreline blue/color fringes (#322).
+/// Any 2D `R11G11B10_FLOAT` texture with `ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS`
+/// refuses cross-format or partial overlap (`a.Format != b.Format || common < bytes_a || common < bytes_b`)
+/// on both placed and tiled alias-pool paths (`Ravana@74e3ae83`, fixing store-door /
+/// shoreline / water stippling on AMD & NVIDIA).
 fn incompatible_float_alias(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
     common: u64,
 ) -> bool {
-    if common >= bytes_a && common >= bytes_b {
+    if is_r11g11b10_rt_uav(a) || is_r11g11b10_rt_uav(b) {
+        return a.Format != b.Format || common < bytes_a || common < bytes_b;
+    }
+    false
+}
+
+/// Lazy variant of [`incompatible_float_alias`] that avoids scanning shared page
+/// spans when neither descriptor is a 2D `R11G11B10_FLOAT` RT+UAV texture or
+/// when formats/sizes already decide the conflict.
+fn incompatible_float_alias_lazy(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: impl FnOnce() -> u64,
+) -> bool {
+    if !(is_r11g11b10_rt_uav(a) || is_r11g11b10_rt_uav(b)) {
         return false;
     }
-    is_shoreline_float_pair(a, b)
+    if a.Format != b.Format || bytes_a != bytes_b {
+        return true;
+    }
+    let c = common();
+    c < bytes_a || c < bytes_b
 }
 
 /// Cross-format HDR writes through partially shared tiles can leave bright
@@ -1470,13 +1487,30 @@ mod overlap_tests {
         let part = 960 << 10;
         assert!(incompatible_float_alias((&storage, full), (&target, part), part));
         assert!(incompatible_float_alias((&target, part), (&storage, full), part));
-        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        // Cross-format overlap with a 2D R11G11B10_FLOAT RT+UAV is refused even on full overlap.
+        assert!(incompatible_float_alias((&storage, full), (&target, full), full));
+        assert!(incompatible_float_alias_lazy((&storage, full), (&target, full), || {
+            panic!("cross-format must short-circuit before scanning pages")
+        }));
         assert!(incompatible_tiled_2d_pair((&storage, full), (&target, part), || part));
         assert!(!incompatible_tiled_2d_pair((&storage, full), (&target, full), || full));
         let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        // Even a non-HDR cross-format partner (e.g. R8_UNORM) is isolated from R11G11B10_FLOAT RT+UAV.
+        assert!(incompatible_float_alias((&target, full), (&mask, full), full));
+        assert!(incompatible_float_alias((&target, full), (&mask, part), part));
+        // Same-format R11G11B10_FLOAT RT+UAV allows full overlap, refuses partial overlap.
+        assert!(!incompatible_float_alias((&target, full), (&target, full), full));
+        assert!(!incompatible_float_alias_lazy((&target, full), (&target, full), || full));
+        assert!(incompatible_float_alias((&target, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, full), (&target, full), part));
+        assert!(incompatible_float_alias_lazy((&target, full), (&target, full), || part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+        let rt_only = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&rt_only, part), part));
+        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&volume, part), part));
     }
 
     #[test]

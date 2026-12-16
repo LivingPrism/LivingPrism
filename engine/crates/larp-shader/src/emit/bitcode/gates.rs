@@ -181,7 +181,7 @@ impl Module {
     fn gate_joinable(&self, at: u32) -> bool {
         matches!(
             self.types[self.insts[at as usize].ty.0 as usize],
-            TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+            TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
         )
     }
 

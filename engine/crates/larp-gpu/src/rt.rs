@@ -1188,15 +1188,56 @@ impl Structure {
     /// writes after the copy's recording is not seen here, and the card's copy takes that size:
     /// whether updates change it at all is counted ([`Structure::resized`]).
     fn compacted_size(&self) -> Option<u64> {
-        let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
-        (n <= self.size).then_some(n)
+        let n = [&self.updated, &self.compacted]
+            .into_iter()
+            .flatten()
+            .filter(|slot| slot.0.is_ready())
+            .map(Self::qword)
+            .find(|&n| n != 0)?;
+        valid_compacted_size(n, self.size)
     }
 
     /// Its newest update's compacted size, written, is not its full build's.
     fn resized(&self) -> bool {
-        let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
+        let written = |slot: &Option<(Arc<PostBuild>, u32)>| {
+            slot.as_ref().filter(|s| s.0.is_ready()).map(Self::qword).filter(|&n| n != 0)
+        };
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
     }
+}
+
+/// Pure readiness gate for [`PostBuild`]: refuses compaction reads until the
+/// build's submission has finished on the GPU, any submit-ahead item queued
+/// before it has completed, and the frame gate (`frame + 2` on RDNA 4, `frame`
+/// elsewhere) has been reached.
+#[inline]
+fn post_build_ready(
+    finished: u64,
+    ahead_done: u64,
+    frame: u64,
+    ready_sub: u64,
+    ready_ahead: u64,
+    ready_frame: u64,
+) -> bool {
+    ready_sub != u64::MAX
+        && finished >= ready_sub
+        && ahead_done >= ready_ahead
+        && frame >= ready_frame
+}
+
+/// Validates a host-written compacted size before accepting compaction: must be
+/// strictly positive and no larger than the build's `original_result_bytes`.
+#[inline]
+fn valid_compacted_size(n: u64, original_result_bytes: u64) -> Option<u64> {
+    (n > 0 && n <= original_result_bytes).then_some(n)
+}
+
+/// Extra frames to wait before reading back RT compacted sizes on AMD RX 9000
+/// (RDNA 4) hardware, where early compaction reads can race BVH post-build
+/// retirement.
+#[inline]
+fn post_build_frame_delay(is_rdna4: bool) -> u64 {
+    if is_rdna4 { 2 } else { 0 }
 }
 
 /// A layer buffer the host builds of one call write their compacted sizes into
@@ -1206,6 +1247,39 @@ impl Structure {
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    /// Host submission number executing the build (`u64::MAX` until `Host::submit`
+    /// stamps the exact submission number).
+    ready_after_submission: AtomicU64,
+    /// `submitahead::pushed()` captured when recorded so reads never overtake
+    /// queued submit-ahead work.
+    ready_after_ahead: AtomicU64,
+    /// Earliest `frame::current()` at which this post-build qword may be read
+    /// (`submit_frame + 2` on RDNA 4, `submit_frame` elsewhere).
+    ready_after_frame: AtomicU64,
+}
+
+impl PostBuild {
+    fn mark_submitted(&self, submission: u64, frame: u64, extra_frames: u64) {
+        self.ready_after_frame.store(frame.saturating_add(extra_frames), Ordering::Release);
+        self.ready_after_submission.store(submission, Ordering::Release);
+    }
+
+    fn is_ready(&self) -> bool {
+        let ready_sub = self.ready_after_submission.load(Ordering::Acquire);
+        if ready_sub == u64::MAX {
+            return false;
+        }
+        let ready_ahead = self.ready_after_ahead.load(Ordering::Acquire);
+        let ready_frame = self.ready_after_frame.load(Ordering::Acquire);
+        post_build_ready(
+            crate::host::finished(),
+            crate::submitahead::done(),
+            crate::frame::current(),
+            ready_sub,
+            ready_ahead,
+            ready_frame,
+        )
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -4656,7 +4730,13 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    Some(Arc::new(PostBuild {
+        resource,
+        data,
+        ready_after_submission: AtomicU64::new(u64::MAX),
+        ready_after_ahead: AtomicU64::new(crate::submitahead::pushed()),
+        ready_after_frame: AtomicU64::new(u64::MAX),
+    }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -4677,6 +4757,11 @@ fn give_sizes(
     // post-build barrier batch (with `shown_built` doing CPU-only slot registration in between).
     if let Some(post) = post {
         l.keep(&post.resource);
+        let post_stamp = Arc::clone(post);
+        let extra_frames = post_build_frame_delay(crate::amdgen::host_is_rdna4());
+        l.on_submit(move |submission| {
+            post_stamp.mark_submitted(submission, crate::frame::current(), extra_frames);
+        });
     }
     let mut copied_count = 0usize;
     for (_, k, slot) in descs {
@@ -5394,20 +5479,13 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
-    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
-    uint id = tri >> 21;
-    if (id >= blocks) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * id);
-    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+uint3 decode_tri(uint tri, uint base, uint at, uint stream_bytes) {
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
     uint max_c = max(c0, max(c1, c2));
     uint max_off = 2u * (base + max_c);
-    uint stream_bytes = ib_bytes - at;
     if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
     uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
     if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
@@ -5419,16 +5497,55 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
+    uint2 hdr = ib.Load2(bias);
+    uint blocks = hdr.x & 0x1FFFFu;
+    uint words = hdr.y;
     uint first = 12u + 16u * blocks;
     if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
         outb.Store3(12u * p, uint3(0u, 0u, 0u));
         return;
     }
     uint at = first + 4u * words;
-    uint3 a = corners(2u * p, first, words, blocks, at);
-    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
+    uint stream_bytes = ib_bytes - at;
+    uint t0 = 2u * p;
+    uint t1 = t0 + 1u;
+    bool has0 = t0 < words;
+    bool has1 = t1 < triangles && t1 < words;
+    uint tri0 = 0u;
+    uint tri1 = 0u;
+    if (has0 && has1) {
+        uint2 pair = ib.Load2(bias + first + 4u * t0);
+        tri0 = pair.x;
+        tri1 = pair.y;
+    } else if (has0) {
+        tri0 = ib.Load(bias + first + 4u * t0);
+    }
+    uint3 a = uint3(0u, 0u, 0u);
+    uint3 b = uint3(0u, 0u, 0u);
+    uint id0 = 0xFFFFFFFFu;
+    uint base0 = 0u;
+    if (has0) {
+        uint id = tri0 >> 21;
+        if (id < blocks) {
+            uint2 rec = ib.Load2(bias + 12u + 16u * id);
+            base0 = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+            id0 = id;
+            a = decode_tri(tri0, base0, at, stream_bytes);
+        }
+    }
+    if (has1) {
+        uint id = tri1 >> 21;
+        if (id < blocks) {
+            uint base1;
+            if (id == id0) {
+                base1 = base0;
+            } else {
+                uint2 rec = ib.Load2(bias + 12u + 16u * id);
+                base1 = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+            }
+            b = decode_tri(tri1, base1, at, stream_bytes);
+        }
+    }
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -5501,59 +5618,80 @@ RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
+groupshared uint g_misses;
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0u) {
+        g_misses = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint i = id.x;
-    if (i >= count) return;
-    uint at = bias + 64u * i;
-    uint4 d0 = src.Load4(at);
-    uint4 d1 = src.Load4(at + 16u);
-    uint4 d2 = src.Load4(at + 32u);
-    uint4 d3 = src.Load4(at + 48u);
-    // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
-    d3.y &= 0x0FFFFFFFu;
-    uint2 blas = d3.zw;
-    uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
-        bool found = false;
-        uint2 found_host = uint2(0u, 0u);
-        if (hash_mask != 0u) {
-            uint h = ((blas.x >> 8u) | (blas.y << 24u)) ^ (blas.y >> 8u);
-            h ^= h >> 16u;
-            h *= 0x7FEB352Du;
-            h ^= h >> 15u;
-            h *= 0x846CA68Bu;
-            h ^= h >> 16u;
-            uint slot = h & hash_mask;
-            [loop]
-            while (true) {
-                uint4 entry = table.Load4(16u * slot);
-                if (entry.x == 0u && entry.y == 0u) {
-                    break;
+    if (i < count) {
+        uint at = bias + 64u * i;
+        uint4 d0 = src.Load4(at);
+        uint4 d1 = src.Load4(at + 16u);
+        uint4 d2 = src.Load4(at + 32u);
+        uint4 d3 = src.Load4(at + 48u);
+        // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
+        d3.y &= 0x0FFFFFFFu;
+        float4 t0 = asfloat(d0);
+        float4 t1 = asfloat(d1);
+        float4 t2 = asfloat(d2);
+        float det = dot(t0.xyz, cross(t1.xyz, t2.xyz));
+        bool singular = !all(isfinite(t0)) || !all(isfinite(t1)) || !all(isfinite(t2))
+            || !isfinite(det) || abs(det) <= 1e-24;
+        uint2 blas = d3.zw;
+        uint copy = 4294967295u;
+        if (singular) {
+            d3.x &= 0x00FFFFFFu;
+            d3.z = 0u;
+            d3.w = 0u;
+        } else if (blas.x != 0u || blas.y != 0u) {
+            bool found = false;
+            uint2 found_host = uint2(0u, 0u);
+            if (hash_mask != 0u) {
+                uint h = ((blas.x >> 8u) | (blas.y << 24u)) ^ (blas.y >> 8u);
+                h ^= h >> 16u;
+                h *= 0x7FEB352Du;
+                h ^= h >> 15u;
+                h *= 0x846CA68Bu;
+                h ^= h >> 16u;
+                uint slot = h & hash_mask;
+                [loop]
+                while (true) {
+                    uint4 entry = table.Load4(16u * slot);
+                    if (entry.x == 0u && entry.y == 0u) {
+                        break;
+                    }
+                    if (entry.x == blas.x && entry.y == blas.y) {
+                        found = true;
+                        found_host = entry.zw;
+                        copy = copies.Load(4u * slot);
+                        break;
+                    }
+                    slot = (slot + 1u) & hash_mask;
                 }
-                if (entry.x == blas.x && entry.y == blas.y) {
-                    found = true;
-                    found_host = entry.zw;
-                    copy = copies.Load(4u * slot);
-                    break;
-                }
-                slot = (slot + 1u) & hash_mask;
+            }
+            if (found) {
+                d3.zw = found_host;
+            } else {
+                d3.x &= 0x00FFFFFFu;
+                d3.zw = uint2(0u, 0u);
+                uint was;
+                InterlockedAdd(g_misses, 1u, was);
             }
         }
-        if (found) {
-            d3.zw = found_host;
-        } else {
-            d3.x &= 0x00FFFFFFu;
-            d3.zw = uint2(0u, 0u);
-            uint was;
-            misses.InterlockedAdd(0, 1u, was);
-        }
+        outb.Store4(64u * i, d0);
+        outb.Store4(64u * i + 16u, d1);
+        outb.Store4(64u * i + 32u, d2);
+        outb.Store4(64u * i + 48u, d3);
+        arrayb.Store(4u * i, copy);
     }
-    outb.Store4(64u * i, d0);
-    outb.Store4(64u * i + 16u, d1);
-    outb.Store4(64u * i + 32u, d2);
-    outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u && g_misses != 0u) {
+        uint was;
+        misses.InterlockedAdd(0, g_misses, was);
+    }
 }
 ";
 
@@ -5578,7 +5716,36 @@ ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
 uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+uint3 byte3_at(uint a) {
+    uint rem = a & 3u;
+    if (rem <= 1u) {
+        uint w = vb.Load(a & ~3u) >> (rem * 8u);
+        return uint3(w & 0xFFu, (w >> 8u) & 0xFFu, (w >> 16u) & 0xFFu);
+    }
+    return uint3(byte_at(a), byte_at(a + 1u), byte_at(a + 2u));
+}
+uint2 byte2_at(uint a) {
+    uint rem = a & 3u;
+    if (rem <= 2u) {
+        uint w = vb.Load(a & ~3u) >> (rem * 8u);
+        return uint2(w & 0xFFu, (w >> 8u) & 0xFFu);
+    }
+    return uint2(byte_at(a), byte_at(a + 1u));
+}
+uint3 half3_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    return (a & 2u) == 0u
+        ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+        : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 half2_at(uint a) {
+    if ((a & 3u) == 0u) {
+        uint w = vb.Load(a);
+        return uint2(w & 0xFFFFu, w >> 16u);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    return uint2(w.x >> 16u, w.y & 0xFFFFu);
+}
 float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
@@ -5587,29 +5754,35 @@ float3 vertex(uint v) {
     if (vertices == 0u) return float3(0.0, 0.0, 0.0);
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 10u) return f16tof32(half3_at(a));
+    if (format == 34u) return float3(f16tof32(half2_at(a)), 0.0);
+    if (format == 13u) { uint3 h = half3_at(a); return float3(snorm16(h.x), snorm16(h.y), snorm16(h.z)); }
+    if (format == 37u) { uint2 h = half2_at(a); return float3(snorm16(h.x), snorm16(h.y), 0.0); }
+    if (format == 11u) { uint3 h = half3_at(a); return float3(unorm16(h.x), unorm16(h.y), unorm16(h.z)); }
+    if (format == 35u) { uint2 h = half2_at(a); return float3(unorm16(h.x), unorm16(h.y), 0.0); }
     if (format == 24u) {
         uint w = vb.Load(a);
         return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    if (format == 28u) { uint3 b = byte3_at(a); return float3(unorm8(b.x), unorm8(b.y), unorm8(b.z)); }
+    if (format == 31u) { uint3 b = byte3_at(a); return float3(snorm8(b.x), snorm8(b.y), snorm8(b.z)); }
+    if (format == 49u) { uint2 b = byte2_at(a); return float3(unorm8(b.x), unorm8(b.y), 0.0); }
+    if (format == 51u) { uint2 b = byte2_at(a); return float3(snorm8(b.x), snorm8(b.y), 0.0); }
     return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
-    if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+uint3 tri_indices(uint t) {
+    if (index_size == 0u) {
+        uint k = 3u * t;
+        return uint3(k, k + 1u, k + 2u);
     }
-    return ib.Load(ibias + 4u * k);
+    if (index_size == 2u) {
+        uint a = ibias + 6u * t;
+        uint2 w = ib.Load2(a & ~3u);
+        return (a & 2u) == 0u
+            ? uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu)
+            : uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+    }
+    return ib.Load3(ibias + 12u * t);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -5632,9 +5805,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint3 idx = tri_indices(t);
+        float3 p0 = placed(vertex(idx.x), r0, r1, r2);
+        float3 p1 = placed(vertex(idx.y), r0, r1, r2);
+        float3 p2 = placed(vertex(idx.z), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -7403,6 +7577,8 @@ mod live_parts_tests {
 
         assert!(INSTANCES.contains("uint hash_mask;"));
         assert!(INSTANCES.contains("uint slot = h & hash_mask;"));
+        assert!(INSTANCES.contains("groupshared uint g_misses;"));
+        assert!(INSTANCES.contains("abs(det) <= 1e-24"));
         assert!(!INSTANCES.contains("before("));
 
         let mut code: Option<ID3DBlob> = None;
@@ -7427,6 +7603,65 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn decode_and_triangles_vectorized_shaders_compile() {
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, TRIANGLES, s};
+
+        assert!(DECODE.contains("ib.Load2(bias)"));
+        assert!(DECODE.contains("if (id == id0)"));
+        assert!(TRIANGLES.contains("ib.Load3(ibias + 12u * t)"));
+        assert!(TRIANGLES.contains("vb.Load2(a & ~3u)"));
+
+        for (name, src) in [("DECODE", DECODE), ("TRIANGLES", TRIANGLES)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source string and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "{name} shader failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
+    }
+
+    #[test]
+    fn post_build_readiness_and_compacted_size_validation() {
+        use super::{post_build_frame_delay, post_build_ready, valid_compacted_size};
+
+        assert_eq!(post_build_frame_delay(false), 0);
+        assert_eq!(post_build_frame_delay(true), 2);
+
+        // Unsubmitted post-build (u64::MAX) is never ready.
+        assert!(!post_build_ready(100, 100, 100, u64::MAX, 0, 0));
+        // Submitted on submission 50, ahead 10, frame 20 (RDNA 4 -> frame 22).
+        assert!(!post_build_ready(49, 10, 22, 50, 10, 22), "GPU submission not finished");
+        assert!(!post_build_ready(50, 9, 22, 50, 10, 22), "submitahead not drained");
+        assert!(!post_build_ready(50, 10, 20, 50, 10, 22), "RDNA 4 +2 frame window active");
+        assert!(!post_build_ready(50, 10, 21, 50, 10, 22), "RDNA 4 +2 frame window active");
+        assert!(post_build_ready(50, 10, 22, 50, 10, 22), "all gates satisfied");
+        assert!(post_build_ready(55, 12, 20, 50, 10, 20), "non-RDNA4 ready on same frame once finished");
+
+        // Size validation: must be strictly positive and <= original_result_bytes.
+        assert_eq!(valid_compacted_size(0, 4096), None);
+        assert_eq!(valid_compacted_size(4097, 4096), None);
+        assert_eq!(valid_compacted_size(4096, 4096), Some(4096));
+        assert_eq!(valid_compacted_size(1024, 4096), Some(1024));
     }
 }
 

@@ -707,9 +707,11 @@ fn emit_trace_ray_inline(
     s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
 }
 
-/// Emits DXIL ray-validity checks (`origin`, `direction` ordered, and when `clamp_tmin`
-/// is set `tmin` ordered and `select(tmin > 0.0, tmin, 0.0) <= tmax`; otherwise
-/// `tmin <= tmax` directly) in block `c`, returning `(valid, non_negative_tmin)`.
+/// Emits DXIL ray-validity checks (`origin` and `direction` finite with
+/// `|v| < 1e10`, `direction` non-zero with some `|d_i| > 1e-20`, and when
+/// `clamp_tmin` is set `tmin` ordered and `select(tmin > 0.0, tmin, 0.0) <= tmax`;
+/// otherwise `tmin <= tmax` directly, keeping `tmax` unbounded) in block `c`,
+/// returning `(valid, non_negative_tmin)`.
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -732,9 +734,29 @@ fn emit_ray_valid(
     } else {
         (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
     };
-    for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
-        valid = s.m.bin(c, Bin::And, valid, ordered);
+    let f32t = s.t.f32;
+    let max_coord = s.m.f32(1.0e10f32.to_bits());
+    let min_dir = s.m.f32(1.0e-20f32.to_bits());
+    // Reject NaN, ±Inf, and huge coordinates (`|v| >= 1e10`) on origin & direction
+    // (`FAbs` + `fcmp olt` returns false for NaN, ±Inf, and values >= 1e10).
+    for &v in &origin {
+        let abs_v = s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[v]);
+        let bounded = s.m.cmp(c, pred::OLT, abs_v, max_coord);
+        valid = s.m.bin(c, Bin::And, valid, bounded);
+    }
+    let mut dir_nonzero: Option<V> = None;
+    for &v in &direction {
+        let abs_v = s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[v]);
+        let bounded = s.m.cmp(c, pred::OLT, abs_v, max_coord);
+        valid = s.m.bin(c, Bin::And, valid, bounded);
+        let nz = s.m.cmp(c, pred::OGT, abs_v, min_dir);
+        dir_nonzero = Some(match dir_nonzero {
+            Some(acc) => s.m.bin(c, Bin::Or, acc, nz),
+            None => nz,
+        });
+    }
+    if let Some(nz) = dir_nonzero {
+        valid = s.m.bin(c, Bin::And, valid, nz);
     }
     (valid, clamped_tmin)
 }
@@ -823,6 +845,10 @@ mod tests {
     fn ray_valid_emits_select_clamp_and_validates() {
         let (mut shader, ops) = build_ray_valid_shader(true);
         assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
+        assert!(
+            ops.iter().filter(|op| op.as_str() == "unary.f32").count() >= 6,
+            "must emit FAbs (unary.f32 op 6) for all 6 origin+direction components"
+        );
         #[cfg(windows)]
         {
             let explicit = validator::Validator::default_path();
@@ -1185,6 +1211,72 @@ mod tests {
                 ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::NAN]),
                 Some(0),
                 ExpectTmin::Any,
+            ),
+            (
+                "nan_origin_y_rejected",
+                ray_case(0.5, 1.0, [0.0, f32::NAN, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "pos_inf_origin_x_rejected",
+                ray_case(0.5, 1.0, [f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_inf_origin_y_rejected",
+                ray_case(0.5, 1.0, [0.0, f32::NEG_INFINITY, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "huge_origin_1e10_rejected",
+                ray_case(0.5, 1.0, [1.0e10, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "huge_neg_origin_1e10_rejected",
+                ray_case(0.5, 1.0, [0.0, 0.0, -1.0e10], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "pos_inf_direction_z_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::INFINITY]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "neg_inf_direction_x_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::NEG_INFINITY, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "huge_direction_1e10_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 1.0e10, 0.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "zero_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, 0.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "tiny_direction_1e_21_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [1.0e-21, 0.0, 0.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "small_valid_direction_1e_19_accepted",
+                ray_case(0.5, 1.0, [0.0; 3], [-1.0e-19, 0.0, 0.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
             ),
         ];
 

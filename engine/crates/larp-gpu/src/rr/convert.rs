@@ -15,7 +15,7 @@ use windows::core::Interface;
 
 use super::{Map, Normals, Roughness, Specular};
 use crate::barriers::{Texture, WHOLE, record_textures, srv_guard_around};
-use crate::host::HostList;
+use crate::host::{DeferredCopyOp, DeferredSrvRestore, HostList, new_deferred_srv_restore};
 use crate::resource::HostTexture;
 
 pub(super) const NOV: f32 = 0.5;
@@ -235,13 +235,13 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
 
 pub(super) struct Input<'a> {
     pub texture: &'a ID3D12Resource,
-    pub host: Option<&'a HostTexture>,
+    pub host: Option<&'a Arc<HostTexture>>,
     pub view_format: u32,
 }
 
 pub(super) struct ColorInput<'a> {
     pub texture: &'a ID3D12Resource,
-    pub host: Option<&'a HostTexture>,
+    pub host: Option<&'a Arc<HostTexture>>,
     pub format: DXGI_FORMAT,
 }
 
@@ -612,43 +612,69 @@ fn drop_legacy_barriers(barriers: Vec<D3D12_RESOURCE_BARRIER>) {
     }
 }
 
-/// Enhanced Barrier guard for a single title-owned texture's mip 0 (or whole
-/// single-subresource texture). Returns `None` when already shader-readable or
-/// not a single-slice/single-plane texture.
+/// Result of checking whether a title-owned texture needs an Enhanced Barrier
+/// guard into `LAYOUT_SHADER_RESOURCE` for RR conversion / NGX evaluation.
+pub(super) enum TitleGuard {
+    /// Multi-slice/multi-plane or already shader-readable in this command list.
+    None,
+    /// Layout was established in `list.entries` -> emit `[to_srv, back]` inline.
+    Inline([Texture; 2]),
+    /// Layout was NOT established in `list.entries` -> defer to a submit-boundary
+    /// `DeferredCopyOp::SrvGuardEnter` / `SrvGuardExit` pair (never reading
+    /// `HostTexture::layouts()` at recording time).
+    Deferred([u32; 6]),
+}
+
+/// Enhanced Barrier guard check for a single title-owned texture's mip 0 (or
+/// whole single-subresource texture) strictly from `list.entries`.
 pub(super) fn guard_title_input(
     list: &HostList,
     tex: &ID3D12Resource,
     host: &HostTexture,
-) -> Option<[Texture; 2]> {
-    let layout = list.subresource_layout_now_ref(host, 0)?;
+) -> TitleGuard {
+    let [mips, slices, planes] = host.shape();
+    if slices != 1 || planes != 1 || mips == 0 {
+        return TitleGuard::None;
+    }
     let sub = if host.shape() == [1, 1, 1] { WHOLE } else { [0, 1, 0, 1, 0, 1] };
-    srv_guard_around(tex, layout, sub)
+    match list.in_list_subresource_layout_covering(host, 0) {
+        Some(layout) => srv_guard_around(tex, layout, sub).map_or(TitleGuard::None, TitleGuard::Inline),
+        None => TitleGuard::Deferred(sub),
+    }
 }
 
-/// Builds:
-/// - `input_before`: Enhanced barriers taking any written title input to `LAYOUT_SHADER_RESOURCE`
-/// - `input_after_dispatch`: Enhanced restores for G-buffer/hit inputs not directly read by NGX
-/// - `post_eval_restore`: Enhanced restores deferred until AFTER `EvaluateFeature` (for `color`)
-/// - `legacy_before` / `legacy_after`: Legacy transitions (`ALL_SHADER_RESOURCE <-> UAV`) for the
-///   layer-owned RR guide output textures.
-#[allow(clippy::type_complexity)]
+struct BuiltBarriers {
+    input_before: Vec<Texture>,
+    input_after_dispatch: Vec<Texture>,
+    post_eval_restore: Vec<Texture>,
+    deferred_dispatch: Vec<(Arc<HostTexture>, [u32; 6])>,
+    deferred_post_eval: Vec<(Arc<HostTexture>, [u32; 6])>,
+    legacy_before: Vec<D3D12_RESOURCE_BARRIER>,
+    legacy_after: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+/// Builds inline and submit-boundary deferred Enhanced Barrier guards for
+/// title-owned RR inputs plus legacy `ALL_SHADER_RESOURCE <-> UAV` transitions
+/// for layer-owned RR guide outputs.
 fn build_barriers(
     list: &HostList,
     inputs: &[Input<'_>; 4],
-    hit: Option<(&ID3D12Resource, Option<&HostTexture>)>,
+    hit: Option<(&ID3D12Resource, Option<&Arc<HostTexture>>)>,
     color: Option<&ColorInput<'_>>,
     outputs: &[Option<&ID3D12Resource>; 5],
-) -> (Vec<Texture>, Vec<Texture>, Vec<Texture>, Vec<D3D12_RESOURCE_BARRIER>, Vec<D3D12_RESOURCE_BARRIER>) {
+) -> BuiltBarriers {
     let mut input_before = Vec::with_capacity(6);
     let mut input_after_dispatch = Vec::with_capacity(5);
     let mut post_eval_restore = Vec::with_capacity(1);
+    let mut deferred_dispatch = Vec::new();
+    let mut deferred_post_eval = Vec::new();
 
     // Deduplicate input resources (e.g. normals + roughness share G-buffer slot 1).
     // Check `color` FIRST so if `color` ever aliases another slot, its restore is
     // strictly deferred until after `EvaluateFeature` finishes reading `Color`.
     let mut seen: [*mut c_void; 6] = [std::ptr::null_mut(); 6];
     let mut seen_len = 0usize;
-    let mut guard_input = |tex: &ID3D12Resource, host: Option<&HostTexture>, defer_post_eval: bool| {
+    let mut guard_input = |tex: &ID3D12Resource, host: Option<&Arc<HostTexture>>, defer_post_eval: bool| {
         let Some(host_tex) = host else { return };
         let raw = tex.as_raw();
         if seen[..seen_len].contains(&raw) {
@@ -656,12 +682,23 @@ fn build_barriers(
         }
         seen[seen_len] = raw;
         seen_len += 1;
-        if let Some([to_srv, back]) = guard_title_input(list, tex, host_tex) {
-            input_before.push(to_srv);
-            if defer_post_eval {
-                post_eval_restore.push(back);
-            } else {
-                input_after_dispatch.push(back);
+        match guard_title_input(list, tex, host_tex) {
+            TitleGuard::None => {}
+            TitleGuard::Inline([to_srv, back]) => {
+                input_before.push(to_srv);
+                if defer_post_eval {
+                    post_eval_restore.push(back);
+                } else {
+                    input_after_dispatch.push(back);
+                }
+            }
+            TitleGuard::Deferred(sub) => {
+                list.note_named_read(host_tex);
+                if defer_post_eval {
+                    deferred_post_eval.push((Arc::clone(host_tex), sub));
+                } else {
+                    deferred_dispatch.push((Arc::clone(host_tex), sub));
+                }
             }
         }
     };
@@ -689,18 +726,26 @@ fn build_barriers(
             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
         ));
     }
-    (input_before, input_after_dispatch, post_eval_restore, legacy_before, legacy_after)
+    BuiltBarriers {
+        input_before,
+        input_after_dispatch,
+        post_eval_restore,
+        deferred_dispatch,
+        deferred_post_eval,
+        legacy_before,
+        legacy_after,
+    }
 }
 
 pub(super) fn record(
-    list: &HostList,
+    list: &mut HostList,
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<(&ID3D12Resource, Option<&HostTexture>)>,
+    hit: Option<(&ID3D12Resource, Option<&Arc<HostTexture>>)>,
     color: Option<&ColorInput<'_>>,
     view: Option<super::View>,
-) -> Result<(Outputs, Vec<Texture>), String> {
+) -> Result<(Outputs, Vec<Texture>, Vec<DeferredSrvRestore>, Vec<Arc<HostTexture>>), String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
@@ -730,8 +775,38 @@ pub(super) fn record(
     }
     list.keep(&heap);
 
-    let (input_before, input_after_dispatch, post_eval_restore, legacy_before, legacy_after) =
-        build_barriers(list, inputs, hit, color, &present);
+    let BuiltBarriers {
+        input_before,
+        input_after_dispatch,
+        post_eval_restore,
+        deferred_dispatch,
+        deferred_post_eval,
+        legacy_before,
+        legacy_after,
+    } = build_barriers(list, inputs, hit, color, &present);
+
+    let mut post_eval_deferred = Vec::new();
+    let dispatch_restore = if !deferred_dispatch.is_empty() {
+        let restore = new_deferred_srv_restore();
+        list.split_for_deferred_copy(DeferredCopyOp::SrvGuardEnter {
+            inputs: deferred_dispatch,
+            restore: Arc::clone(&restore),
+        });
+        Some(restore)
+    } else {
+        None
+    };
+    let deferred_post_eval_hosts: Vec<Arc<HostTexture>> =
+        deferred_post_eval.iter().map(|(h, _)| Arc::clone(h)).collect();
+    if !deferred_post_eval.is_empty() {
+        let restore = new_deferred_srv_restore();
+        list.split_for_deferred_copy(DeferredCopyOp::SrvGuardEnter {
+            inputs: deferred_post_eval,
+            restore: Arc::clone(&restore),
+        });
+        post_eval_deferred.push(restore);
+    }
+
     list.mark_gpu_work();
     record_textures(&list.list, &input_before);
     // SAFETY: open command list, live layer-owned guide resources, ring shader-visible heap & PSO.
@@ -748,7 +823,10 @@ pub(super) fn record(
     drop_legacy_barriers(legacy_before);
     drop_legacy_barriers(legacy_after);
     record_textures(&list.list, &input_after_dispatch);
-    Ok((outputs, post_eval_restore))
+    if let Some(restore) = dispatch_restore {
+        list.split_for_deferred_copy(DeferredCopyOp::SrvGuardExit { restore });
+    }
+    Ok((outputs, post_eval_restore, post_eval_deferred, deferred_post_eval_hosts))
 }
 
 #[cfg(test)]
@@ -914,10 +992,10 @@ mod tests {
         let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], host: None, view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
-        let list = host.new_list().unwrap();
-        let (first, _) = record(&list, size, kinds, &inputs, None, None, None).unwrap();
+        let mut list = host.new_list().unwrap();
+        let (first, _, _, _) = record(&mut list, size, kinds, &inputs, None, None, None).unwrap();
         let color_in = ColorInput { texture: &textures[0], host: None, format: FORMAT };
-        let (second, _) = record(&list, size, kinds, &inputs, None, Some(&color_in), None).unwrap();
+        let (second, _, _, _) = record(&mut list, size, kinds, &inputs, None, Some(&color_in), None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

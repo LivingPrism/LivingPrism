@@ -149,6 +149,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
             u8::from(larp_shader::emit::f16_native_live()),
+            u8::from(larp_shader::emit::f16_math_enabled()),
+            u8::from(larp_shader::emit::uniform_loads_enabled()),
         ]);
         HostEmitFlags::current().feed(&mut hash);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());

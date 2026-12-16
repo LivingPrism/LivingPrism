@@ -144,6 +144,10 @@ const MAX_NODES: usize = 1 << 21;
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
+/// Case-split budget per `meet_within` probe inside [`Bools::simplify_under_care`].
+const COFACTOR_BUDGET: usize = 64;
+/// Maximum recursive cofactor steps per [`Bools::simplify_under_care`] call.
+const COFACTOR_STEPS: usize = 256;
 
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies.
@@ -991,6 +995,197 @@ impl Bools {
         let forced = self.forced_vars(known);
         self.given_with(b, forced.as_deref())
     }
+
+    /// Bounded Coudert-Madre cofactor of `b` under `care`: returns `r` agreeing with `b`
+    /// on every lane where `care` holds (`care => (r == b)`), preserving
+    /// `support(r) ⊆ support(b)` (for SSA dominance) and `ops(r) <= ops(b)`.
+    ///
+    /// Probes satisfiability via a small literal stack passed directly to
+    /// `meet_within(..., COFACTOR_BUDGET)` so zero throwaway `care & v` BDD nodes are
+    /// allocated during simplification.
+    pub fn simplify_under_care(&mut self, b: Bool, care: Bool, seen: &mut Meets) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE || care == Bool::TRUE {
+            return b;
+        }
+        if care == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        if b == care {
+            return Bool::TRUE;
+        }
+        let care_var_list = self.vars(care);
+        if care_var_list.is_empty() {
+            return b;
+        }
+        let mut max_care_var = 0u32;
+        let mut care_vars: Set<u32> = Set::default();
+        for v in care_var_list {
+            if v > max_care_var {
+                max_care_var = v;
+            }
+            care_vars.insert(v);
+        }
+        let mut care_stack: Vec<(Bool, bool)> = Vec::with_capacity(16);
+        care_stack.push((care, true));
+        let mut memo: Map<(Bool, u32), Bool> = Map::default();
+        let mut steps = COFACTOR_STEPS;
+        let mut next_stack_id = 1u32;
+        let node_limit = self.nodes.len().saturating_add(128).min(MAX_NODES);
+        let Some(r) = self.simplify_under_care_in(
+            b,
+            0,
+            &mut next_stack_id,
+            &mut care_stack,
+            &care_vars,
+            max_care_var,
+            seen,
+            &mut memo,
+            &mut steps,
+            node_limit,
+        ) else {
+            return b;
+        };
+        if r == b || r == Bool::FALSE || r == Bool::TRUE {
+            return r;
+        }
+        let orig_ops = self.uncached_ops(b, usize::MAX, |_| false);
+        if self.uncached_ops(r, orig_ops + 1, |_| false) <= orig_ops {
+            r
+        } else {
+            b
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simplify_under_care_in(
+        &mut self,
+        b: Bool,
+        stack_id: u32,
+        next_stack_id: &mut u32,
+        care_stack: &mut Vec<(Bool, bool)>,
+        care_vars: &Set<u32>,
+        max_care_var: u32,
+        seen: &mut Meets,
+        memo: &mut Map<(Bool, u32), Bool>,
+        steps: &mut usize,
+        node_limit: usize,
+    ) -> Option<Bool> {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL || v > max_care_var {
+            return Some(b);
+        }
+        if let Some(&r) = memo.get(&(b, stack_id)) {
+            return Some(r);
+        }
+        if *steps == 0 {
+            return None;
+        }
+        *steps -= 1;
+        let r = if care_vars.contains(&v) {
+            let v_node = self.mk_bounded(v, Bool::FALSE, Bool::TRUE, node_limit)?;
+            care_stack.push((v_node, false));
+            let lo_sat = self.meet_within(care_stack, COFACTOR_BUDGET, seen);
+            care_stack.pop();
+            if !lo_sat {
+                self.simplify_under_care_in(
+                    hi,
+                    stack_id,
+                    next_stack_id,
+                    care_stack,
+                    care_vars,
+                    max_care_var,
+                    seen,
+                    memo,
+                    steps,
+                    node_limit,
+                )?
+            } else {
+                care_stack.push((v_node, true));
+                let hi_sat = self.meet_within(care_stack, COFACTOR_BUDGET, seen);
+                care_stack.pop();
+                if !hi_sat {
+                    self.simplify_under_care_in(
+                        lo,
+                        stack_id,
+                        next_stack_id,
+                        care_stack,
+                        care_vars,
+                        max_care_var,
+                        seen,
+                        memo,
+                        steps,
+                        node_limit,
+                    )?
+                } else {
+                    let lo_id = *next_stack_id;
+                    *next_stack_id += 1;
+                    care_stack.push((v_node, false));
+                    let nlo = self.simplify_under_care_in(
+                        lo,
+                        lo_id,
+                        next_stack_id,
+                        care_stack,
+                        care_vars,
+                        max_care_var,
+                        seen,
+                        memo,
+                        steps,
+                        node_limit,
+                    );
+                    care_stack.pop();
+                    let nlo = nlo?;
+
+                    let hi_id = *next_stack_id;
+                    *next_stack_id += 1;
+                    care_stack.push((v_node, true));
+                    let nhi = self.simplify_under_care_in(
+                        hi,
+                        hi_id,
+                        next_stack_id,
+                        care_stack,
+                        care_vars,
+                        max_care_var,
+                        seen,
+                        memo,
+                        steps,
+                        node_limit,
+                    );
+                    care_stack.pop();
+                    let nhi = nhi?;
+
+                    self.mk_bounded(v, nlo, nhi, node_limit)?
+                }
+            }
+        } else {
+            let nlo = self.simplify_under_care_in(
+                lo,
+                stack_id,
+                next_stack_id,
+                care_stack,
+                care_vars,
+                max_care_var,
+                seen,
+                memo,
+                steps,
+                node_limit,
+            )?;
+            let nhi = self.simplify_under_care_in(
+                hi,
+                stack_id,
+                next_stack_id,
+                care_stack,
+                care_vars,
+                max_care_var,
+                seen,
+                memo,
+                steps,
+                node_limit,
+            )?;
+            self.mk_bounded(v, nlo, nhi, node_limit)?
+        };
+        memo.insert((b, stack_id), r);
+        Some(r)
+    }
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -1116,6 +1311,10 @@ pub struct Structured {
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
+    /// Per `(block, inst)` simplified lane mask for VALU mask consumers
+    /// (`v_cndmask_b32`, `*_co_ci_*`, `v_div_fmas_{f32,f64}`), cofactored against
+    /// `reach & exec` without mutating raw [`Self::masks`].
+    pub valu_masks: HashMap<(usize, usize), Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
@@ -1638,6 +1837,54 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let mut valu_masks = HashMap::new();
+        static ROBDD_COFACTOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let robdd_on = *ROBDD_COFACTOR.get_or_init(|| {
+            std::env::var("LARP_ROBDD_COFACTOR").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            })
+        });
+        if robdd_on {
+            let mut valu_meets = Meets::default();
+            let mut valu_care_cache: Map<(Bool, Bool), Bool> = Map::default();
+            let mut valu_simp_cache: Map<(Bool, Bool), Bool> = Map::default();
+            for (n, block) in blocks.iter().enumerate() {
+                let cn = cond[n];
+                for (i, inst) in block.insts.iter().enumerate() {
+                    let Fields::Valu(v) = &inst.fields else { continue };
+                    let name = inst.name();
+                    let k = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
+                        match v.src.get(2) {
+                            Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                                self.key(|r| inst.read(r), code)
+                            }
+                            _ => None,
+                        }
+                    } else if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64") {
+                        self.key(|r| inst.read(r), VCC)
+                    } else {
+                        None
+                    };
+                    let Some(k) = k else { continue };
+                    let Some(&raw) = self.masks.get(&k) else { continue };
+                    let care = match execs[n][i] {
+                        Some(e) => *valu_care_cache.entry((cn, e)).or_insert_with(|| {
+                            let limit = self.b.nodes.len().saturating_add(256).min(MAX_NODES);
+                            self.b
+                                .ite_bounded(cn, e, Bool::FALSE, limit)
+                                .unwrap_or(cn)
+                        }),
+                        None => cn,
+                    };
+                    let simp = *valu_simp_cache
+                        .entry((raw, care))
+                        .or_insert_with(|| self.b.simplify_under_care(raw, care, &mut valu_meets));
+                    if simp != raw {
+                        valu_masks.insert((n, i), simp);
+                    }
+                }
+            }
+        }
         let mut left = HashMap::new();
         let mut revived = HashSet::new();
         let mut leaks = HashSet::new();
@@ -1716,11 +1963,12 @@ impl<'a> Lanes<'a> {
             }
             left.insert(site.block, self.b.given(gone, cond[site.block]));
         }
-        if !sites.is_empty() && self.b.overflow {
+        if self.b.overflow {
             return Err(TOO_LARGE);
         }
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            valu_masks,
             highs: self
                 .masks
                 .keys()
@@ -2633,5 +2881,148 @@ mod tests {
             pool.push(r);
             check(&mut b, r, x);
         }
+    }
+
+    #[test]
+    fn simplify_under_care_disjunctive_care_all_orders() {
+        // `(a | b) & c` under disjunctive care `a | b` must simplify to `c`
+        // across every variable ordering of `(a, b, c)`, even though `forced_vars(a | b)`
+        // forces neither `a` nor `b`.
+        let perms = [
+            [0u32, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for perm in perms {
+            let mut b = Bools::new();
+            let mut vars = [Bool::FALSE; 3];
+            for (rank, &id) in perm.iter().enumerate() {
+                vars[id as usize] = b.atom(Atom::Lane(Value(id)), rank);
+            }
+            let (va, vb, vc) = (vars[0], vars[1], vars[2]);
+            let care = b.or(va, vb);
+            let expr = b.and(care, vc);
+            // Sanity: `given` cannot simplify this because `a | b` forces no single variable.
+            assert_eq!(b.given(expr, care), expr, "given misses disjunctive care");
+            let nodes_before = b.nodes.len();
+            let mut meets = Meets::default();
+            let simp = b.simplify_under_care(expr, care, &mut meets);
+            assert_eq!(simp, vc, "perm {perm:?}: (a | b) & c under (a | b) -> c");
+            assert_eq!(
+                b.nodes.len(),
+                nodes_before,
+                "perm {perm:?}: zero throwaway BDD nodes allocated"
+            );
+        }
+    }
+
+    #[test]
+    fn simplify_under_care_truth_table_support_and_ops_bound() {
+        let mut b = Bools::new();
+        let mut state = 0x736F_6D65_7073_6575u64;
+        let mut vars = Vec::new();
+        for i in 0..4u32 {
+            vars.push(b.atom(Atom::Lane(Value(i)), i as usize));
+        }
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        pool.extend_from_slice(&vars);
+        for _ in 0..64 {
+            let pick = |s: &mut u64, pool: &[Bool]| pool[next(s) as usize % pool.len()];
+            let (x, y) = (pick(&mut state, &pool), pick(&mut state, &pool));
+            let r = match next(&mut state) % 4 {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.not(x),
+                _ => b.xor(x, y),
+            };
+            pool.push(r);
+        }
+        let eval = |b: &Bools, mut f: Bool, assign: u32| -> bool {
+            loop {
+                let (v, lo, hi) = b.nodes[f.0 as usize];
+                if v == TERMINAL {
+                    return f == Bool::TRUE;
+                }
+                f = if (assign >> v) & 1 != 0 { hi } else { lo };
+            }
+        };
+        let mut meets = Meets::default();
+        let sample = &pool[..pool.len().min(48)];
+        let mut simplified_any = false;
+        for &care in sample {
+            for &expr in sample {
+                let r = b.simplify_under_care(expr, care, &mut meets);
+                if r != expr {
+                    simplified_any = true;
+                }
+                // Exhaustive truth-table agreement on every assignment satisfying `care`.
+                for assign in 0..16u32 {
+                    if eval(&b, care, assign) {
+                        assert_eq!(
+                            eval(&b, r, assign),
+                            eval(&b, expr, assign),
+                            "mismatch on assign {assign:#b} for expr={expr:?}, care={care:?}, r={r:?}"
+                        );
+                    }
+                }
+                // Support preservation for SSA dominance: support(r) ⊆ support(expr).
+                let orig_sup: HashSet<Atom> = b.support(expr).into_iter().collect();
+                for a in b.support(r) {
+                    assert!(
+                        orig_sup.contains(&a),
+                        "support grew: {a:?} not in {orig_sup:?}"
+                    );
+                }
+                // Non-expansion: ops(r) <= ops(expr).
+                let orig_ops = b.uncached_ops(expr, usize::MAX, |_| false);
+                let new_ops = b.uncached_ops(r, usize::MAX, |_| false);
+                assert!(
+                    new_ops <= orig_ops,
+                    "ops grew: {new_ops} > {orig_ops} for expr={expr:?}, care={care:?}"
+                );
+            }
+        }
+        assert!(simplified_any, "expected at least one non-trivial simplification");
+    }
+
+    #[test]
+    fn simplify_under_care_budget_terminates_cleanly() {
+        let mut b = Bools::new();
+        let mut state = 0xA5A5_1234_5678_9ABCu64;
+        let mut vars = Vec::new();
+        for i in 0..12u32 {
+            vars.push(b.atom(Atom::Lane(Value(i)), i as usize));
+        }
+        // Build a large expression and a complex care set over 12 variables.
+        let mut pool = vars.clone();
+        for _ in 0..60 {
+            let x = pool[next(&mut state) as usize % pool.len()];
+            let y = pool[next(&mut state) as usize % pool.len()];
+            let r = match next(&mut state) % 3 {
+                0 => b.xor(x, y),
+                1 => b.or(x, y),
+                _ => b.and(x, y),
+            };
+            pool.push(r);
+        }
+        let expr = *pool.last().unwrap();
+        let care = pool[pool.len() - 2];
+        let mut meets = Meets::default();
+        let r = b.simplify_under_care(expr, care, &mut meets);
+        assert!(!b.overflowed(), "budgeted cofactor must not overflow table");
+        let diff = b.xor(expr, r);
+        assert_eq!(
+            b.and(care, diff),
+            Bool::FALSE,
+            "result must agree with expr on care even when hitting budget"
+        );
+        let orig_sup: HashSet<Atom> = b.support(expr).into_iter().collect();
+        for a in b.support(r) {
+            assert!(orig_sup.contains(&a));
+        }
+        assert!(b.uncached_ops(r, usize::MAX, |_| false) <= b.uncached_ops(expr, usize::MAX, |_| false));
     }
 }

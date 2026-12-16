@@ -2180,7 +2180,7 @@ fn set_eval_common(
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
-pub(crate) fn input_resource(list: &crate::host::HostList, resource: This) -> Option<ID3D12Resource> {
+pub(crate) fn input_resource(list: &mut crate::host::HostList, resource: This) -> Option<ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
@@ -2309,7 +2309,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let fov = read(desc, 0x1A4);
     let hdr = ctx.flags & FFX_HDR != 0;
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_mut(title_list, |list, state| {
         ran = true;
         let rr_on = crate::rr::ready();
         let color_res = input_resource(list, title_color);
@@ -2344,41 +2344,39 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        list.mark_gpu_work();
-        let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure, packed: None };
         let mut final_reset = reset;
-        // Ensures any deferred post-EvaluateFeature Enhanced Barrier restores
-        // (`color`, `specular_mv`, direct guides) are flushed ONCE after both
-        // RR and any fallback SR finish reading them, on every exit path.
-        struct RestoreOnDrop<'a> {
-            list: &'a crate::host::HostList,
-            barriers: Vec<crate::barriers::Texture>,
-        }
-        impl Drop for RestoreOnDrop<'_> {
-            fn drop(&mut self) {
-                if !self.barriers.is_empty() {
-                    crate::barriers::record_textures(&self.list.list, &self.barriers);
-                    self.barriers.clear();
-                }
+        let mut post_eval_restore: Vec<crate::barriers::Texture> = Vec::new();
+        let mut post_eval_deferred: Vec<crate::host::DeferredSrvRestore> = Vec::new();
+        let flush_post_eval = |list: &mut crate::host::HostList,
+                               barriers: &mut Vec<crate::barriers::Texture>,
+                               deferred: &mut Vec<crate::host::DeferredSrvRestore>| {
+            if !barriers.is_empty() {
+                crate::barriers::record_textures(&list.list, barriers);
+                barriers.clear();
             }
-        }
-        let mut post_eval_restore = RestoreOnDrop { list, barriers: Vec::new() };
+            for restore in deferred.drain(..) {
+                list.split_for_deferred_copy(crate::host::DeferredCopyOp::SrvGuardExit { restore });
+            }
+        };
 
         if rr_on && !rr_already_refused(&ctx.rr_feature, request) {
             let color_host = crate::resource::host_copy_made(title_color);
             let color_view_fmt = crate::resource::view_format(title_color);
-            let color_arg = color_res.as_ref().map(|r| (r, color_host.as_deref(), color_view_fmt));
+            let color_arg = color_res.as_ref().map(|r| (r, color_host.as_ref(), color_view_fmt));
             if let Some(mut guides) = crate::rr::take_frame(list, render, ctx.flags, color_arg, reactive.is_none()) {
-                post_eval_restore.barriers = std::mem::take(&mut guides.post_eval_restore);
+                post_eval_restore = std::mem::take(&mut guides.post_eval_restore);
+                post_eval_deferred = std::mem::take(&mut guides.post_eval_deferred);
                 let rr_request = FeatureRequest { packed: Some(guides.packed), ..request };
                 if !keep_sr_with_rr() && slot_will_create(&ctx.rr_feature, render, rr_request) {
                     // Release SR BEFORE creating RR so single-owner backends
                     // (Dani-RR / FSR-RR via OptiScaler) never see dual handles.
                     release_feature_only(&ctx.feature);
                 }
+                list.mark_gpu_work();
+                let raw = list.list.as_raw();
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, rr_request);
                 if let Some(feature) = feature {
@@ -2387,41 +2385,46 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                     let rr_reset = reset || crate::rr::switching(true);
                     let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
-                    let (result, rr_reset, eval_guard) = {
+                    let eval = {
                         let _held = lock();
                         if SHUTDOWN.load(Acquire) {
-                            code = FFX_OK;
-                            return;
+                            None
+                        } else {
+                            let rr_reset = feature.history.needs_reset(dispatch, rr_reset);
+                            set_eval_common(
+                                &map,
+                                color,
+                                out,
+                                depth,
+                                vectors,
+                                exposure,
+                                jitter,
+                                scale,
+                                render,
+                                frame_ms,
+                                pre_exposure,
+                                rr_reset,
+                            );
+                            map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                            map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                            map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                            map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                            map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
+                            map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                            map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                            map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                            let eval_guard = EvalGuard::new();
+                            // SAFETY: open host list, live RR feature, guide textures and parameter map.
+                            let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                            feature.history.evaluated(dispatch, result);
+                            Some((result, rr_reset, eval_guard))
                         }
-                        let rr_reset = feature.history.needs_reset(dispatch, rr_reset);
-                        set_eval_common(
-                            &map,
-                            color,
-                            out,
-                            depth,
-                            vectors,
-                            exposure,
-                            jitter,
-                            scale,
-                            render,
-                            frame_ms,
-                            pre_exposure,
-                            rr_reset,
-                        );
-                        map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                        map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                        map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                        map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
-                        map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                        map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                        let eval_guard = EvalGuard::new();
-                        // SAFETY: open host list, live RR feature, guide textures and parameter map.
-                        let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                        feature.history.evaluated(dispatch, result);
-                        (result, rr_reset, eval_guard)
+                    };
+                    let Some((result, rr_reset, eval_guard)) = eval else {
+                        flush_post_eval(list, &mut post_eval_restore, &mut post_eval_deferred);
+                        code = FFX_OK;
+                        return;
                     };
                     state.after_foreign(list);
                     list.hold(Box::new((feature, eval_guard)));
@@ -2470,6 +2473,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             } else if !keep_sr_with_rr() && slot_will_create(&ctx.feature, render, request) {
                 release_feature_only(&ctx.rr_feature);
             }
+            list.mark_gpu_work();
+            let raw = list.list.as_raw();
             crate::cardzones::own(list, CARD_UPSCALING);
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
             let Some(feature) = feature else {
@@ -2477,49 +2482,55 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     state.after_foreign(list);
                     crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 }
+                flush_post_eval(list, &mut post_eval_restore, &mut post_eval_deferred);
                 return;
             };
             crate::cardzones::own(list, "layer: upscaler (DLSS)");
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, CARD_UPSCALING);
             let sr_reset = reset || crate::rr::switching(false);
-            let (result, sr_reset, eval_guard) = {
+            let eval = {
                 let _held = lock();
                 if SHUTDOWN.load(Acquire) {
-                    code = FFX_OK;
-                    return;
-                }
-                if feature.history.skipped(dispatch) && !sr_reset {
-                    // Said for the first few: a release build counts resets nowhere else.
-                    static SAID: AtomicU64 = AtomicU64::new(0);
-                    if SAID.fetch_add(1, Relaxed) < 3 {
-                        tracing::info!(
-                            dispatch,
-                            "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
-                        );
+                    None
+                } else {
+                    if feature.history.skipped(dispatch) && !sr_reset {
+                        // Said for the first few: a release build counts resets nowhere else.
+                        static SAID: AtomicU64 = AtomicU64::new(0);
+                        if SAID.fetch_add(1, Relaxed) < 3 {
+                            tracing::info!(
+                                dispatch,
+                                "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+                            );
+                        }
                     }
+                    let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
+                    set_eval_common(
+                        &map,
+                        color,
+                        out,
+                        depth,
+                        vectors,
+                        exposure,
+                        jitter,
+                        scale,
+                        render,
+                        frame_ms,
+                        pre_exposure,
+                        sr_reset,
+                    );
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
+                    let eval_guard = EvalGuard::new();
+                    // SAFETY: an open host list, a live feature and its map.
+                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    feature.history.evaluated(dispatch, result);
+                    Some((result, sr_reset, eval_guard))
                 }
-                let sr_reset = feature.history.needs_reset(dispatch, sr_reset);
-                set_eval_common(
-                    &map,
-                    color,
-                    out,
-                    depth,
-                    vectors,
-                    exposure,
-                    jitter,
-                    scale,
-                    render,
-                    frame_ms,
-                    pre_exposure,
-                    sr_reset,
-                );
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
-                let eval_guard = EvalGuard::new();
-                // SAFETY: an open host list, a live feature and its map.
-                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                feature.history.evaluated(dispatch, result);
-                (result, sr_reset, eval_guard)
+            };
+            let Some((result, sr_reset, eval_guard)) = eval else {
+                flush_post_eval(list, &mut post_eval_restore, &mut post_eval_deferred);
+                code = FFX_OK;
+                return;
             };
             // NGX left the list in a state of its own.
             state.after_foreign(list);
@@ -2537,7 +2548,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
         // Flush any deferred Enhanced Barrier input restores before sharpening / FG / post-passes.
-        drop(post_eval_restore);
+        flush_post_eval(list, &mut post_eval_restore, &mut post_eval_deferred);
 
         if code == FFX_OK {
             crate::sharpen::record(list, state, out, hdr);

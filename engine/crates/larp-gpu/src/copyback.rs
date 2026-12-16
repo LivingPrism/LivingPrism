@@ -251,9 +251,11 @@ impl BehindPlan {
         self.needs_direct
     }
 
-    /// Whether [`Self::record_on`] emits a global UAV barrier (from `readbacks::record`).
+    /// Whether [`Self::record_on`] emits a global NULL UAV barrier (only when a
+    /// readback shadow has typed-view grid aliases; scoped Enhanced Buffer
+    /// Barriers return `false` so `card_before` never skips its own barriers).
     pub(crate) fn emits_uav_barrier(&self) -> bool {
-        !self.buffer_copies.is_empty()
+        readbacks::uses_global_uav(&self.buffer_copies)
     }
 
     /// Card shadows read as `COPY_SOURCE` by this plan's readback buffer copies.

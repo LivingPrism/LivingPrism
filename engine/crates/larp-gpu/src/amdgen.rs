@@ -53,6 +53,11 @@ pub(crate) fn host_is_rx6000() -> bool {
     HOST.load(Ordering::Relaxed) == 2
 }
 
+/// Whether the host device is an AMD RX 9000 card (RDNA 4) by PCI ID ([`set_host`]).
+pub(crate) fn host_is_rdna4() -> bool {
+    HOST.load(Ordering::Relaxed) == 4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,17 +69,29 @@ mod tests {
         assert_eq!(generation(0x7550), Some(AmdGen::Rdna4));
         set_host(0x1002, 0x73df); // RX 6700 XT (Navi 22)
         assert!(host_is_rx6000());
+        assert!(!host_is_rdna4());
         set_host(0x1002, 0x73bf); // RX 6800 XT / 6900 XT (Navi 21)
         assert!(host_is_rx6000());
+        assert!(!host_is_rdna4());
         set_host(0x1002, 0x73f0); // RX 7600M XT (Navi 33 / RDNA 3)
         assert!(!host_is_rx6000());
+        assert!(!host_is_rdna4());
         set_host(0x1002, 0x747e); // RX 7800 XT (Navi 32 / RDNA 3)
         assert!(!host_is_rx6000());
+        assert!(!host_is_rdna4());
         set_host(0x1002, 0x7550); // RX 9070 XT (Navi 48 / RDNA 4)
         assert!(!host_is_rx6000());
+        assert!(host_is_rdna4());
+        set_host(0x1002, 0x7590); // Navi 44 (RDNA 4)
+        assert!(!host_is_rx6000());
+        assert!(host_is_rdna4());
         set_host(0x10de, 0x73df); // non-AMD vendor with matching device id
         assert!(!host_is_rx6000());
+        assert!(!host_is_rdna4());
+        set_host(0x10de, 0x7550); // non-AMD vendor with RDNA 4 device id
+        assert!(!host_is_rdna4());
         set_host(0, 0);
         assert!(!host_is_rx6000());
+        assert!(!host_is_rdna4());
     }
 }

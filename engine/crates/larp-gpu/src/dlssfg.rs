@@ -939,7 +939,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
-pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+pub(crate) fn dispatched(list: &mut HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
@@ -960,56 +960,71 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     const DEPTH_READ: u32 = 0x20;
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     let keep_srv = crate::barriers::keep_srv_layout();
-    let (Some((mut to_copy, mut back_from_copy, depth_is_dsr)), Some((v_to, v_back, vectors_is_dsr))) = (
+    match (
         crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
         crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
-    ) else {
-        // Under `LARP_KEEP_SRV_LAYOUT`, skip the input copy when this list
-        // did not establish the layout of depth/vectors rather than guessing.
-        discard_recording(title_list);
-        return;
-    };
-    to_copy.extend(v_to);
-    back_from_copy.extend(v_back);
-    // When `LARP_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
-    // are bracketed into `LAYOUT_COPY_SOURCE` below; report the matching read state
-    // (`DEPTH_READ` or `NON_PIXEL_SHADER_RESOURCE`) to `uses` so diagnostics
-    // match the actual layout. When disabled, reports `COPY_SOURCE` unchanged.
-    list.uses(
-        d.depth,
-        &depth_copy,
-        if keep_srv && depth_copy.rest().is_none() {
-            if depth_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
-        } else {
-            COPY_SOURCE
-        },
-    );
-    list.uses(
-        d.vectors,
-        &vectors_copy,
-        if keep_srv && vectors_copy.rest().is_none() {
-            if vectors_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
-        } else {
-            COPY_SOURCE
-        },
-    );
-    crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; title textures are bracketed into a copy-source
-    // layout when needed; our two copies rest in `INPUT_REST`.
-    list.mark_gpu_work();
-    unsafe {
-        crate::barriers::record_textures(&list.list, &to_copy);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
-        crate::barriers::record_textures(&list.list, &back_from_copy);
+    ) {
+        (Some((mut to_copy, mut back_from_copy, depth_is_dsr)), Some((v_to, v_back, vectors_is_dsr))) => {
+            to_copy.extend(v_to);
+            back_from_copy.extend(v_back);
+            // When `LARP_KEEP_SRV_LAYOUT` is active, title textures (`rest().is_none()`)
+            // are bracketed into `LAYOUT_COPY_SOURCE` below; report the matching read state
+            // (`DEPTH_READ` or `NON_PIXEL_SHADER_RESOURCE`) to `uses` so diagnostics
+            // match the actual layout. When disabled, reports `COPY_SOURCE` unchanged.
+            list.uses(
+                d.depth,
+                &depth_copy,
+                if keep_srv && depth_copy.rest().is_none() {
+                    if depth_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
+                } else {
+                    COPY_SOURCE
+                },
+            );
+            list.uses(
+                d.vectors,
+                &vectors_copy,
+                if keep_srv && vectors_copy.rest().is_none() {
+                    if vectors_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
+                } else {
+                    COPY_SOURCE
+                },
+            );
+            crate::cardzones::own(list, CARD_INPUTS);
+            // SAFETY: an open host list; title textures are bracketed into a copy-source
+            // layout when needed; our two copies rest in `INPUT_REST`.
+            list.mark_gpu_work();
+            unsafe {
+                crate::barriers::record_textures(&list.list, &to_copy);
+                list.list.ResourceBarrier(&[
+                    transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.list.CopyResource(&copies.depth, depth);
+                list.list.CopyResource(&copies.vectors, vectors);
+                list.list.ResourceBarrier(&[
+                    transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                    transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                ]);
+                crate::barriers::record_textures(&list.list, &back_from_copy);
+            }
+        }
+        _ => {
+            // Cross-list texture(s) under `LARP_KEEP_SRV_LAYOUT=1`: never read
+            // `HostTexture::layouts()` at recording time; defer the copy to a
+            // submit-boundary segment resolved under the submission lock after
+            // earlier lists' and segments' barrier entries have been applied.
+            list.note_named_read(&depth_copy);
+            list.note_named_read(&vectors_copy);
+            let dst_depth = copies.depth.clone();
+            let dst_vectors = copies.vectors.clone();
+            list.split_for_deferred_copy(crate::host::DeferredCopyOp::DlssFgInputs {
+                depth: depth_copy,
+                vectors: vectors_copy,
+                dst_depth,
+                dst_vectors,
+                dst_rest: INPUT_REST,
+            });
+        }
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);

@@ -157,18 +157,18 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'beta') }}
           body: |
             ### Highlights
-            - **44s Cold Prewarm & 4s Warm Launch:** Replaced 26,000+ loose pipeline files with a 16-shard crash-safe `.pak` store (`blobs-windows-v3`, `22` files / `297 MB`), bounded `128 MiB` async shader cache writer, tightened `PrewarmMode::Smart` (`dispatched-compute.txt` + `12` AMD hold workers), and `LARP_BG_PREWARM=idle` (pauses `COLD_BG` during active 3D play — fixing `-5.5 FPS` loss & `100 ms` spikes).
-            - **All 24 Graphics Shaders Unlocked on NVIDIA:** Built `UD(row)` `nvidia-uz/` DXILs (`48` shaders × 1M/2M, `dxil.dll` + LLVM 3.7 `USER_ZERO` verified, fail-closed `with_user_zero()`, AMD/Intel DXILs bit-identical) + `!partial_wave32_group` guard.
-            - **GPU Bubble & Driving-Stutter Cuts:** Decoupled `LARP_ASYNC_COMPUTE=1` default ON for discrete AMD + NVIDIA (8 subrender workers), cross-call barrier coalescing (`LARP_COALESCE_LIST_BARRIERS=1`, `+2.0 FPS`), 4-slot `StageListsCache`, `texheap` `MinBlockCount=1` + `streamingSecondary` prewarm, scoped empty-TLAS UAV barriers, and smart Anti-Lag 2 default (`off` non-FG / `on` FG).
-            - **Live RX 9070 XT Ship Gate (`6/6` `DRED=0`, 0 hangs):** Cold **`44.1s`**, warm **`4.0s`**, Downtown `1080p` UQ NO-FG **`54.1–54.2 FPS`** (`p99 22.5 ms`), Balanced NO-FG **`55.4–56.2 FPS`**, Perf + FSR FG 2x **`~109–113 FPS`**.
+            - **Lossless Shader & GPU FPS Boost (`+8–12%` Free-Roam):** Native SM 6.2 `half` (`LARP_F16_MATH`, strict RNE), `BYTES_IN_HEAP` 4/8/12B offsets (`#6846/#6847`), guarded-loop LICM, `fold_bfi`, cross-type `rawBufferLoad` CSE, dead-store elision, `LARP_BARRIER_RAR_WAR=1`, scoped Enhanced Buffer Barriers, vectorized RT BVH shaders, and off-thread depth-plane PSO prebuild.
+            - **Zero-Hang Stability & Glass-Flat Pacing:** Retired 7 broken ray-walking shaders (`0` page faults), Frame-1 world-entry & reload indirect clamp (`0` TDRs), lock-free `StageListsCache`, `Host::sweep` throttle + `LANDER_WAKE`, Windows 2x/3x/4x MFG Midpoint Pacing (`LARP_FG_MIDFRAME=1`), and `R11G11B10_FLOAT` pool isolation.
+            - **NVIDIA RTX 50/40 Parity & Launcher v1.0.0:** Fixed RTX 50 `128x128`/`16x16` tiles (`LARP_UAV_FENCES` OFF on NV, `LARP_NVIDIA_STRICT_FP` ON, `eae3`/`b8f3` `RWBuffer<uint>`), one-shot `v1.0.0` upgrade cleaner (`Preset K`, `sync_interval=1`, `vrs_enabled=off`), in-app Updater, and optional Saudi Arabic Pack (`v0.5.4`).
+            - **RX 9070 XT Live QA (`1080p` HIGH + RT ON · `D3D12 Debug 0/0/0`):** Cold **`44.6s`**, warm **`3.6–3.8s`**, UQ **`53.1 FPS`**, Quality **`54–55 FPS`**, Balanced **`56.1–56.8 FPS`**, Perf + FSR FG 2x **`111–112 FPS`**.
 
             ### How to Update
-            1. Download `LivingPrism-${{ github.ref_name }}-win64.zip` and verify `SHA256SUMS.txt`.
-            2. Extract anywhere and run `LivingPrism.exe` (or `bin\LivingPrismEngine.exe`).
-            3. Optional SDK DLLs (Agility/FSR/DLSS/XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
+            1. Existing `LivingPrism.exe` users: click **Check for Updates** in the launcher.
+            2. Manual install: download `LivingPrism-${{ github.ref_name }}-win64.zip` + `SHA256SUMS.txt` (and optional `LivingPrism-ArabicPack-Saudi-v0.5.4.zip`), extract anywhere, and run `LivingPrism.exe`.
+            3. Official SDK DLLs (Agility/FSR/DLSS/XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
 
             ### Credits
-            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`); upstream credits in `CREDITS.md`. See `LICENSE`.
+            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`); full upstream credits in `CREDITS.md`. See `LICENSE`.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt

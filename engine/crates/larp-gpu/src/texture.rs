@@ -180,7 +180,7 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None)
 /// it).
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
-pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+pub(crate) fn alias(list: &mut HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     let (Some(to), Some(from)) = (
@@ -306,16 +306,50 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read when
-    // `LARP_KEEP_SRV_LAYOUT` preserves `LAYOUT_SHADER_RESOURCE`. Check this
-    // before mutating `first_use` / `uses` so a skipped copy is never treated
-    // as up to date by later draws in the same list.
-    let (to_copy, back_from_copy, source_is_dsr) = if let Some(copy) = &source_copy {
-        match crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) {
-            Some(triple) => triple,
-            None => return false,
-        }
+    // `LARP_KEEP_SRV_LAYOUT` preserves `LAYOUT_SHADER_RESOURCE`. When `source`
+    // was transitioned in an earlier command list (`bracket_in_list` returns
+    // `None`), NEVER read `HostTexture::layouts()` at recording time: split
+    // into a submit-boundary `DeferredCopyOp::AliasCopy` resolved under the
+    // submission lock after earlier lists' and segments' entries are applied.
+    let inline_bracket = if let Some(copy) = &source_copy {
+        crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE)
     } else {
-        (Vec::new(), Vec::new(), false)
+        Some((Vec::new(), Vec::new(), false))
+    };
+    let Some((to_copy, back_from_copy, source_is_dsr)) = inline_bracket else {
+        let Some(copy) = source_copy else {
+            return false;
+        };
+        let first = list.first_use(placed as usize);
+        let written = list.note_alias_deferred_read(&copy);
+        if !first && !written {
+            return true;
+        }
+        let deferred_plan = match plan.as_ref() {
+            AliasPlan::Direct => {
+                ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+                crate::host::DeferredAliasPlan::Direct
+            }
+            AliasPlan::Through(through) => {
+                ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
+                list.keep(&through.buffer);
+                crate::host::DeferredAliasPlan::Through {
+                    buffer: through.buffer.clone(),
+                    parts: through.parts.clone(),
+                }
+            }
+        };
+        crate::formatviews::add(crate::formatviews::N::Copies, 1);
+        if let Some(placed_copy) = crate::resource::host_copy(placed) {
+            list.note_named_write(&placed_copy);
+        }
+        list.keep(&to);
+        list.split_for_deferred_copy(crate::host::DeferredCopyOp::AliasCopy {
+            src: copy,
+            dst: to,
+            plan: deferred_plan,
+        });
+        return true;
     };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write

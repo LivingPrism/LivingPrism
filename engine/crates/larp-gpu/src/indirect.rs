@@ -35,7 +35,7 @@
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
@@ -83,7 +83,9 @@ groupshared uint fits[64];
 groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#ifdef LARP_DIAGNOSTICS
 groupshared uint changed_count;
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -164,7 +166,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+#ifdef LARP_DIAGNOSTICS
         changed_count = 0;
+#endif
         group_all_fit = 0;
     }
     if (active && rkind <= 1) {
@@ -288,6 +292,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+#ifdef LARP_DIAGNOSTICS
     if (active) {
         // Diagnostics, budget words 5 and 6: aggregate changed records in
         // group-shared memory instead of issuing per-thread global atomics,
@@ -306,16 +311,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#endif
     if (gi == 0 && n > 0) {
         uint was;
         if (rkind > 2 && all_asked != 0) {
             InterlockedMax(budget[1], largest_asked, was);
             InterlockedAdd(budget[2], all_asked, was);
         }
+#ifdef LARP_DIAGNOSTICS
         InterlockedAdd(budget[6], n, was);
         if (changed_count != 0) {
             InterlockedAdd(budget[5], changed_count, was);
         }
+#endif
     }
     if (!active) {
         return;
@@ -396,13 +404,25 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    #[cfg(feature = "diagnostics")]
+    let defines = [
+        D3D_SHADER_MACRO { Name: s!("LARP_DIAGNOSTICS"), Definition: s!("1") },
+        D3D_SHADER_MACRO {
+            Name: windows::core::PCSTR::null(),
+            Definition: windows::core::PCSTR::null(),
+        },
+    ];
+    #[cfg(feature = "diagnostics")]
+    let defines_ptr = Some(defines.as_ptr());
+    #[cfg(not(feature = "diagnostics"))]
+    let defines_ptr: Option<*const D3D_SHADER_MACRO> = None;
+    // SAFETY: the source, macro table, and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            defines_ptr,
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -556,22 +576,44 @@ fn parse_draw_clamp_mode(raw: Option<&str>) -> DrawClampMode {
     }
 }
 
-/// Frames after first 3D world entry or a frame reset during which ALL
-/// `DRAW`/`INDEXED` indirect draws are clamped.
-const DRAW_CLAMP_WINDOW_FRAMES: u64 = 180;
+/// Frames after a real 3D world entry (draws jumping from `< 500` to
+/// `>= 1,500`) or a frame reset during which ALL `DRAW`/`INDEXED` indirect
+/// draws are clamped.
+const DRAW_CLAMP_WINDOW_FRAMES: u64 = 300;
 /// Frames after a `Shadow` buffer's creation during which any `DRAW`/`INDEXED`
 /// indirect draw reading it is clamped.
-const NEW_SHADOW_CLAMP_FRAMES: u64 = 16;
+const NEW_SHADOW_CLAMP_FRAMES: u64 = 32;
 
 static CLAMP_UNTIL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FIRST_3D_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_FRAME_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAS_LOW_DRAWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Arms a [`DRAW_CLAMP_WINDOW_FRAMES`]-frame window during which all
 /// `DRAW`/`INDEXED` indirect draws are clamped (called on frame resets and
-/// first 3D world entry).
+/// every real 3D world-entry transition).
 pub(crate) fn arm_draw_clamp_window() {
     let until = crate::frame::current().saturating_add(DRAW_CLAMP_WINDOW_FRAMES);
     CLAMP_UNTIL_FRAME.fetch_max(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Called once per frame in `frame.rs` to detect menu/loading -> 3D world
+/// transitions (`< 400` draws -> `>= 400` draws, matching
+/// `IMMEDIATE_3D_DRAW_THRESHOLD` with zero dead-zone) so the clamp window
+/// never expires during loading screens and never stays stuck on low-draw 3D
+/// scenes. Publishes `CLAMP_UNTIL_FRAME` (`Release`) strictly BEFORE clearing
+/// `WAS_LOW_DRAWS` (`Release`) so concurrent recording threads (`Acquire`)
+/// never observe an unclamped gap.
+pub(crate) fn tick_frame(frame: u64) {
+    let total = crate::draw::drawn();
+    let prev = LAST_FRAME_DRAWN.swap(total, std::sync::atomic::Ordering::Relaxed);
+    let delta = total.saturating_sub(prev);
+    if delta < 400 {
+        WAS_LOW_DRAWS.store(true, std::sync::atomic::Ordering::Release);
+    } else if WAS_LOW_DRAWS.load(std::sync::atomic::Ordering::Acquire) {
+        let until = frame.saturating_add(DRAW_CLAMP_WINDOW_FRAMES);
+        CLAMP_UNTIL_FRAME.fetch_max(until, std::sync::atomic::Ordering::Release);
+        WAS_LOW_DRAWS.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn draw_clamp_mode() -> DrawClampMode {
@@ -590,6 +632,7 @@ fn should_clamp_draw_with(
     mode: DrawClampMode,
     frame: u64,
     clamp_until: u64,
+    was_low_draws: bool,
     shadow_born: u64,
     first_stage_hash: Option<&str>,
 ) -> bool {
@@ -597,7 +640,8 @@ fn should_clamp_draw_with(
         DrawClampMode::Off => false,
         DrawClampMode::All => true,
         DrawClampMode::Auto => {
-            first_stage_hash == Some("81749e9de9a48b7b")
+            was_low_draws
+                || matches!(first_stage_hash, Some("81749e9de9a48b7b" | "5661fc67ffeefd94"))
                 || frame <= clamp_until
                 || frame.saturating_sub(shadow_born) <= NEW_SHADOW_CLAMP_FRAMES
         }
@@ -611,15 +655,13 @@ pub(crate) fn should_clamp_draw(shadow_born: u64, first_stage_hash: Option<&str>
     if mode != DrawClampMode::Auto {
         return mode == DrawClampMode::All;
     }
-    if crate::pipeline::is_active_3d()
-        && !FIRST_3D_ARMED.load(std::sync::atomic::Ordering::Relaxed)
-        && !FIRST_3D_ARMED.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
+    let was_low_draws = WAS_LOW_DRAWS.load(std::sync::atomic::Ordering::Acquire);
+    if was_low_draws && crate::pipeline::is_active_3d() {
         arm_draw_clamp_window();
     }
     let frame = crate::frame::current();
-    let clamp_until = CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Relaxed);
-    should_clamp_draw_with(mode, frame, clamp_until, shadow_born, first_stage_hash)
+    let clamp_until = CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Acquire);
+    should_clamp_draw_with(mode, frame, clamp_until, was_low_draws, shadow_born, first_stage_hash)
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -1077,28 +1119,34 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        let diag_defines = [
+            super::D3D_SHADER_MACRO { Name: s!("LARP_DIAGNOSTICS"), Definition: s!("1") },
+            super::D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() },
+        ];
+        for (variant, defines) in [("release", None), ("diagnostics", Some(diag_defines.as_ptr()))] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source string, macro table, and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    SOURCE.as_ptr().cast(),
+                    SOURCE.len(),
+                    PCSTR::null(),
+                    defines,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "indirect clamp shader ({variant}) failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
     }
 
     #[test]
@@ -1318,8 +1366,16 @@ mod clamp_shader_tests {
             assert_eq!(*budget_p.add(0), 69 * 300);
             assert_eq!(*budget_p.add(1), 0, "non-mesh dispatch must not touch largest_asked");
             assert_eq!(*budget_p.add(2), 0, "non-mesh dispatch must not touch all_asked");
-            assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
-            assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
+                assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                assert_eq!(*budget_p.add(5), 0);
+                assert_eq!(*budget_p.add(6), 0);
+            }
 
             // Verify Case 1b (budget saturation slow path).
             assert_eq!((*ov_dst_p.add(0), *ov_dst_p.add(1)), (500, 2));
@@ -1327,15 +1383,26 @@ mod clamp_shader_tests {
             assert_eq!((*ov_dst_p.add(8), *ov_dst_p.add(9)), (0, 0));
             assert_eq!((*ov_dst_p.add(12), *ov_dst_p.add(13)), (0, 0));
             assert_eq!(*ov_budget_p.add(0), 1u32 << 27, "budget should saturate cleanly");
-            assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
-            assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
+                assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                assert_eq!(*ov_budget_p.add(5), 0);
+                assert_eq!(*ov_budget_p.add(6), 0);
+            }
 
             // Verify Case 2 (compute split: 65535 + 49665 = 115200).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
+            #[cfg(feature = "diagnostics")]
             assert_eq!(*split_budget_p.add(6), 1);
+            #[cfg(not(feature = "diagnostics"))]
+            assert_eq!(*split_budget_p.add(6), 0);
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
@@ -1344,8 +1411,16 @@ mod clamp_shader_tests {
             assert_eq!(*mesh_budget_p.add(0), 60 * 128);
             assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
             assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
-            assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
-            assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
+                assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                assert_eq!(*mesh_budget_p.add(5), 0);
+                assert_eq!(*mesh_budget_p.add(6), 0);
+            }
 
             // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
             for i in 0..64usize {
@@ -1357,8 +1432,16 @@ mod clamp_shader_tests {
                 );
             }
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
-            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
-            assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
+                assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                assert_eq!(*wrap_budget_p.add(5), 0);
+                assert_eq!(*wrap_budget_p.add(6), 0);
+            }
         }
     }
 }
@@ -1592,16 +1675,19 @@ mod tests {
         assert_eq!(parse_draw_clamp_mode(Some("all")), DrawClampMode::All);
 
         // Auto: steady-state old buffer on ordinary draw stays raw (zero FPS cost).
-        assert!(!should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, 500, Some("1111111111111111")));
+        assert!(!should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, false, 500, Some("1111111111111111")));
+        // Auto: Frame-1 world entry (was_low_draws=true before tick_frame runs) ALWAYS clamps even if clamp_until=0.
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 1000, 0, true, 500, Some("1111111111111111")));
         // Auto: inside world-entry/reset window clamps ALL indirect draws.
-        assert!(should_clamp_draw_with(DrawClampMode::Auto, 850, 900, 500, Some("1111111111111111")));
-        // Auto: newly created shadow buffer (<= 16 frames old) clamps even in steady state.
-        assert!(should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, 990, Some("1111111111111111")));
-        // Auto: VS_DistantWindowEmissivesDeferred always clamps.
-        assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, 10, Some("81749e9de9a48b7b")));
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 850, 900, false, 500, Some("1111111111111111")));
+        // Auto: newly created shadow buffer (<= 32 frames old) clamps even in steady state.
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, false, 990, Some("1111111111111111")));
+        // Auto: VS_DistantWindowEmissivesDeferred & 5661fc67ffeefd94 always clamp.
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, false, 10, Some("81749e9de9a48b7b")));
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, false, 10, Some("5661fc67ffeefd94")));
         // Explicit Off/All overrides.
-        assert!(!should_clamp_draw_with(DrawClampMode::Off, 10, 900, 10, Some("81749e9de9a48b7b")));
-        assert!(should_clamp_draw_with(DrawClampMode::All, 5000, 0, 0, Some("1111111111111111")));
+        assert!(!should_clamp_draw_with(DrawClampMode::Off, 10, 900, true, 10, Some("81749e9de9a48b7b")));
+        assert!(should_clamp_draw_with(DrawClampMode::All, 5000, 0, false, 0, Some("1111111111111111")));
     }
 
     #[test]

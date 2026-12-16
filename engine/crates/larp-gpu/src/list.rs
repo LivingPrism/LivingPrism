@@ -313,6 +313,38 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     with_state_raw(this, true, f);
 }
 
+/// Runs `f` with mutable access to the host list (allowing submit-boundary
+/// segment splitting for race-free `LARP_KEEP_SRV_LAYOUT=1`) and draw state
+/// of a title list, if there is a host GPU. Uses disjoint raw field projection
+/// so concurrent reads of `thin` (e.g. `submitted_as`) never alias `&mut List`.
+#[inline]
+pub(crate) fn with_state_mut(
+    this: This,
+    f: impl FnOnce(&mut crate::host::HostList, &mut crate::draw::State),
+) {
+    let this = thin::for_external(this);
+    if this.is_null() {
+        return;
+    }
+    let ptr = this.cast_mut().cast::<List>();
+    // SAFETY: D3D12 command lists are recorded by one thread at a time and not
+    // submitted while recording; projecting `host` and `state` disjointly
+    // leaves `thin` unaliased.
+    let Some(list) = (unsafe { (*std::ptr::addr_of_mut!((*ptr).host)).as_mut() }) else {
+        return;
+    };
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: `state` is a disjoint `Mutex` field on the same live `List`.
+    let mut guard = unsafe { &*std::ptr::addr_of!((*ptr).state) }
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.mark_used();
+    f(list, &mut guard);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -343,6 +375,18 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
         .map(|h| h.list.as_raw() as usize)
         .collect()
+}
+
+/// Mutable variant of [`host_list`] using disjoint field projection onto
+/// `List::host` (for submit-boundary segment splitting in [`copy_into_block`]).
+fn host_list_mut<'a>(this: This) -> Option<&'a mut crate::host::HostList> {
+    let this = thin::for_external(this);
+    if this.is_null() {
+        return None;
+    }
+    let ptr = this.cast_mut().cast::<List>();
+    // SAFETY: D3D12 command lists are recorded by one thread at a time.
+    unsafe { (*std::ptr::addr_of_mut!((*ptr).host)).as_mut() }
 }
 
 /// The host list behind a title list, if there is a host GPU.
@@ -2084,12 +2128,39 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
+    let (Some(list), Some(copy)) = (host_list_mut(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    let [mips, slices, planes] = copy.shape();
+    if mips
+        .checked_mul(slices)
+        .and_then(|n| n.checked_mul(planes))
+        .is_none_or(|total| subresource >= total)
+    {
+        return false;
+    }
     let texture = &copy.texture;
-    let (bracket, use_state) = if copy.rest().is_none() {
-        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+    if copy.rest().is_none() {
+        let Some(layout) = list.in_list_subresource_layout_covering(&copy, subresource) else {
+            // Cross-list texture: never read `HostTexture::layouts()` at
+            // recording time; defer to a submit-boundary segment resolved under
+            // the submission lock after earlier lists' and segments' entries.
+            #[cfg(feature = "diagnostics")]
+            if crate::texture::title_written(texture) {
+                crate::texture::used(resource);
+            }
+            list.note_named_read(&copy);
+            list.bump_indirect_epoch();
+            list.keep(buffer);
+            list.split_for_deferred_copy(crate::host::DeferredCopyOp::CopyIntoBlock {
+                src: copy,
+                subresource,
+                dst: buffer.clone(),
+                footprint,
+            });
+            return true;
+        };
+        let (bracket, use_state) = match copy_bracket(Some(layout)) {
             CopyBracket::Invalid => return false,
             CopyBracket::Around(l) => (
                 Some(crate::barriers::around(
@@ -2101,25 +2172,54 @@ pub(crate) fn copy_into_block(
                 copy_bracket_use_state(l),
             ),
             CopyBracket::Unbracketed => (None, COPY_SOURCE),
+        };
+        #[cfg(feature = "diagnostics")]
+        if crate::texture::title_written(texture) {
+            crate::texture::used(resource);
         }
-    } else {
-        (None, COPY_SOURCE)
-    };
+        uses(list, resource, use_state);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+        list.bump_indirect_epoch();
+        // Flush any pending enhanced barriers strictly ahead of `to_barrier` / `CopyBefore`.
+        list.mark_gpu_work();
+        if let Some([to_barrier, _]) = bracket {
+            crate::barriers::record_textures7(&list.list7, &[to_barrier]);
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
+        // SAFETY: an open list; a live texture and our buffer, which the list
+        // keeps until it is reset; the footprint lies in the buffer.
+        unsafe {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        if let Some([_, from_barrier]) = bracket {
+            crate::barriers::record_textures7(&list.list7, &[from_barrier]);
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
+        list.keep(buffer);
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
-    uses(list, resource, use_state);
+    uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     list.bump_indirect_epoch();
-    // Flush any pending enhanced barriers strictly ahead of `to_barrier` / `CopyBefore`.
     list.mark_gpu_work();
-    if let Some([to_barrier, _]) = bracket {
-        crate::barriers::record_textures7(&list.list7, &[to_barrier]);
-    } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -2134,11 +2234,6 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-    }
-    if let Some([_, from_barrier]) = bracket {
-        crate::barriers::record_textures7(&list.list7, &[from_barrier]);
-    } else if copy.rest().is_none() {
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -2582,7 +2677,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_mut};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2800,19 +2895,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_mut(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_mut(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_mut(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2823,7 +2918,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_mut(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2842,7 +2937,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_mut(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2854,7 +2949,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_mut(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2899,7 +2994,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_state_mut(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);

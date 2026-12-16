@@ -505,8 +505,11 @@ pub(crate) struct Guides {
     pub view: Option<View>,
     /// Enhanced Barrier restores for title-owned textures kept in `LAYOUT_SHADER_RESOURCE`
     /// through `EvaluateFeature` (`color`, `specular_mv`, and direct `!map.converts()` guides).
-    /// Must be flushed via [`Guides::restore_inputs`] on EVERY exit path after `take_frame`.
+    /// Must be flushed on EVERY exit path after `take_frame`.
     pub post_eval_restore: Vec<Texture>,
+    /// Submit-boundary restore slots paired with `DeferredCopyOp::SrvGuardEnter`
+    /// for cross-list title-owned textures; flushed as `SrvGuardExit` after evaluation.
+    pub post_eval_deferred: Vec<crate::host::DeferredSrvRestore>,
     _held: Vec<crate::resource::Held>,
 }
 
@@ -526,7 +529,7 @@ fn fallback(why: &str) -> Option<Guides> {
 }
 
 fn prepared_texture(
-    list: &HostList,
+    list: &mut HostList,
     resource: usize,
     name: &str,
     held: &mut Vec<crate::resource::Held>,
@@ -551,10 +554,10 @@ fn prepared_texture(
 }
 
 pub(crate) fn take_frame(
-    list: &HostList,
+    list: &mut HostList,
     render: [u32; 2],
     flags: u32,
-    color: Option<(&ID3D12Resource, Option<&HostTexture>, Option<u32>)>,
+    color: Option<(&ID3D12Resource, Option<&Arc<HostTexture>>, Option<u32>)>,
     want_reactive: bool,
 ) -> Option<Guides> {
     if !ready() {
@@ -594,7 +597,7 @@ pub(crate) fn take_frame(
             hit_tex = Some((tex, host_tex));
         }
     }
-    let mut slot_tex = |slot: usize, name: &str| -> Result<(ID3D12Resource, Option<Arc<HostTexture>>), String> {
+    let mut slot_tex = |list: &mut HostList, slot: usize, name: &str| -> Result<(ID3D12Resource, Option<Arc<HostTexture>>), String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
@@ -618,45 +621,45 @@ pub(crate) fn take_frame(
 
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource, Option<Arc<HostTexture>>)> = Vec::new();
-        let mut get_slot = |slot: usize, name: &str| -> Result<(ID3D12Resource, Option<Arc<HostTexture>>), String> {
+        let mut get_slot = |list: &mut HostList, slot: usize, name: &str| -> Result<(ID3D12Resource, Option<Arc<HostTexture>>), String> {
             if let Some((_, t, h)) = cache.iter().find(|(s, _, _)| *s == slot) {
                 return Ok((t.clone(), h.clone()));
             }
-            let (t, h) = slot_tex(slot, name)?;
+            let (t, h) = slot_tex(list, slot, name)?;
             cache.push((slot, t.clone(), h.clone()));
             Ok((t, h))
         };
-        let (albedo_in, albedo_host) = match get_slot(map.albedo, "albedo") {
+        let (albedo_in, albedo_host) = match get_slot(list, map.albedo, "albedo") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let (normals_in, normals_host) = match get_slot(map.normals, "normals") {
+        let (normals_in, normals_host) = match get_slot(list, map.normals, "normals") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let (rough_in, rough_host) = match get_slot(map.roughness_slot(), "roughness") {
+        let (rough_in, rough_host) = match get_slot(list, map.roughness_slot(), "roughness") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
-        let (specular_in, specular_host) = match get_slot(map.specular, "specular") {
+        let (specular_in, specular_host) = match get_slot(list, map.specular, "specular") {
             Ok(t) => t,
             Err(why) => return fallback(&why),
         };
         let inputs = [
-            convert::Input { texture: &albedo_in, host: albedo_host.as_deref(), view_format: map.pass[map.albedo] },
-            convert::Input { texture: &normals_in, host: normals_host.as_deref(), view_format: map.pass[map.normals] },
-            convert::Input { texture: &rough_in, host: rough_host.as_deref(), view_format: map.pass[map.roughness_slot()] },
-            convert::Input { texture: &specular_in, host: specular_host.as_deref(), view_format: map.pass[map.specular] },
+            convert::Input { texture: &albedo_in, host: albedo_host.as_ref(), view_format: map.pass[map.albedo] },
+            convert::Input { texture: &normals_in, host: normals_host.as_ref(), view_format: map.pass[map.normals] },
+            convert::Input { texture: &rough_in, host: rough_host.as_ref(), view_format: map.pass[map.roughness_slot()] },
+            convert::Input { texture: &specular_in, host: specular_host.as_ref(), view_format: map.pass[map.specular] },
         ];
         if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
             return fallback(&format!("normals: {why}"));
         }
         let specular_mv_pair = map
             .specular_motion
-            .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
+            .and_then(|slot| slot_tex(list, slot, "specular motion vectors").ok())
             .filter(|(t, _)| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let hit_arg = hit_tex.as_ref().map(|(t, h)| (t, h.as_deref()));
-        let (made, mut post_eval_restore) = match convert::record(
+        let hit_arg = hit_tex.as_ref().map(|(t, h)| (t, h.as_ref()));
+        let (made, mut post_eval_restore, mut post_eval_deferred, deferred_post_eval_hosts) = match convert::record(
             list,
             render,
             convert::Kinds::of(map),
@@ -671,20 +674,41 @@ pub(crate) fn take_frame(
         // Guard `specular_mv` (and `color` if skipped for reactive SRV) before
         // `EvaluateFeature`, deferring their restore until after evaluation.
         let mut extra_before = Vec::new();
-        if let Some((tex, Some(host_tex))) = &specular_mv_pair
-            && !post_eval_restore.iter().any(|b| b.resource == tex.as_raw())
-            && let Some([to_srv, back]) = convert::guard_title_input(list, tex, host_tex)
-        {
-            extra_before.push(to_srv);
-            post_eval_restore.push(back);
+        let mut extra_deferred = Vec::new();
+        let mut guard_extra = |tex: &ID3D12Resource, host_tex: &Arc<HostTexture>| {
+            if post_eval_restore.iter().any(|b| b.resource == tex.as_raw())
+                || deferred_post_eval_hosts.iter().any(|h| Arc::ptr_eq(h, host_tex))
+                || extra_deferred.iter().any(|(h, _): &(Arc<HostTexture>, [u32; 6])| Arc::ptr_eq(h, host_tex))
+            {
+                return;
+            }
+            match convert::guard_title_input(list, tex, host_tex) {
+                convert::TitleGuard::None => {}
+                convert::TitleGuard::Inline([to_srv, back]) => {
+                    extra_before.push(to_srv);
+                    post_eval_restore.push(back);
+                }
+                convert::TitleGuard::Deferred(sub) => {
+                    list.note_named_read(host_tex);
+                    extra_deferred.push((Arc::clone(host_tex), sub));
+                }
+            }
+        };
+        if let Some((tex, Some(host_tex))) = &specular_mv_pair {
+            guard_extra(tex, host_tex);
         }
         if color_for_reactive.is_none()
             && let Some((tex, Some(host_tex), _)) = color
-            && !post_eval_restore.iter().any(|b| b.resource == tex.as_raw())
-            && let Some([to_srv, back]) = convert::guard_title_input(list, tex, host_tex)
         {
-            extra_before.push(to_srv);
-            post_eval_restore.push(back);
+            guard_extra(tex, host_tex);
+        }
+        if !extra_deferred.is_empty() {
+            let restore = crate::host::new_deferred_srv_restore();
+            list.split_for_deferred_copy(crate::host::DeferredCopyOp::SrvGuardEnter {
+                inputs: extra_deferred,
+                restore: Arc::clone(&restore),
+            });
+            post_eval_deferred.push(restore);
         }
         if !extra_before.is_empty() {
             list.mark_gpu_work();
@@ -704,29 +728,30 @@ pub(crate) fn take_frame(
             converted: true,
             view,
             post_eval_restore,
+            post_eval_deferred,
             _held: held,
         });
     }
-    let (albedo, albedo_host) = match slot_tex(map.albedo, "albedo") {
+    let (albedo, albedo_host) = match slot_tex(list, map.albedo, "albedo") {
         Ok(t) => t,
         Err(why) => return fallback(&why),
     };
-    let (specular, specular_host) = match slot_tex(map.specular, "specular") {
+    let (specular, specular_host) = match slot_tex(list, map.specular, "specular") {
         Ok(t) => t,
         Err(why) => return fallback(&why),
     };
-    let (normals, normals_host) = match slot_tex(map.normals, "normals") {
+    let (normals, normals_host) = match slot_tex(list, map.normals, "normals") {
         Ok(t) => t,
         Err(why) => return fallback(&why),
     };
     let roughness_pair = match map.roughness {
         Roughness::Packed => None,
-        Roughness::Slot(s) | Roughness::Gloss(s) => match slot_tex(s, "roughness") {
+        Roughness::Slot(s) | Roughness::Gloss(s) => match slot_tex(list, s, "roughness") {
             Ok(t) => Some(t),
             Err(why) => return fallback(&why),
         },
     };
-    let specular_mv_pair = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
+    let specular_mv_pair = map.specular_motion.and_then(|s| slot_tex(list, s, "specular motion vectors").ok());
     let hit_pair = hit_tex.filter(|(t, _)| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
@@ -735,36 +760,53 @@ pub(crate) fn take_frame(
 
     // Direct (unconverted) title guides: guard any written Enhanced Barrier
     // layouts into `LAYOUT_SHADER_RESOURCE` for `EvaluateFeature` and restore
-    // them strictly after evaluation via `post_eval_restore`.
+    // them strictly after evaluation via `post_eval_restore` / `post_eval_deferred`.
     let mut direct_before = Vec::new();
     let mut post_eval_restore = Vec::new();
+    let mut direct_deferred = Vec::new();
     let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(7);
-    let mut guard_direct = |tex: &ID3D12Resource, host: Option<&HostTexture>| {
+    let mut guard_direct = |tex: &ID3D12Resource, host: Option<&Arc<HostTexture>>| {
         let Some(host_tex) = host else { return };
         let raw = tex.as_raw();
         if seen.contains(&raw) {
             return;
         }
         seen.push(raw);
-        if let Some([to_srv, back]) = convert::guard_title_input(list, tex, host_tex) {
-            direct_before.push(to_srv);
-            post_eval_restore.push(back);
+        match convert::guard_title_input(list, tex, host_tex) {
+            convert::TitleGuard::None => {}
+            convert::TitleGuard::Inline([to_srv, back]) => {
+                direct_before.push(to_srv);
+                post_eval_restore.push(back);
+            }
+            convert::TitleGuard::Deferred(sub) => {
+                list.note_named_read(host_tex);
+                direct_deferred.push((Arc::clone(host_tex), sub));
+            }
         }
     };
     if let Some((tex, host, _)) = color {
         guard_direct(tex, host);
     }
-    guard_direct(&albedo, albedo_host.as_deref());
-    guard_direct(&specular, specular_host.as_deref());
-    guard_direct(&normals, normals_host.as_deref());
+    guard_direct(&albedo, albedo_host.as_ref());
+    guard_direct(&specular, specular_host.as_ref());
+    guard_direct(&normals, normals_host.as_ref());
     if let Some((tex, host)) = &roughness_pair {
-        guard_direct(tex, host.as_deref());
+        guard_direct(tex, host.as_ref());
     }
     if let Some((tex, host)) = &hit_pair {
-        guard_direct(tex, host.as_deref());
+        guard_direct(tex, host.as_ref());
     }
     if let Some((tex, host)) = &specular_mv_pair {
-        guard_direct(tex, host.as_deref());
+        guard_direct(tex, host.as_ref());
+    }
+    let mut post_eval_deferred = Vec::new();
+    if !direct_deferred.is_empty() {
+        let restore = crate::host::new_deferred_srv_restore();
+        list.split_for_deferred_copy(crate::host::DeferredCopyOp::SrvGuardEnter {
+            inputs: direct_deferred,
+            restore: Arc::clone(&restore),
+        });
+        post_eval_deferred.push(restore);
     }
     if !direct_before.is_empty() {
         list.mark_gpu_work();
@@ -783,6 +825,7 @@ pub(crate) fn take_frame(
         converted: false,
         view,
         post_eval_restore,
+        post_eval_deferred,
         _held: held,
     })
 }

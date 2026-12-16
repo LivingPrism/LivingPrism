@@ -546,6 +546,13 @@ type SmallList = (
 );
 static SMALL_LISTS: [Mutex<Vec<SmallList>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
+/// Recycled closed native command lists reclaimed from finished `HostList`
+/// segments (`HostList::split_for_deferred_copy`), capped per queue kind so
+/// submit-boundary splicing allocates zero command lists in steady state.
+static SEGMENT_LISTS: [Mutex<Vec<ID3D12GraphicsCommandList>>; 2] =
+    [const { Mutex::new(Vec::new()) }; 2];
+const SEGMENT_LISTS_MAX: usize = 64;
+
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
 /// it went ahead of and the lease of the allocator it was recorded from:
 /// given back, and the list used again, once that submission has finished
@@ -3007,20 +3014,24 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
-    HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
-            note_native_16bit(&host.device);
-            Some(host)
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let h = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => {
+                require_shader_caps(&host.device);
+                require_ray_queries(&host.device);
+                note_native_16bit(&host.device);
+                Some(host)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if h.is_some() {
+        spawn_plane_pso_prebuild();
+    }
+    h
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -3102,6 +3113,7 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
 fn note_native_16bit(device: &ID3D12Device) {
     let supported = native_16bit_supported(device);
     let _ = NATIVE_16BIT.set(supported);
+    larp_shader::emit::set_host_native_16bit(supported == Some(true));
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }
@@ -3905,6 +3917,10 @@ fn create() -> windows::core::Result<Host> {
                 "host float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        // Propagate D3D12_OPTIONS4.Native16BitShaderOpsSupported to `larp-shader`
+        // BEFORE logging translation settings or touching any shader cache key so
+        // SM 6.2 native `half` ALU (`LARP_F16_MATH`) sees the real device capability.
+        larp_shader::emit::set_host_native_16bit(native_16bit_supported(&device) == Some(true));
         tracing::info!(
             shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
             amd_wave32 = larp_shader::emit::amd_wave32_cache_tag(),
@@ -3912,6 +3928,8 @@ fn create() -> windows::core::Result<Host> {
             coherent_written_too = larp_shader::emit::coherent_written_too_enabled(),
             selective_fast_fp = larp_shader::emit::selective_fast_fp_cache_tag(),
             f16_native = larp_shader::emit::f16_native().name(),
+            f16_math = larp_shader::emit::f16_math_enabled(),
+            uniform_loads = larp_shader::emit::uniform_loads_enabled(),
             mesh_exact = larp_shader::emit::mesh_exact_setting().0.name(),
             "shader translation settings"
         );
@@ -4474,6 +4492,119 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Shared restore barriers populated by [`DeferredCopyOp::SrvGuardEnter`] and
+/// consumed by its paired [`DeferredCopyOp::SrvGuardExit`] in `Host::submit`,
+/// guaranteeing exact symmetric `[to_srv, back]` Enhanced Barrier pairing.
+#[derive(Default)]
+pub(crate) struct DeferredSrvRestoreInner {
+    barriers: Vec<crate::barriers::Texture>,
+    _held: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+// SAFETY: Every `Texture::resource` pointer in `barriers` borrows an
+// `ID3D12Resource` owned by `_held` (`Arc<HostTexture>`), and `barriers` is
+// written and read sequentially on the `Host::submit` thread under the
+// submission lock.
+unsafe impl Send for DeferredSrvRestoreInner {}
+// SAFETY: Protected by `Mutex` in [`DeferredSrvRestore`].
+unsafe impl Sync for DeferredSrvRestoreInner {}
+
+pub(crate) type DeferredSrvRestore = std::sync::Arc<Mutex<DeferredSrvRestoreInner>>;
+
+/// Creates an empty shared restore slot for paired `SrvGuardEnter` / `SrvGuardExit` ops.
+pub(crate) fn new_deferred_srv_restore() -> DeferredSrvRestore {
+    std::sync::Arc::new(Mutex::new(DeferredSrvRestoreInner::default()))
+}
+
+/// Copy strategy for [`DeferredCopyOp::AliasCopy`] (`crate::texture::alias`).
+pub(crate) enum DeferredAliasPlan {
+    /// Direct GPU-to-GPU `CopyResource(dst, src)`.
+    Direct,
+    /// Staged copy through `buffer` for cross-family format casts.
+    Through {
+        buffer: ID3D12Resource,
+        parts: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    },
+}
+
+/// A submit-boundary operation spliced between command-list segments in
+/// `Host::submit` AFTER all earlier command lists' and earlier segments'
+/// barrier entries have been applied to `HostTexture::layouts()` under the
+/// submission lock (`LARP_KEEP_SRV_LAYOUT=1`, race-free under
+/// `LARP_DEFER_LISTS=1`).
+pub(crate) enum DeferredCopyOp {
+    /// `dlssfg::dispatched`: bracket depth & motion vectors from authoritative
+    /// `HostTexture::layouts()` to `COPY_SOURCE`, copy into FG ring textures,
+    /// and restore.
+    DlssFgInputs {
+        depth: std::sync::Arc<crate::resource::HostTexture>,
+        vectors: std::sync::Arc<crate::resource::HostTexture>,
+        dst_depth: ID3D12Resource,
+        dst_vectors: ID3D12Resource,
+        dst_rest: D3D12_RESOURCE_STATES,
+    },
+    /// `hudless::before_target_draw`: bracket presented target from its
+    /// authoritative layout to `COPY_SOURCE`, copy into `dst`, and restore.
+    HudlessCopy {
+        src: std::sync::Arc<crate::resource::HostTexture>,
+        dst: std::sync::Arc<ID3D12Resource>,
+        dst_rest: D3D12_RESOURCE_STATES,
+    },
+    /// `list::copy_into_block`: bracket `subresource` of `src` from its
+    /// authoritative layout to `COPY_SOURCE` (or global copy sync if already
+    /// copy-source-compatible), `CopyTextureRegion` into `dst`, and restore.
+    CopyIntoBlock {
+        src: std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        dst: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    },
+    /// `texture::alias`: bracket `src` from its authoritative layouts to
+    /// `COPY_SOURCE`, copy into `dst` (direct or staged), and restore `src`.
+    AliasCopy {
+        src: std::sync::Arc<crate::resource::HostTexture>,
+        dst: ID3D12Resource,
+        plan: DeferredAliasPlan,
+    },
+    /// `rr::convert` / `rr::take_frame` enter: transition any title input in a
+    /// written Enhanced Barrier layout to `LAYOUT_SHADER_RESOURCE` and store
+    /// exact reverse barriers in `restore`. Emits no patch list when all inputs
+    /// are already shader-readable.
+    SrvGuardEnter {
+        inputs: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6])>,
+        restore: DeferredSrvRestore,
+    },
+    /// `rr::convert` / `rr::take_frame` exit: emit the exact reverse barriers
+    /// recorded by the paired [`Self::SrvGuardEnter`] (no-op when empty).
+    SrvGuardExit {
+        restore: DeferredSrvRestore,
+    },
+}
+
+/// One closed command-list segment plus the submit-boundary [`DeferredCopyOp`]s
+/// that execute immediately after it (and after `entries[..entries_end]` are
+/// applied to `HostTexture::stated`).
+struct RecordedSegment {
+    list: Option<ID3D12GraphicsCommandList>,
+    lease: Option<crate::allocators::Lease>,
+    entries_end: usize,
+    ops: Vec<DeferredCopyOp>,
+}
+
+/// Outcome of recording a segment's [`DeferredCopyOp`]s at `Host::submit` time.
+enum DeferredPatch {
+    /// No GPU work needed (e.g. `SrvGuardEnter`/`SrvGuardExit` where every
+    /// input was already shader-readable): zero patch list emitted.
+    None,
+    /// Patch list matches the submission's own queue (`DIRECT` or `COMPUTE`)
+    /// and splices directly into `ExecuteCommandLists`.
+    SameQueue(ID3D12CommandList),
+    /// Rare fallback: a `COMPUTE` submission needs graphics-only layout
+    /// transitions mid-stream; executes on `queues[GRAPHICS]` fenced around
+    /// the split point.
+    DirectBridge(ID3D12CommandList),
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -4484,6 +4615,14 @@ pub(crate) struct HostList {
     /// True when this list (along with its allocator, prelude, and behind list)
     /// is typed `D3D12_COMMAND_LIST_TYPE_COMPUTE` (`LARP_TRUE_ASYNC_COMPUTE`).
     compute: bool,
+    /// Closed earlier segments and submit-boundary [`DeferredCopyOp`]s spliced
+    /// in recording order by `Host::submit` (`LARP_KEEP_SRV_LAYOUT=1`).
+    segments: Mutex<Vec<RecordedSegment>>,
+    /// Lock-free fast-path indicator for `segments` (false on unsplit lists).
+    has_segments: std::sync::atomic::AtomicBool,
+    /// Incremented whenever [`HostList::split_for_deferred_copy`] closes the
+    /// active native command list and opens a fresh continuation segment.
+    segment_gen: std::sync::atomic::AtomicU64,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -4562,6 +4701,11 @@ pub(crate) struct HostList {
             std::sync::Arc<crate::resource::HostTexture>,
         )>,
     >,
+    /// Callbacks invoked with `this_submission` when this list is submitted in
+    /// `Host::submit` (e.g. stamping RT `PostBuild` submission/frame readiness).
+    on_submit: Mutex<Vec<Box<dyn Fn(u64) + Send + Sync>>>,
+    /// Lock-free fast-path indicator for `on_submit` (false on ~99.9% of lists).
+    has_on_submit: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -4813,15 +4957,52 @@ impl Drop for PlaneSlotsLease {
     }
 }
 
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// The four known `(steps, format)` depth-plane PSO combinations prebuilt off-thread
+/// on `larp-plane-pso` (`Swizz@bb33cffb`): `DXGI_FORMAT_D32_FLOAT_S8X24_UINT` (20)
+/// and `DXGI_FORMAT_D24_UNORM_S8_UINT` (45) for both float and 16-bit-step twins.
+const PLANE_KNOWN: [(bool, i32); 4] = [(false, 20), (true, 20), (false, 45), (true, 45)];
+
+#[inline]
+fn plane_fast_slot(steps: bool, format: i32) -> Option<usize> {
+    match (steps, format) {
+        (false, 20) => Some(0),
+        (true, 20) => Some(1),
+        (false, 45) => Some(2),
+        (true, 45) => Some(3),
+        _ => None,
+    }
+}
+
+/// Spawns a one-shot background thread right after `Host` device creation to
+/// prebuild `plane_pass()` and the 4 known `(steps, format)` depth-plane PSOs
+/// so the first depth-twin encounter never stalls for 5+ seconds (`Swizz@bb33cffb`).
+fn spawn_plane_pso_prebuild() {
+    static SPAWNED: std::sync::Once = std::sync::Once::new();
+    SPAWNED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("larp-plane-pso".into()).spawn(|| {
+            let Some(pass) = plane_pass() else {
+                return;
+            };
+            for (steps, format) in PLANE_KNOWN {
+                let _ = pass.pipeline(steps, DXGI_FORMAT(format));
+            }
+        }) {
+            tracing::warn!(error = %e, "depth planes: could not spawn larp-plane-pso prebuild thread");
+        }
+    });
+}
+
+/// What the pass draws with: the heap of its views of twins, lock-free slots for
+/// the four known `(steps, format)` depth-plane PSOs, and a fallback cache for
+/// exotic depth formats (`None`: the host refused). `D3DCompile` and
+/// `CreateGraphicsPipelineState` never execute while holding `made`.
 struct PlanePass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
     slots: Mutex<PlaneSlotRing>,
+    fast: [OnceLock<Option<PlanePipeline>>; 4],
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -4856,6 +5037,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 slots: Mutex::new(PlaneSlotRing::new(PLANE_VIEWS)),
+                fast: [const { OnceLock::new() }; 4],
                 made: Mutex::default(),
             })
         }
@@ -4917,13 +5099,31 @@ impl PlanePass {
     }
 
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
-    /// or of floats and the depth format `format`.
+    /// or of floats and the depth format `format`. Never runs `D3DCompile` or
+    /// `CreateGraphicsPipelineState` while holding `self.made`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
-            return pipeline.clone();
+        if let Some(slot) = plane_fast_slot(steps, format.0) {
+            return self.fast[slot]
+                .get_or_init(|| Self::make_logged(steps, format))
+                .clone();
         }
-        let pipeline = match Self::make(steps, format) {
+        {
+            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
+                return pipeline.clone();
+            }
+        }
+        let built = Self::make_logged(steps, format);
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, existing)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
+            return existing.clone();
+        }
+        made.push((steps, format.0, built.clone()));
+        built
+    }
+
+    fn make_logged(steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
@@ -4934,17 +5134,25 @@ impl PlanePass {
                 );
                 None
             }
-        };
-        made.push((steps, format.0, pipeline.clone()));
-        pipeline
+        }
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
+        static VS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        static PS_STEPS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        static PS_FLOATS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
+        let vs = VS
+            .get_or_init(|| compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1")).ok())
+            .as_deref()
+            .ok_or_else(windows::core::Error::empty)?;
+        let ps_slot = if steps { &PS_STEPS } else { &PS_FLOATS };
         let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        let ps = ps_slot
+            .get_or_init(|| compile(source, s!("plane"), s!("ps_5_1")).ok())
+            .as_deref()
+            .ok_or_else(windows::core::Error::empty)?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -5302,8 +5510,11 @@ fn record_twin_copy(
 ) {
     let whole = names_whole(sub);
     let [mips, slices, _] = depth.shape();
-    // A single subresource past the texture's names nothing to copy.
-    if !whole && sub[1] == 0 && sub[0] >= mips.saturating_mul(slices) {
+    // A single subresource past a single-plane depth texture's names nothing to copy.
+    // (For planar D32S8/D24S8 textures with `twin.through.is_some()`, stencil-plane
+    // subresource indices start at `mips * slices` and are validated by
+    // `barriers::planar_twin_planes` before reaching here.)
+    if twin.through.is_none() && !whole && sub[1] == 0 && sub[0] >= mips.saturating_mul(slices) {
         static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -8643,26 +8854,26 @@ mod late_signal_tests {
 
     #[test]
     fn late_met_skips_settle_on_look_and_settles_on_settle() {
-        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use super::{Probe, late_met_with, line};
         use crate::queue::Written;
 
-        struct InHandGuard;
+        struct InHandGuard(usize);
         impl Drop for InHandGuard {
             fn drop(&mut self) {
-                line().in_hand.pop();
+                line().in_hand.retain(|&(a, _, _)| a != self.0);
             }
         }
 
-        let slot = AtomicU32::new(0);
+        let slot = AtomicU64::new(0);
         let addr = (&raw const slot) as usize;
-        // 3 == D3D12_COMPARISON_FUNC_EQUAL
+        // 3 == D3D12_COMPARISON_FUNC_EQUAL (mask=None => 8-byte wait)
         let wait = crate::list::ValueWait::for_test(addr as u64, 3, 1, None);
         {
             let mut l = line();
-            l.in_hand.push((addr, Written::GpuTimestamp, 4));
+            l.in_hand.push((addr, Written::GpuTimestamp, 8));
         }
-        let _guard = InHandGuard;
+        let _guard = InHandGuard(addr);
 
         assert_eq!(
             late_met_with(&wait, Probe::Look, || panic!("Probe::Look must not settle")),
@@ -8862,6 +9073,7 @@ pub(crate) fn drain_for_frame_reset() {
     let settled = finished();
     sweepfree::flush_settled(settled);
     bury_inner(settled, true);
+    crate::heaps::release_empty_spares();
     crate::slotfree::send();
     crate::indirect::arm_draw_clamp_window();
     note_frame_reset_for_diag();
@@ -9877,6 +10089,9 @@ impl Host {
                 list,
                 list7,
                 compute,
+                segments: Mutex::default(),
+                has_segments: std::sync::atomic::AtomicBool::new(false),
+                segment_gen: std::sync::atomic::AtomicU64::new(0),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -9896,6 +10111,8 @@ impl Host {
                 twins_kept: Mutex::default(),
                 has_kept: std::sync::atomic::AtomicBool::new(false),
                 deferred_plane_passes: Mutex::default(),
+                on_submit: Mutex::default(),
+                has_on_submit: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -9997,6 +10214,444 @@ impl Host {
                 tracing::warn!(error = %e, compute, "submissions: a list sent ahead of one did not open");
                 None
             }
+        }
+    }
+
+    /// Opens a fresh native command list (recycling from [`SEGMENT_LISTS`] when
+    /// available) for a continuation segment created by
+    /// [`HostList::split_for_deferred_copy`].
+    fn open_segment_list(
+        &self,
+        compute: bool,
+    ) -> Option<(crate::allocators::Lease, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)> {
+        let kind = if compute {
+            crate::allocators::COMPUTE
+        } else {
+            crate::allocators::DIRECT
+        };
+        let list = SEGMENT_LISTS[usize::from(compute)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .or_else(|| self.closed_list(kind))?;
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok()?;
+        match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
+            Ok(lease) => Some((lease, list, list7)),
+            Err(e) => {
+                tracing::warn!(error = %e, compute, "host lists: failed to open continuation segment list");
+                None
+            }
+        }
+    }
+
+    /// Records a segment boundary's [`DeferredCopyOp`]s at `Host::submit` time
+    /// using the now-authoritative `HostTexture::layouts()` (after all earlier
+    /// lists' and earlier segments' barrier entries have been applied under the
+    /// submission lock).
+    fn record_deferred_copy_ops(
+        &self,
+        number: u64,
+        compute_queue: bool,
+        ops: &[DeferredCopyOp],
+    ) -> DeferredPatch {
+        use crate::barriers::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, Global, LAYOUT_UNDEFINED,
+            SYNC_ALL, SYNC_COPY, Texture,
+        };
+        if ops.is_empty() {
+            return DeferredPatch::None;
+        }
+        enum Resolved<'a> {
+            DlssFg {
+                to: Vec<Texture>,
+                back: Vec<Texture>,
+                depth: &'a ID3D12Resource,
+                vectors: &'a ID3D12Resource,
+                dst_depth: &'a ID3D12Resource,
+                dst_vectors: &'a ID3D12Resource,
+                dst_rest: D3D12_RESOURCE_STATES,
+            },
+            Hudless {
+                bracket: [Texture; 2],
+                src: &'a ID3D12Resource,
+                dst: &'a ID3D12Resource,
+                dst_rest: D3D12_RESOURCE_STATES,
+            },
+            CopyBlock {
+                bracket: Option<[Texture; 2]>,
+                global_sync: bool,
+                src: &'a ID3D12Resource,
+                subresource: u32,
+                dst: &'a ID3D12Resource,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            },
+            Alias {
+                to: Vec<Texture>,
+                back: Vec<Texture>,
+                src: &'a ID3D12Resource,
+                dst: &'a ID3D12Resource,
+                plan: &'a DeferredAliasPlan,
+            },
+            Barriers(Vec<Texture>),
+        }
+
+        let mut resolved = Vec::with_capacity(ops.len());
+        let mut needs_direct = false;
+        let check_direct = |barriers: &[Texture], needs_direct: &mut bool| {
+            if compute_queue
+                && barriers.iter().any(|b| {
+                    crate::barriers::layout_needs_direct_queue(b.layout[0])
+                        || crate::barriers::layout_needs_direct_queue(b.layout[1])
+                })
+            {
+                *needs_direct = true;
+            }
+        };
+
+        for op in ops {
+            match op {
+                DeferredCopyOp::DlssFgInputs {
+                    depth,
+                    vectors,
+                    dst_depth,
+                    dst_vectors,
+                    dst_rest,
+                } => {
+                    let (mut to, mut back) = if depth.rest().is_none() {
+                        crate::barriers::bracket(depth, ACCESS_COPY_SOURCE)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if vectors.rest().is_none() {
+                        let (vt, vb) = crate::barriers::bracket(vectors, ACCESS_COPY_SOURCE);
+                        to.extend(vt);
+                        back.extend(vb);
+                    }
+                    check_direct(&to, &mut needs_direct);
+                    check_direct(&back, &mut needs_direct);
+                    resolved.push(Resolved::DlssFg {
+                        to,
+                        back,
+                        depth: &depth.texture,
+                        vectors: &vectors.texture,
+                        dst_depth,
+                        dst_vectors,
+                        dst_rest: *dst_rest,
+                    });
+                }
+                DeferredCopyOp::HudlessCopy { src, dst, dst_rest } => {
+                    let Some(layout) = src.layout_of(0) else {
+                        continue;
+                    };
+                    // Always bracket around `CopyResource` (even from `COMMON` /
+                    // `GENERIC_READ`) so prior writes finish before the copy and
+                    // subsequent UI composite draws wait for the copy to finish.
+                    let bracket = crate::barriers::around(
+                        &src.texture,
+                        crate::barriers::WHOLE,
+                        layout,
+                        ACCESS_COPY_SOURCE,
+                    );
+                    check_direct(&bracket, &mut needs_direct);
+                    resolved.push(Resolved::Hudless {
+                        bracket,
+                        src: &src.texture,
+                        dst: dst.as_ref(),
+                        dst_rest: *dst_rest,
+                    });
+                }
+                DeferredCopyOp::CopyIntoBlock {
+                    src,
+                    subresource,
+                    dst,
+                    footprint,
+                } => {
+                    let (bracket, global_sync) = if src.rest().is_none() {
+                        let Some(layout) = src.layout_of(*subresource) else {
+                            continue;
+                        };
+                        if crate::barriers::holds(layout, ACCESS_COPY_SOURCE) {
+                            (None, true)
+                        } else {
+                            let pair = crate::barriers::around(
+                                &src.texture,
+                                [*subresource, 0, 0, 0, 0, 0],
+                                layout,
+                                ACCESS_COPY_SOURCE,
+                            );
+                            check_direct(&pair, &mut needs_direct);
+                            (Some(pair), false)
+                        }
+                    } else {
+                        (None, false)
+                    };
+                    resolved.push(Resolved::CopyBlock {
+                        bracket,
+                        global_sync,
+                        src: &src.texture,
+                        subresource: *subresource,
+                        dst,
+                        footprint: *footprint,
+                    });
+                }
+                DeferredCopyOp::AliasCopy { src, dst, plan } => {
+                    let (to, back) = if src.rest().is_none() {
+                        crate::barriers::bracket(src, ACCESS_COPY_SOURCE)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    check_direct(&to, &mut needs_direct);
+                    check_direct(&back, &mut needs_direct);
+                    resolved.push(Resolved::Alias {
+                        to,
+                        back,
+                        src: &src.texture,
+                        dst,
+                        plan,
+                    });
+                }
+                DeferredCopyOp::SrvGuardEnter { inputs, restore } => {
+                    let mut to_emit = Vec::with_capacity(inputs.len());
+                    let mut back_barriers = Vec::with_capacity(inputs.len());
+                    let mut held = Vec::with_capacity(inputs.len());
+                    for (host_tex, sub) in inputs {
+                        if let Some(layout) = host_tex.layout_of(0)
+                            && layout != LAYOUT_UNDEFINED
+                            && let Some([to_srv, back]) =
+                                crate::barriers::srv_guard_around(&host_tex.texture, layout, *sub)
+                        {
+                            to_emit.push(to_srv);
+                            back_barriers.push(back);
+                            held.push(host_tex.clone());
+                        }
+                    }
+                    {
+                        let mut slot = restore.lock().unwrap_or_else(|e| e.into_inner());
+                        slot.barriers = back_barriers;
+                        slot._held = held;
+                    }
+                    if !to_emit.is_empty() {
+                        check_direct(&to_emit, &mut needs_direct);
+                        resolved.push(Resolved::Barriers(to_emit));
+                    }
+                }
+                DeferredCopyOp::SrvGuardExit { restore } => {
+                    let barriers = restore.lock().unwrap_or_else(|e| e.into_inner()).barriers.clone();
+                    if !barriers.is_empty() {
+                        check_direct(&barriers, &mut needs_direct);
+                        resolved.push(Resolved::Barriers(barriers));
+                    }
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return DeferredPatch::None;
+        }
+        let use_compute = compute_queue && !needs_direct;
+        let Some((lease, list)) = self.small_list_for(use_compute) else {
+            return DeferredPatch::None;
+        };
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
+            keep_small_for(use_compute, number, (lease, list), Vec::new());
+            return DeferredPatch::None;
+        };
+        crate::cardzones::layer(&list, use_compute, "layer: submit-boundary deferred read copy");
+        for item in &resolved {
+            match item {
+                Resolved::DlssFg {
+                    to,
+                    back,
+                    depth,
+                    vectors,
+                    dst_depth,
+                    dst_vectors,
+                    dst_rest,
+                } => {
+                    if !to.is_empty() {
+                        crate::barriers::record_textures7(&list7, to);
+                    }
+                    // SAFETY: open patch list and live textures; title sources
+                    // bracketed to COPY_SOURCE, FG ring destinations transition
+                    // `dst_rest <-> COPY_DEST`.
+                    unsafe {
+                        list.ResourceBarrier(&[
+                            transition(dst_depth, *dst_rest, D3D12_RESOURCE_STATE_COPY_DEST),
+                            transition(dst_vectors, *dst_rest, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        list.CopyResource(*dst_depth, *depth);
+                        list.CopyResource(*dst_vectors, *vectors);
+                        list.ResourceBarrier(&[
+                            transition(dst_depth, D3D12_RESOURCE_STATE_COPY_DEST, *dst_rest),
+                            transition(dst_vectors, D3D12_RESOURCE_STATE_COPY_DEST, *dst_rest),
+                        ]);
+                    }
+                    if !back.is_empty() {
+                        crate::barriers::record_textures7(&list7, back);
+                    }
+                }
+                Resolved::Hudless {
+                    bracket: [to, back],
+                    src,
+                    dst,
+                    dst_rest,
+                } => {
+                    crate::barriers::record_textures7(&list7, std::slice::from_ref(to));
+                    // SAFETY: open patch list and live textures.
+                    unsafe {
+                        list.ResourceBarrier(&[transition(
+                            dst,
+                            *dst_rest,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        list.CopyResource(*dst, *src);
+                        list.ResourceBarrier(&[transition(
+                            dst,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            *dst_rest,
+                        )]);
+                    }
+                    crate::barriers::record_textures7(&list7, std::slice::from_ref(back));
+                }
+                Resolved::CopyBlock {
+                    bracket,
+                    global_sync,
+                    src,
+                    subresource,
+                    dst,
+                    footprint,
+                } => {
+                    if let Some([to, _]) = bracket {
+                        crate::barriers::record_textures7(&list7, std::slice::from_ref(to));
+                    } else if *global_sync {
+                        crate::barriers::record(
+                            &list7,
+                            &[Global {
+                                sync: [SYNC_ALL, SYNC_COPY],
+                                access: [ACCESS_COMMON, ACCESS_COMMON],
+                            }],
+                            &[],
+                        );
+                    }
+                    // SAFETY: open patch list, live source texture and readback buffer.
+                    unsafe {
+                        let to_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(*dst),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: *footprint,
+                            },
+                        };
+                        let from_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(*src),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: *subresource,
+                            },
+                        };
+                        list.CopyTextureRegion(&to_loc, 0, 0, 0, &from_loc, None);
+                    }
+                    if let Some([_, back]) = bracket {
+                        crate::barriers::record_textures7(&list7, std::slice::from_ref(back));
+                    } else if *global_sync {
+                        crate::barriers::record(
+                            &list7,
+                            &[Global {
+                                sync: [SYNC_COPY, SYNC_ALL],
+                                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON],
+                            }],
+                            &[],
+                        );
+                    }
+                }
+                Resolved::Alias {
+                    to,
+                    back,
+                    src,
+                    dst,
+                    plan,
+                } => match plan {
+                    DeferredAliasPlan::Direct => {
+                        if !to.is_empty() {
+                            crate::barriers::record_textures7(&list7, to);
+                        }
+                        // SAFETY: open patch list and live compatible textures.
+                        unsafe { list.CopyResource(*dst, *src) };
+                        if !back.is_empty() {
+                            crate::barriers::record_textures7(&list7, back);
+                        }
+                    }
+                    DeferredAliasPlan::Through { buffer, parts } => {
+                        let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed COM pointer the location never releases.
+                            pResource: unsafe { std::mem::transmute_copy(texture) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: index as u32,
+                            },
+                        };
+                        let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: as above.
+                            pResource: unsafe { std::mem::transmute_copy(buffer) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *row },
+                        };
+                        let (common, read, written) = (
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        );
+                        if !to.is_empty() {
+                            crate::barriers::record_textures7(&list7, to);
+                        }
+                        // SAFETY: open patch list, live textures and staging buffer.
+                        unsafe {
+                            list.ResourceBarrier(&[transition(buffer, common, written)]);
+                            for (index, (of_written, _)) in parts.iter().enumerate() {
+                                list.CopyTextureRegion(
+                                    &rows(of_written),
+                                    0,
+                                    0,
+                                    0,
+                                    &part(src, index),
+                                    None,
+                                );
+                            }
+                        }
+                        if !back.is_empty() {
+                            crate::barriers::record_textures7(&list7, back);
+                        }
+                        // SAFETY: as above.
+                        unsafe {
+                            list.ResourceBarrier(&[transition(buffer, written, read)]);
+                            for (index, (_, of_read)) in parts.iter().enumerate() {
+                                list.CopyTextureRegion(
+                                    &part(dst, index),
+                                    0,
+                                    0,
+                                    0,
+                                    &rows(of_read),
+                                    None,
+                                );
+                            }
+                            list.ResourceBarrier(&[transition(buffer, read, common)]);
+                        }
+                    }
+                },
+                Resolved::Barriers(barriers) => {
+                    crate::barriers::record_textures7(&list7, barriers);
+                }
+            }
+        }
+        crate::cardzones::layer_close(&list);
+        // SAFETY: our open patch list.
+        let closed = unsafe { list.Close() }.is_ok();
+        let out = if closed { list.cast::<ID3D12CommandList>().ok() } else { None };
+        keep_small_for(use_compute, number, (lease, list), Vec::new());
+        match out {
+            None => DeferredPatch::None,
+            Some(cmd) if needs_direct => DeferredPatch::DirectBridge(cmd),
+            Some(cmd) => DeferredPatch::SameQueue(cmd),
         }
     }
 
@@ -10950,10 +11605,43 @@ impl Host {
             // SAFETY: the list is open; live buffers (held with the list until
             // this submission finishes).
             unsafe {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                if owned.iter().any(|send| send.copy.has_grids()) {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                } else {
+                    let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
+                    let mut enhanced: Vec<crate::barriers::Buffer> = Vec::with_capacity(owned.len());
+                    for send in &owned {
+                        let raw = send.copy.buffer.as_raw();
+                        if !seen_uav.contains(&raw) {
+                            seen_uav.push(raw);
+                            enhanced.push(crate::barriers::buffer_whole(
+                                &send.copy.buffer,
+                                [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+                                [
+                                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    crate::barriers::ACCESS_COPY_DEST,
+                                ],
+                            ));
+                        }
+                    }
+                    if !crate::barriers::record_buffers(list, &enhanced) {
+                        let legacy: Vec<D3D12_RESOURCE_BARRIER> = seen_uav
+                            .iter()
+                            .filter_map(|&raw| {
+                                owned
+                                    .iter()
+                                    .find(|s| s.copy.buffer.as_raw() == raw)
+                                    .map(|s| uav_barrier_for(&s.copy.buffer))
+                            })
+                            .collect();
+                        if !legacy.is_empty() {
+                            list.ResourceBarrier(&legacy);
+                        }
+                    }
+                }
                 let copy_waw = crate::barriers::Batch::new(
                     &[crate::barriers::Global {
                         sync: [crate::barriers::SYNC_COPY, crate::barriers::SYNC_COPY],
@@ -11112,7 +11800,43 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                if owned.iter().any(|send| send.copy.has_grids()) {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                } else {
+                    let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
+                    let mut enhanced: Vec<crate::barriers::Buffer> = Vec::with_capacity(owned.len());
+                    for send in &owned {
+                        let raw = send.copy.buffer.as_raw();
+                        if !seen_uav.contains(&raw) {
+                            seen_uav.push(raw);
+                            enhanced.push(crate::barriers::buffer_whole(
+                                &send.copy.buffer,
+                                [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+                                [
+                                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    crate::barriers::ACCESS_COPY_DEST,
+                                ],
+                            ));
+                        }
+                    }
+                    if !crate::barriers::record_buffers(&list, &enhanced) {
+                        let legacy: Vec<D3D12_RESOURCE_BARRIER> = seen_uav
+                            .iter()
+                            .filter_map(|&raw| {
+                                owned
+                                    .iter()
+                                    .find(|s| s.copy.buffer.as_raw() == raw)
+                                    .map(|s| uav_barrier_for(&s.copy.buffer))
+                            })
+                            .collect();
+                        if !legacy.is_empty() {
+                            list.ResourceBarrier(&legacy);
+                        }
+                    }
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     send.spans.for_each(|at, offset, len| {
@@ -12518,15 +13242,57 @@ impl Host {
                     }
                     // What the submission's shaders wrote, first.
                     if need_uav_barrier {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        let any_grids = plan
+                            .ranges
+                            .iter()
+                            .any(|r| r.compared && r.shadow.has_grids());
+                        if any_grids {
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                            }]);
+                        } else {
+                            let before_sync = if compute_queue {
+                                crate::barriers::SYNC_COMPUTE_SHADING
+                            } else {
+                                crate::barriers::SYNC_ALL_SHADING
+                            };
+                            let mut seen_cmp: Vec<*mut std::ffi::c_void> = Vec::with_capacity(plan.ranges.len());
+                            let mut enhanced: Vec<crate::barriers::Buffer> = Vec::with_capacity(plan.ranges.len());
+                            for r in plan.ranges.iter().filter(|r| r.compared) {
+                                let raw = r.shadow.buffer.as_raw();
+                                if !seen_cmp.contains(&raw) {
+                                    seen_cmp.push(raw);
+                                    enhanced.push(crate::barriers::buffer_whole(
+                                        &r.shadow.buffer,
+                                        [before_sync, crate::barriers::SYNC_COMPUTE_SHADING],
+                                        [
+                                            crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                            crate::barriers::ACCESS_SHADER_RESOURCE,
+                                        ],
+                                    ));
+                                }
+                            }
+                            if !crate::barriers::record_buffers(list, &enhanced) {
+                                let legacy: Vec<D3D12_RESOURCE_BARRIER> = seen_cmp
+                                    .iter()
+                                    .filter_map(|&raw| {
+                                        plan.ranges
+                                            .iter()
+                                            .find(|r| r.compared && r.shadow.buffer.as_raw() == raw)
+                                            .map(|r| uav_barrier_for(&r.shadow.buffer))
+                                    })
+                                    .collect();
+                                if !legacy.is_empty() {
+                                    list.ResourceBarrier(&legacy);
+                                }
+                            }
+                        }
                     }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
@@ -12547,15 +13313,20 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        let differs_barrier = crate::barriers::buffer_whole(
+                            &work.differs.0,
+                            [
+                                crate::barriers::SYNC_COMPUTE_SHADING,
+                                crate::barriers::SYNC_COMPUTE_SHADING,
+                            ],
+                            [
+                                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                crate::barriers::ACCESS_UNORDERED_ACCESS,
+                            ],
+                        );
+                        if !crate::barriers::record_buffers(list, std::slice::from_ref(&differs_barrier)) {
+                            list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
+                        }
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -13556,6 +14327,100 @@ impl Host {
             crate::queues::marked(queue);
             Ok(mark)
         })
+    }
+
+    /// Like [`Host::send_groups`], also executing any mid-stream `DIRECT`
+    /// queue bridges (`(at_list_index, end_group_index, direct_cmd)`) required
+    /// when a `COMPUTE` submission splices a graphics-only layout transition
+    /// between segments. Tracking `end_group_index` guarantees a bridge
+    /// belonging to list `i` (pushed before `ends.push`) runs strictly BEFORE
+    /// list `i`'s `write_mark` fence signals even when list `i`'s trailing
+    /// segment is skipped (`skip_trailing`).
+    /// When `direct_bridges` is empty, delegates directly to `send_groups`.
+    fn send_groups_with_bridges(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+        direct_bridges: &[(usize, usize, Option<ID3D12CommandList>)],
+    ) -> windows::core::Result<(Vec<u64>, u64)> {
+        if direct_bridges.is_empty() {
+            return self.send_groups(submitted, queue, lists, ends);
+        }
+        let mut marks = Vec::with_capacity(ends.len());
+        let mut start = 0usize;
+        let mut end_idx = 0usize;
+        let mut bridge_idx = 0usize;
+        while bridge_idx < direct_bridges.len() || end_idx < ends.len() {
+            let next_end = ends.get(end_idx).copied().unwrap_or(usize::MAX);
+            let (next_bridge, next_bridge_end_group) = direct_bridges
+                .get(bridge_idx)
+                .map_or((usize::MAX, usize::MAX), |(at, eg, _)| (*at, *eg));
+            let emit_end_first = end_idx < ends.len()
+                && (bridge_idx >= direct_bridges.len()
+                    || end_idx < next_bridge_end_group
+                    || (end_idx == next_bridge_end_group && next_end < next_bridge));
+            if emit_end_first {
+                let slice = &lists[start..next_end.min(lists.len())];
+                if !slice.is_empty() {
+                    crate::cardzones::sending(self, queue);
+                    self.with_queue(queue, |q| unsafe { crate::residency::execute(q, slice) });
+                }
+                let mark = self.signal(submitted, queue)?;
+                crate::queues::marked(queue);
+                marks.push(mark);
+                start = next_end.min(lists.len());
+                end_idx += 1;
+            } else {
+                let at = next_bridge.min(lists.len());
+                let slice = &lists[start..at];
+                let fence = self.send_lists(submitted, queue, slice)?;
+                self.order(crate::queues::GRAPHICS, fence, crate::queues::WHY_SHARED);
+                let mut direct_batch = Vec::new();
+                while bridge_idx < direct_bridges.len()
+                    && direct_bridges[bridge_idx].0 == next_bridge
+                    && direct_bridges[bridge_idx].1 == next_bridge_end_group
+                {
+                    direct_batch.push(direct_bridges[bridge_idx].2.clone());
+                    bridge_idx += 1;
+                }
+                let g = self.send_lists(submitted, crate::queues::GRAPHICS, &direct_batch)?;
+                self.order(queue, g, crate::queues::WHY_SHARED);
+                start = at;
+            }
+        }
+        let fence = self.send_lists(submitted, queue, &lists[start..])?;
+        Ok((marks, fence))
+    }
+
+    /// Executes `group` (at `base_offset` within the submission's `lists`) on
+    /// `queue`, honoring any mid-stream `DIRECT` queue bridges owned by this
+    /// group (`[base_offset, range_end)` for non-final groups and
+    /// `[base_offset, range_end]` for the final group so adjacent timing
+    /// groups never execute a boundary bridge twice).
+    fn send_lists_with_bridges(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        group: &[Option<ID3D12CommandList>],
+        base_offset: usize,
+        is_last_group: bool,
+        direct_bridges: &[(usize, usize, Option<ID3D12CommandList>)],
+    ) -> windows::core::Result<u64> {
+        let range_end = base_offset + group.len();
+        let relevant: Vec<(usize, usize, Option<ID3D12CommandList>)> = direct_bridges
+            .iter()
+            .filter(|(at, _, _)| {
+                *at >= base_offset && if is_last_group { *at <= range_end } else { *at < range_end }
+            })
+            .map(|(at, eg, cmd)| (*at - base_offset, *eg, cmd.clone()))
+            .collect();
+        if relevant.is_empty() {
+            return self.send_lists(submitted, queue, group);
+        }
+        let (_, fence) = self.send_groups_with_bridges(submitted, queue, group, &[], &relevant)?;
+        Ok(fence)
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
@@ -14583,6 +15448,9 @@ impl Host {
         // `COMPUTE` submission wrote a texture needing graphics-only layout
         // transitions or a depth-plane twin draw pass.
         let mut direct_followups: Vec<Option<ID3D12CommandList>> = Vec::new();
+        // Mid-stream `DIRECT` bridges needed only when a `COMPUTE` submission
+        // splices a `DeferredCopyOp` whose texture is in a graphics-only layout.
+        let mut direct_bridges: Vec<(usize, usize, Option<ID3D12CommandList>)> = Vec::new();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
@@ -14783,10 +15651,68 @@ impl Host {
                 // Folded barrier-only list: its batches are queued in `prelude`
                 // and its deferred close was already finished above.
                 crate::allocators::skipped();
+            } else if list.has_segments() {
+                // Segmented list (`LARP_KEEP_SRV_LAYOUT=1` submit-boundary
+                // splicing): emit each closed segment, apply `entries` up to
+                // that segment's boundary so `HostTexture::layouts()` is 100%
+                // authoritative, splice the resolved patch list, then emit the
+                // trailing active segment (skipping it when empty).
+                let entries = list.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let segments = list.segments.lock().unwrap_or_else(|e| e.into_inner());
+                let mut entries_cursor = 0usize;
+                for seg in segments.iter() {
+                    if let Some(cmd) = &seg.list {
+                        lists.push(cmd.cast().ok());
+                    }
+                    let boundary = seg.entries_end.min(entries.len());
+                    for (copy, sub, layout) in &entries[entries_cursor..boundary] {
+                        copy.stated(*sub, *layout);
+                    }
+                    entries_cursor = boundary;
+                    match self.record_deferred_copy_ops(this_submission, compute_queue, &seg.ops) {
+                        DeferredPatch::None => {}
+                        DeferredPatch::SameQueue(cmd) => lists.push(Some(cmd)),
+                        DeferredPatch::DirectBridge(cmd) => {
+                            direct_bridges.push((lists.len(), ends.len(), Some(cmd)));
+                        }
+                    }
+                }
+                let has_trailing_entries = entries_cursor < entries.len();
+                for (copy, sub, layout) in &entries[entries_cursor..] {
+                    copy.stated(*sub, *layout);
+                }
+                drop(segments);
+                drop(entries);
+                list.fire_on_submit(this_submission);
+                let skip_trailing = list.trailing_segment_empty(has_trailing_entries)
+                    && crate::perf_flags::opt_skip_untouched_lists()
+                    && !crate::pix::capturing()
+                    && !crate::cardzones::on()
+                    && !own
+                    && list.is_title();
+                if skip_trailing {
+                    list.finish_close();
+                } else {
+                    if can_fuse_tail_onto(
+                        fuse_tail,
+                        list.is_deferred_open(),
+                        unique,
+                        repeat.again,
+                        list.ends_at_write(),
+                        list.is_compute() == compute_queue,
+                    ) {
+                        last_open = Some(*list);
+                    } else {
+                        list.finish_close();
+                    }
+                    lists.push(list.list.cast().ok());
+                }
+                crate::hudless::submitted(list.take_hudless());
             } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                list.fire_on_submit(this_submission);
                 if can_fuse_tail_onto(
                     fuse_tail,
                     list.is_deferred_open(),
@@ -15137,6 +16063,12 @@ impl Host {
             }
             let (prefix_lists, sent_mips) =
                 prefix.map_or_else(|| (Vec::new(), Vec::new()), PrefixBatch::finish);
+            let shifted = prefix_lists.len();
+            if shifted > 0 {
+                for (at, _, _) in &mut direct_bridges {
+                    *at += shifted;
+                }
+            }
             prepend_prefix_lists(prefix_lists, &mut lists, &mut ends);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -15153,7 +16085,8 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                let (marks, mut fence) = self.send_groups(&mut submitted, queue, &lists, &ends)?;
+                let (marks, mut fence) =
+                    self.send_groups_with_bridges(&mut submitted, queue, &lists, &ends, &direct_bridges)?;
                 // Rare fallback: graphics-only follow-up lists split off a
                 // `COMPUTE` submission execute on `GRAPHICS` after `fence`,
                 // then `COMPUTE` waits on `GRAPHICS` and re-signals so the
@@ -15232,17 +16165,17 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
+        let groups: Vec<(usize, &[Option<ID3D12CommandList>])> = if timing_on() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                .map(|(&a, &b)| (a, &lists[a..b]))
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![(0, &lists[..])]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [(0usize, &lists[..])];
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -15255,12 +16188,19 @@ impl Host {
         }
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(queue);
-        for (i, group) in groups.iter().enumerate() {
+        for (i, &(base_offset, group)) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let signal = self.send_lists(&mut submitted, queue, group);
+                let signal = self.send_lists_with_bridges(
+                    &mut submitted,
+                    queue,
+                    group,
+                    base_offset,
+                    i + 1 == groups.len(),
+                    &direct_bridges,
+                );
                 let waited = crate::reflex::before_fence(
                     signal,
                     if i + 1 == groups.len() { reflex.take() } else { None },
@@ -16015,6 +16955,23 @@ impl HostList {
         std::mem::take(&mut *self.deferred_plane_passes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Registers a callback to run with `this_submission` when this list is
+    /// submitted in `Host::submit` (used by RT `PostBuild` readiness stamping).
+    pub(crate) fn on_submit(&self, f: impl Fn(u64) + Send + Sync + 'static) {
+        self.on_submit.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+        self.has_on_submit.store(true, Ordering::Release);
+    }
+
+    fn fire_on_submit(&self, submission: u64) {
+        if !self.has_on_submit.load(Ordering::Acquire) {
+            return;
+        }
+        let hooks = self.on_submit.lock().unwrap_or_else(|e| e.into_inner());
+        for f in hooks.iter() {
+            f(submission);
+        }
+    }
+
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
@@ -16054,6 +17011,22 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
+        if self.has_segments.swap(false, Ordering::AcqRel) {
+            let old_segments = std::mem::take(&mut *self.segments.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut pool = SEGMENT_LISTS[usize::from(self.compute)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for seg in old_segments {
+                // Drop the allocator lease before recycling the closed list.
+                drop(seg.lease);
+                if let Some(cmd) = seg.list
+                    && pool.len() < SEGMENT_LISTS_MAX
+                {
+                    pool.push(cmd);
+                }
+            }
+        }
+        self.segment_gen.store(0, Ordering::Relaxed);
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -16068,6 +17041,9 @@ impl HostList {
         self.twins_kept.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_kept.store(false, Ordering::Relaxed);
         self.deferred_plane_passes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_on_submit.swap(false, Ordering::AcqRel) {
+            self.on_submit.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -16187,29 +17163,211 @@ impl HostList {
         named.get(&copy_ptr).is_none_or(|n| n.last != TEXTURE_READ)
     }
 
-    /// Per-subresource host layouts of `copy` at this point in the command
-    /// list, starting from `copy.layouts()` (the texture's known submitted host
-    /// layouts) overlaid with this list's own barrier entries, for bracketing
-    /// an in-list layer copy read while keeping `LAYOUT_SHADER_RESOURCE` intact
-    /// (`LARP_KEEP_SRV_LAYOUT=1`).
+    /// Whether this `HostList` recorded any submit-boundary segments / deferred
+    /// copy operations (`LARP_KEEP_SRV_LAYOUT=1`).
+    #[inline]
+    pub(crate) fn has_segments(&self) -> bool {
+        self.has_segments.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented whenever [`HostList::split_for_deferred_copy`]
+    /// closes the active native command list and opens a fresh continuation
+    /// segment (used by `draw::State::bind` to detect mid-bind segment splits).
+    #[inline]
+    pub(crate) fn segment_gen(&self) -> u64 {
+        self.segment_gen.load(Ordering::Relaxed)
+    }
+
+    /// Whether the final continuation segment after the last recorded split has
+    /// no GPU work, barriers, queries, open PIX events, or trailing entries and
+    /// can safely be omitted from `ExecuteCommandLists`.
+    fn trailing_segment_empty(&self, has_trailing_entries: bool) -> bool {
+        !has_trailing_entries
+            && !self.has_gpu_work.load(Ordering::Relaxed)
+            && !self.has_barrier.load(Ordering::Relaxed)
+            && !self.has_pending_barriers.load(Ordering::Relaxed)
+            && !self.has_away.load(Ordering::Relaxed)
+            && !self.queries.has_work()
+            && self.pix_depth.load(Ordering::Relaxed) == 0
+    }
+
+    /// Registers `copy` as read in `self.named` (keeping it alive and visible
+    /// to cross-queue `Touch::of` ordering) without disturbing `last` use class
+    /// or firing diagnostics layout checks.
+    pub(crate) fn note_named_read(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named
+            .entry(std::sync::Arc::as_ptr(copy) as usize)
+            .or_insert_with(|| Named::of(copy));
+    }
+
+    /// Registers a texture as written by a deferred submit-boundary operation
+    /// (so cross-queue `Touch::of` orders later readers on other queues)
+    /// without marking the active segment dirty ahead of
+    /// [`HostList::split_for_deferred_copy`].
+    pub(crate) fn note_named_write(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = named
+            .entry(std::sync::Arc::as_ptr(copy) as usize)
+            .or_insert_with(|| Named::of(copy));
+        entry.write = true;
+    }
+
+    /// Updates `self.named[copy].last` to `TEXTURE_READ` for a deferred
+    /// submit-boundary `texture::alias` read without marking the active segment
+    /// dirty ahead of [`HostList::split_for_deferred_copy`] or firing premature
+    /// recording-time diagnostics layout checks. Returns `true` when the last
+    /// use class changed (e.g. first use or after a write).
+    pub(crate) fn note_alias_deferred_read(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> bool {
+        let before = {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let n = named
+                .entry(std::sync::Arc::as_ptr(copy) as usize)
+                .or_insert_with(|| Named::of(copy));
+            let before = std::mem::replace(&mut n.last, TEXTURE_READ);
+            if before != TEXTURE_READ {
+                n.seen = 0;
+            }
+            before
+        };
+        if before == TEXTURE_READ {
+            return false;
+        }
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Resolves host layouts of `copy` strictly from this command list's own
+    /// `self.entries` (100% thread-local; NEVER reads `copy.layouts()` at
+    /// recording time, eliminating races under `LARP_DEFER_LISTS=1`).
     ///
-    /// Falling back to `copy.layouts()` ensures `texture::alias` and
-    /// `dlssfg::dispatched` never silently drop copies when a texture was
-    /// transitioned to `LAYOUT_SHADER_RESOURCE` in a previous command list.
-    pub(crate) fn layouts_for_read_copy(
+    /// - `sub == None`: returns `Some(layouts)` ONLY if `self.entries` covers
+    ///   every subresource of `copy.shape()`.
+    /// - `sub == Some(index)`: returns `Some(vec![([index, 0, 0, 0, 0, 0], layout)])`
+    ///   ONLY if at least one entry in `self.entries` covered `index`.
+    pub(crate) fn in_list_layout_covering(
         &self,
         copy: &crate::resource::HostTexture,
+        sub: Option<u32>,
     ) -> Option<Vec<([u32; 6], u32)>> {
-        let initial = copy.layouts();
         let in_list: Vec<([u32; 6], u32)> = {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries
                 .iter()
                 .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
-                .map(|(_, sub, stated)| (*sub, *stated))
+                .map(|(_, entry_sub, stated)| (*entry_sub, *stated))
                 .collect()
         };
-        resolve_layouts_for_read_copy(copy.shape(), &initial, &in_list)
+        if in_list.is_empty() {
+            return None;
+        }
+        match sub {
+            None => resolve_in_list_layouts(copy.shape(), &in_list),
+            Some(index) => resolve_in_list_subresource_layout(copy.shape(), &in_list, index)
+                .map(|layout| vec![([index, 0, 0, 0, 0, 0], layout)]),
+        }
+    }
+
+    /// Resolves the host layout of single `subresource` of `copy` strictly from
+    /// this command list's own `self.entries` (NEVER reads `copy.layouts()`).
+    pub(crate) fn in_list_subresource_layout_covering(
+        &self,
+        copy: &crate::resource::HostTexture,
+        subresource: u32,
+    ) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let in_list = entries
+            .iter()
+            .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+            .map(|(_, sub, stated)| (*sub, *stated));
+        resolve_in_list_subresource_layout_iter(copy.shape(), in_list, subresource)
+    }
+
+    /// Splits this command list at a submit-boundary [`DeferredCopyOp`] so
+    /// `Host::submit` resolves `HostTexture::layouts()` strictly under the
+    /// submission lock after all preceding lists' and segments' `entries` have
+    /// been applied.
+    ///
+    /// Returns `true` when the active native command list was closed and
+    /// replaced with a fresh continuation segment (callers mid-bind must
+    /// re-establish pipeline/root/fixed-function state via `pass_state_left()`),
+    /// or `false` when `op` was queued ahead of an untouched active segment
+    /// (zero extra native command list allocated).
+    pub(crate) fn split_for_deferred_copy(&mut self, op: DeferredCopyOp) -> bool {
+        let entries_len = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let active_empty = {
+            let segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_entries = segments.last().map_or(0, |s| s.entries_end);
+            self.trailing_segment_empty(entries_len > prev_entries)
+        };
+        if active_empty {
+            let mut segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = segments.last_mut()
+                && last.entries_end == entries_len
+            {
+                last.ops.push(op);
+            } else {
+                segments.push(RecordedSegment {
+                    list: None,
+                    lease: None,
+                    entries_end: entries_len,
+                    ops: vec![op],
+                });
+            }
+            self.has_segments.store(true, Ordering::Release);
+            return false;
+        }
+        let Some(h) = host() else { return false };
+        let Some((fresh_lease, fresh_list, fresh_list7)) = h.open_segment_list(self.compute) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "command lists: could not open continuation segment for submit-boundary copy; skipping op (said once)"
+                );
+            });
+            return false;
+        };
+        self.flush_pending_barriers();
+        let open_queries = crate::query::hand_over(self);
+        self.own_back();
+        let open_pix = self.pix_depth.swap(0, Ordering::Relaxed);
+        for _ in 0..open_pix {
+            // SAFETY: open native list; balances open BeginEvent calls before Close.
+            unsafe { self.list.EndEvent() };
+        }
+        // SAFETY: our open native list.
+        if let Err(e) = unsafe { self.list.Close() } {
+            fail(format_args!(
+                "a host command list segment did not close ({e}): a command recorded into it was invalid"
+            ));
+        }
+        self.closed_side(LEASE_LIST);
+        let old_lease = self
+            .leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[LEASE_LIST]
+            .replace(fresh_lease);
+        let old_list = std::mem::replace(&mut self.list, fresh_list);
+        self.list7 = fresh_list7;
+        self.segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RecordedSegment {
+                list: Some(old_list),
+                lease: old_lease,
+                entries_end: entries_len,
+                ops: vec![op],
+            });
+        self.has_segments.store(true, Ordering::Release);
+        self.segment_gen.fetch_add(1, Ordering::Relaxed);
+        self.has_gpu_work.store(false, Ordering::Relaxed);
+        self.has_barrier.store(false, Ordering::Relaxed);
+        self.pass_state.store(true, Ordering::Relaxed);
+        crate::query::take_over(self, open_queries);
+        true
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -16249,65 +17407,6 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
-    }
-
-    /// The host layout `copy` is in at this point of the list's recording:
-    /// the layouts the lists submitted so far left it in
-    /// ([`crate::resource::HostTexture::layouts`]) with this list's own
-    /// barrier entries of it applied in order. Only a texture of one
-    /// subresource (a presented frame's): `None` for any other.
-    pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
-        self.layout_now_ref(copy)
-    }
-
-    /// Borrowed variant of [`HostList::layout_now`] avoiding an `Arc` clone
-    /// (single-subresource textures only).
-    pub(crate) fn layout_now_ref(&self, copy: &crate::resource::HostTexture) -> Option<u32> {
-        if copy.shape() != [1, 1, 1] {
-            return None;
-        }
-        self.subresource_layout_now_ref(copy, 0)
-    }
-
-    /// The host layout of `subresource` of `copy` at this point of the list's
-    /// recording: its submitted layout (`HostTexture::layout_of`) with this
-    /// list's own barrier entries applied in order. Returns `None` if
-    /// `subresource` is outside `copy.shape()`.
-    pub(crate) fn layout_of_now(
-        &self,
-        copy: &std::sync::Arc<crate::resource::HostTexture>,
-        subresource: u32,
-    ) -> Option<u32> {
-        let initial = copy.layout_of(subresource)?;
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        crate::barriers::resolve_subresource_layout(
-            copy.shape(),
-            initial,
-            entries
-                .iter()
-                .filter(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
-                .map(|(_, sub, stated)| (*sub, *stated)),
-            subresource,
-        )
-    }
-
-    /// The host layout of mip `sub` of single-slice, single-plane `copy` at this
-    /// point of the list's recording (submitted layout plus this list's own
-    /// barrier entries covering `sub` applied in order). Returns `None` for
-    /// multi-slice/multi-plane textures or out-of-range `sub`.
-    pub(crate) fn subresource_layout_now_ref(&self, copy: &crate::resource::HostTexture, sub: u32) -> Option<u32> {
-        let [mips, slices, planes] = copy.shape();
-        if slices != 1 || planes != 1 || sub >= mips {
-            return None;
-        }
-        let submitted = copy.layouts();
-        let mut layout = submitted_subresource_layout(&submitted, sub)?;
-        for (held, entry_sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::ptr::eq(std::sync::Arc::as_ptr(held), copy) && subresource_covered(*entry_sub, sub) {
-                layout = *stated;
-            }
-        }
-        Some(layout)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -16375,6 +17474,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.mark_gpu_work();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -16423,18 +17523,24 @@ impl HostList {
         colour: bool,
         direct: bool,
     ) -> bool {
-        if twin.through.is_some() && !crate::barriers::is_whole(sub) {
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    ?sub,
-                    "title barriers: one takes a range of a depth texture with a stencil plane into or out of \
-                     unordered access; the planes' twins are copied whole, and this one is not (said once; counted)"
-                );
-            });
-            return false;
+        if twin.through.is_some() {
+            match crate::barriers::planar_twin_planes(depth.shape(), sub) {
+                Some((_, true)) => {}
+                Some((true, false)) => return false,
+                _ => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            ?sub,
+                            "title barriers: one takes a range of a depth texture with a stencil plane into or out of \
+                             unordered access; the planes' twins are copied whole, and this one is not (said once; counted)"
+                        );
+                    });
+                    return false;
+                }
+            }
         }
         self.holds_twin(twin);
         if !colour {
@@ -16487,8 +17593,15 @@ impl HostList {
         if !asked_colour {
             return;
         }
+        if twin.through.is_some()
+            && matches!(crate::barriers::planar_twin_planes(depth.shape(), sub), Some((true, false)))
+        {
+            // Depth-only (plane 0) barrier on planar D32S8/D24S8: skip stencil twin copy.
+            return;
+        }
+        let kept_sub = if twin.through.is_some() { crate::barriers::WHOLE } else { sub };
         if self.has_kept.load(Ordering::Relaxed) {
-            let bits = twin_subresources(depth, sub);
+            let bits = twin_subresources(depth, kept_sub);
             let mut kept = self.twins_kept.lock().unwrap_or_else(|e| e.into_inner());
             let hit = kept.taken(
                 std::sync::Arc::as_ptr(depth) as usize,
@@ -16528,20 +17641,33 @@ impl HostList {
         if !asked_colour && !want_plane {
             return false;
         }
-        if twin.through.is_some() && !crate::barriers::is_whole(sub) {
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
-            self.twin_written(depth);
+        let (touches_depth, touches_stencil) = if twin.through.is_some() {
+            match crate::barriers::planar_twin_planes(depth.shape(), sub) {
+                Some(planes) => planes,
+                None => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
+                    self.twin_written(depth);
+                    return false;
+                }
+            }
+        } else {
+            (true, true)
+        };
+        let do_colour = asked_colour && touches_stencil;
+        let do_plane = want_plane && touches_depth;
+        if !do_colour && !do_plane {
             return false;
         }
-        if asked_colour {
+        if do_colour {
             if !self.twin_copy(depth, twin, sub, false, direct) {
                 self.twin_written(depth);
                 return false;
             }
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-            let bits = twin_subresources(depth, sub);
+            let kept_sub = if twin.through.is_some() { crate::barriers::WHOLE } else { sub };
+            let bits = twin_subresources(depth, kept_sub);
             if bits.is_some() {
                 let mut kept = self.twins_kept.lock().unwrap_or_else(|e| e.into_inner());
                 kept.given(
@@ -16551,7 +17677,7 @@ impl HostList {
                 );
                 self.has_kept.store(true, Ordering::Relaxed);
                 // Invalidate `draw.rs`'s `targets_noted` cache immediately even if
-                // `twin_out` returns early below (single-plane depth+UAV, `!want_plane`,
+                // `twin_out` returns early below (single-plane depth+UAV, `!do_plane`,
                 // or compute list), so a subsequent draw into `depth` always re-runs
                 // `list::uses` -> `twin_written(depth)` and never hits a stale `TwinsKept`.
                 self.uses_changed.fetch_add(1, Ordering::Relaxed);
@@ -16564,7 +17690,7 @@ impl HostList {
             self.mark_gpu_work();
             self.twin_written(depth);
         }
-        if !want_plane {
+        if !do_plane {
             return false;
         }
         let Some(plane) = &twin.plane else { return false };
@@ -16581,8 +17707,10 @@ impl HostList {
                 .push((depth.clone(), plane.clone()));
             return false;
         }
+        let depth_sub = if touches_stencil { crate::barriers::WHOLE } else { sub };
+        let fuse = fuse_depth_exit && crate::barriers::is_whole(depth_sub);
         crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
+            let [write, back] = crate::barriers::depth_written_sub(depth, depth_sub);
             let plane_enter = crate::barriers::texture_whole(
                 plane,
                 [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_PIXEL_SHADING],
@@ -16599,7 +17727,7 @@ impl HostList {
             if let Some(lease) = record_plane_pass(&self.list, &depth.texture, &plane.texture) {
                 self.hold(Box::new(lease));
             }
-            if fuse_depth_exit {
+            if fuse {
                 crate::barriers::record_textures7(&self.list7, &[plane_exit]);
             } else {
                 crate::barriers::record_textures7(&self.list7, &[plane_exit, back]);
@@ -16607,7 +17735,7 @@ impl HostList {
         });
         self.pass_state.store(true, Ordering::Relaxed);
         self.uses_changed.fetch_add(1, Ordering::Relaxed);
-        fuse_depth_exit
+        fuse
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -16903,6 +18031,7 @@ impl HostList {
     /// so `Host::submit` can fold them into the shared submission prelude.
     fn fold_barriers(&self, enabled: bool, take: bool) -> Option<Vec<crate::barriers::Batch>> {
         if !enabled
+            || self.has_segments()
             || self.has_gpu_work.load(Ordering::Relaxed)
             || !self.has_barrier.load(Ordering::Relaxed)
             || self.queries.has_work()
@@ -16926,6 +18055,9 @@ impl HostList {
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
+        if self.has_segments() {
+            return false;
+        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -16950,7 +18082,8 @@ impl HostList {
     /// its submission while its CPU-side deferred work, writes, signals, and
     /// retirements still run normally.
     fn skippable_after_steps(&self) -> bool {
-        !self.has_gpu_work.load(Ordering::Relaxed)
+        !self.has_segments()
+            && !self.has_gpu_work.load(Ordering::Relaxed)
             && !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -17049,10 +18182,27 @@ impl HostList {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            if shadow.has_grids() {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            } else {
+                let before_sync = if self.compute {
+                    crate::barriers::SYNC_COMPUTE_SHADING
+                } else {
+                    crate::barriers::SYNC_ALL_SHADING
+                };
+                let barrier = crate::barriers::buffer_whole(
+                    &shadow.buffer,
+                    [before_sync, crate::barriers::SYNC_COPY],
+                    [
+                        crate::barriers::ACCESS_UNORDERED_ACCESS,
+                        crate::barriers::ACCESS_COPY_SOURCE,
+                    ],
+                );
+                crate::barriers::record_buffers7(&self.list7, std::slice::from_ref(&barrier));
+            }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -23994,7 +25144,7 @@ pub(crate) fn transition(
 
 /// Targeted per-resource UAV barrier borrowing `resource` without AddRef/Release
 /// (same lifetime contract as [`transition`]).
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -25297,6 +26447,9 @@ pub(crate) mod pix_test_support {
             list,
             list7,
             compute: false,
+            segments: Mutex::default(),
+            has_segments: std::sync::atomic::AtomicBool::new(false),
+            segment_gen: std::sync::atomic::AtomicU64::new(0),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
@@ -25316,6 +26469,8 @@ pub(crate) mod pix_test_support {
             twins_kept: Mutex::default(),
             has_kept: std::sync::atomic::AtomicBool::new(false),
             deferred_plane_passes: Mutex::default(),
+            on_submit: Mutex::default(),
+            has_on_submit: std::sync::atomic::AtomicBool::new(false),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -26151,6 +27306,7 @@ mod tier1_runtime_tests {
 
 /// Looks up the initial layout of single-slice/single-plane mip `sub` in
 /// `HostTexture::layouts()` output.
+#[cfg(test)]
 fn submitted_subresource_layout(submitted: &[([u32; 6], u32)], sub: u32) -> Option<u32> {
     if let Some(&(_, layout)) = submitted.iter().find(|&&(r, _)| r[1] == 0 && r[0] == u32::MAX) {
         return Some(layout);
@@ -26163,6 +27319,7 @@ fn submitted_subresource_layout(submitted: &[([u32; 6], u32)], sub: u32) -> Opti
 
 /// Whether barrier subresource range `range` covers mip `sub` on a single-slice,
 /// single-plane texture.
+#[cfg(test)]
 fn subresource_covered(range: [u32; 6], sub: u32) -> bool {
     if range[1] == 0 {
         range[0] == u32::MAX || range[0] == sub
@@ -26540,13 +27697,50 @@ mod slice3_hardening_tests {
     }
 }
 
-/// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`].
-///
-/// Starts from `initial` (the texture's known host layouts from
-/// `HostTexture::layouts()`, either whole-resource `layouts.all` or
-/// per-subresource `layouts.each`) and overlays transitions recorded in this
-/// command list (`in_list`) in recording order. Returns `None` only if
-/// `shape` is invalid or any subresource remains unknown.
+/// Pure thread-local in-list layout resolver backing
+/// [`HostList::in_list_layout_covering`]. Never reads cross-list submitted
+/// `HostTexture::layouts()`: returns `Some` ONLY when `in_list` alone covers
+/// every subresource of `shape`.
+fn resolve_in_list_layouts(
+    shape: [u32; 3],
+    in_list: &[([u32; 6], u32)],
+) -> Option<Vec<([u32; 6], u32)>> {
+    resolve_layouts_for_read_copy(shape, &[], in_list)
+}
+
+/// Pure single-subresource in-list layout resolver backing
+/// [`HostList::in_list_subresource_layout_covering`]. Returns `None` if
+/// `subresource` is out of bounds or no entry in `in_list` covered it.
+fn resolve_in_list_subresource_layout_iter(
+    shape: [u32; 3],
+    in_list: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total || mips == 0 || slices == 0 || planes == 0 {
+        return None;
+    }
+    let mut layout = None;
+    for (sub, stated) in in_list {
+        if crate::barriers::subresource_in_range(shape, sub, subresource) {
+            layout = Some(stated);
+        }
+    }
+    layout
+}
+
+/// Slice wrapper for [`resolve_in_list_subresource_layout_iter`].
+fn resolve_in_list_subresource_layout(
+    shape: [u32; 3],
+    in_list: &[([u32; 6], u32)],
+    subresource: u32,
+) -> Option<u32> {
+    resolve_in_list_subresource_layout_iter(shape, in_list.iter().copied(), subresource)
+}
+
+/// Pure subresource-layout resolver (shared by [`resolve_in_list_layouts`] and
+/// unit tests).
 fn resolve_layouts_for_read_copy(
     shape: [u32; 3],
     initial: &[([u32; 6], u32)],
@@ -26838,6 +28032,162 @@ mod read_copy_layout_and_mips_wave_tests {
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ]),
         );
+    }
+
+    #[test]
+    fn in_list_layout_covering_never_falls_back_to_cross_list_layouts() {
+        use crate::barriers::{LAYOUT_DEPTH_STENCIL_READ, LAYOUT_RENDER_TARGET};
+
+        // Empty in-list entries -> None (forces submit-boundary deferral).
+        assert_eq!(resolve_in_list_layouts([1, 1, 1], &[]), None);
+        assert_eq!(resolve_in_list_subresource_layout([1, 1, 1], &[], 0), None);
+
+        // Partial mip coverage -> whole returns None, covered mip returns Some, uncovered returns None.
+        let mip0_only = [([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)];
+        assert_eq!(resolve_in_list_layouts([2, 1, 1], &mip0_only), None);
+        assert_eq!(
+            resolve_in_list_subresource_layout([2, 1, 1], &mip0_only, 0),
+            Some(LAYOUT_SHADER_RESOURCE)
+        );
+        assert_eq!(resolve_in_list_subresource_layout([2, 1, 1], &mip0_only, 1), None);
+        // Out-of-bounds subresource -> None even with WHOLE entry.
+        assert_eq!(
+            resolve_in_list_subresource_layout([2, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)], 2),
+            None
+        );
+
+        // Full in-list coverage via WHOLE or all mips -> Some (inline fast path).
+        assert_eq!(
+            resolve_in_list_layouts([2, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+        );
+        assert_eq!(
+            resolve_in_list_layouts(
+                [2, 1, 1],
+                &[
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+                    ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_DEPTH_STENCIL_READ),
+                ],
+            ),
+            Some(vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_DEPTH_STENCIL_READ),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+            ]),
+        );
+
+        // Latest in-list transition wins for single subresource lookup.
+        let transitions = [
+            (WHOLE, LAYOUT_RENDER_TARGET),
+            ([1, 1, 0, 2, 0, 1], LAYOUT_SHADER_RESOURCE),
+        ];
+        assert_eq!(
+            resolve_in_list_subresource_layout([2, 2, 1], &transitions, 0),
+            Some(LAYOUT_RENDER_TARGET)
+        );
+        assert_eq!(
+            resolve_in_list_subresource_layout([2, 2, 1], &transitions, 1),
+            Some(LAYOUT_SHADER_RESOURCE)
+        );
+        assert_eq!(
+            resolve_in_list_subresource_layout([2, 2, 1], &transitions, 3),
+            Some(LAYOUT_SHADER_RESOURCE)
+        );
+    }
+
+    #[test]
+    fn segment_splicing_applies_entries_before_each_patch_and_skips_empty_segments() {
+        use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_RENDER_TARGET};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Segment(usize),
+            ApplyEntries(std::ops::Range<usize>),
+            Patch(usize, u32), // (op_id, authoritative layout seen at splice time)
+            Trailing,
+        }
+
+        // Pure model matching `Host::submit`'s segmented emission order.
+        fn simulate_submit(
+            initial_layout: u32,
+            entries: &[u32],
+            segments: &[(Option<usize>, usize, Vec<usize>)],
+            trailing_empty: bool,
+        ) -> (Vec<Event>, u32) {
+            let mut layout = initial_layout;
+            let mut cursor = 0usize;
+            let mut out = Vec::new();
+            for (seg_id, entries_end, ops) in segments {
+                if let Some(id) = seg_id {
+                    out.push(Event::Segment(*id));
+                }
+                let boundary = (*entries_end).min(entries.len());
+                if cursor < boundary {
+                    out.push(Event::ApplyEntries(cursor..boundary));
+                    for &l in &entries[cursor..boundary] {
+                        layout = l;
+                    }
+                    cursor = boundary;
+                }
+                for &op in ops {
+                    out.push(Event::Patch(op, layout));
+                }
+            }
+            if cursor < entries.len() {
+                out.push(Event::ApplyEntries(cursor..entries.len()));
+                for &l in &entries[cursor..] {
+                    layout = l;
+                }
+            }
+            if !trailing_empty {
+                out.push(Event::Trailing);
+            }
+            (out, layout)
+        }
+
+        // 1. Leading deferred op before any GPU work: no empty leading segment emitted;
+        //    patch sees cross-list initial layout before trailing draws run.
+        let (events, final_l) = simulate_submit(
+            LAYOUT_SHADER_RESOURCE,
+            &[LAYOUT_RENDER_TARGET],
+            &[(None, 0, vec![10, 11])],
+            false,
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Patch(10, LAYOUT_SHADER_RESOURCE),
+                Event::Patch(11, LAYOUT_SHADER_RESOURCE),
+                Event::ApplyEntries(0..1),
+                Event::Trailing,
+            ]
+        );
+        assert_eq!(final_l, LAYOUT_RENDER_TARGET);
+
+        // 2. Multi-segment mid-list transitions + empty trailing segment (e.g. dlssfg at list end):
+        //    each patch observes ONLY the entries recorded up to its segment boundary,
+        //    and the empty trailing continuation segment is omitted!
+        let (events, final_l) = simulate_submit(
+            LAYOUT_COPY_SOURCE,
+            &[LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            &[
+                (Some(0), 1, vec![1]),
+                (Some(1), 2, vec![2]),
+            ],
+            true,
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Segment(0),
+                Event::ApplyEntries(0..1),
+                Event::Patch(1, LAYOUT_RENDER_TARGET),
+                Event::Segment(1),
+                Event::ApplyEntries(1..2),
+                Event::Patch(2, LAYOUT_SHADER_RESOURCE),
+            ]
+        );
+        assert_eq!(final_l, LAYOUT_SHADER_RESOURCE);
     }
 
     #[test]

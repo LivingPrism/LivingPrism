@@ -2114,8 +2114,14 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    let frame = crate::frame::current();
     let capped = max_resident_bytes() != 0;
+    if !capped
+        && let Some(existing) = p.made.get()
+        && p.asked.load(Ordering::Relaxed) != u64::MAX
+    {
+        return existing;
+    }
+    let frame = crate::frame::current();
     if capped {
         p.last_used_frame.fetch_max(frame, Ordering::SeqCst);
         if frame >= QUARANTINE_NEXT_FRAME.load(Ordering::Relaxed) {

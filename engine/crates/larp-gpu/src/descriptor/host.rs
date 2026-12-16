@@ -548,6 +548,9 @@ pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
 fn view_stride(view: &View) -> Option<u32> {
+    if matches!(view, View::Constant(..)) {
+        return Some(larp_shader::emit::SLOT_STRIDE_CBV);
+    }
     let (stride, raw, format) = view_elements(view)?;
     Some(if stride > 0 {
         stride
@@ -902,8 +905,10 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out (`heap_view`,
+        // `loop_report`, `mesh_report`, `null_raw_srv`, `null_raw_uav`,
+        // `null_cbv`).
+        let fixed = larp_shader::emit::FIXED_DYNAMIC_SLOTS;
         let mode = parse_descriptor_stripes_mode(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
@@ -969,6 +974,14 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            // Permanent typed null slots for branchless `select` redirection
+            // of invalid `ResourceHeap` buffer/CBV slot indices (`larp-amd#209`):
+            // +3 null raw buffer SRV, +4 null raw buffer UAV, +5 null CBV.
+            if dynamic_base + larp_shader::emit::FIXED_DYNAMIC_SLOTS <= slots_end {
+                null_buffer_view(h.cpu(dynamic_base + 3));
+                h.null_raw_uav_at(dynamic_base + 4);
+                null_cbv_view(h.cpu(dynamic_base + 5));
+            }
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1497,18 +1510,17 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    /// Resolves the initialized `(start, end)` title address range of the fed
+    /// graphics heap view (`heap_view_slot`), initializing the raw view once on
+    /// first demand.
+    fn heap_view_range(&self) -> Option<(u64, u64)> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
         if end != 0 {
-            return within(start, end);
+            return Some((start, end));
         }
         // (Tried and not made.)
         if start == u64::MAX {
@@ -1532,7 +1544,7 @@ impl HostHeap {
         let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());
         if *tried {
             let (end, start) = (range[1].load(Acquire), range[0].load(Acquire));
-            return if end != 0 { within(start, end) } else { None };
+            return (end != 0).then_some((start, end));
         }
         // The heap fed in the card's memory (`crate::heapfeed`): a raw view
         // of its card buffer, from the heap's title buffer's start. Its
@@ -1551,7 +1563,22 @@ impl HostHeap {
         );
         range[0].store(from, Release);
         range[1].store(from + len, Release);
-        within(from, from + len)
+        Some((from, from + len))
+    }
+
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let (start, end) = self.heap_view_range()?;
+        encode_heap_view_16(start, end, address, size)
+    }
+
+    /// Dword-aligned (4/8/12B sub-16B) variant of [`Self::heap_view`] for
+    /// `BYTES_IN_HEAP` buffer views (`draw::bytes_word_from_record`): encodes
+    /// `units16 | (rem_dwords << 28)` where `rem_dwords = ((off & 12) >> 2)`.
+    /// Keeps [`Self::heap_view`] strictly 16-byte aligned for CBV replacement
+    /// shaders.
+    pub(crate) fn heap_view_dword(&self, address: u64, size: u32) -> Option<u32> {
+        let (start, end) = self.heap_view_range()?;
+        encode_heap_view_dword(start, end, address, size)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -2396,9 +2423,30 @@ impl HostHeap {
     /// and recreated a title buffer at an overlapping title address) always
     /// refreshes `ResourceDescriptorHeap[index]`.
     pub(crate) fn remake_for_draw(&self, index: u32, handle: u64) -> Option<View> {
+        self.remake_for_draw_watched(index, handle).0
+    }
+
+    /// Like [`Self::remake_for_draw`], also returning the already-resolved
+    /// [`WatchedBufferCopy`] whenever `make` ran so callers (`draw::State::heap_buffers`)
+    /// avoid a redundant second `buffer_copy_watched` / `shadow::found` lookup (#2839).
+    pub(crate) fn remake_for_draw_watched(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> (Option<View>, Option<Option<WatchedBufferCopy>>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.make_from(index, handle, By::Draw, true)
+        self.make_from_watched(index, handle, By::Draw, true)
+    }
+
+    /// Like [`Self::mirror`] for `for_draw = true`, also returning the
+    /// already-resolved [`WatchedBufferCopy`] whenever `make` ran (#2839).
+    pub(crate) fn mirror_for_draw_watched(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> (Option<View>, Option<Option<WatchedBufferCopy>>) {
+        self.make_from_watched(index, handle, By::Draw, false)
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2431,6 +2479,16 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        self.make_from_watched(index, handle, by, again).0
+    }
+
+    fn make_from_watched(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+    ) -> (Option<View>, Option<Option<WatchedBufferCopy>>) {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2455,7 +2513,7 @@ impl HostHeap {
                     "host view heap: a title slot past its end, not made"
                 );
             }
-            return None;
+            return (None, None);
         }
         // Lock-free fast path for unchanged already-published draw slots:
         // avoids contending on the stripe mutex when `for_draw && !again`.
@@ -2468,7 +2526,7 @@ impl HostHeap {
                     && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
                     && let Some(view) = view_at(i, generation)
                 {
-                    return Some(view);
+                    return (Some(view), None);
                 }
             }
         }
@@ -2502,7 +2560,7 @@ impl HostHeap {
         // (A record that still names the view, read between the hold and the
         // clearing of its tag, is made as it is.)
         if view.is_none() && self.buffer_slot_held(index) {
-            return None;
+            return (None, None);
         }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
@@ -2512,13 +2570,13 @@ impl HostHeap {
         // the slot.
         let current = if view.is_some() { key } else { 0 };
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
-            return view;
+            return (view, None);
         }
         // Keep freed non-registry texture object slots showing their valid
         // host descriptor and kept resource while waiting in `slotfree` for
         // in-flight GPU submissions to finish.
         if view.is_none() && crate::slotfree::waits(handle) {
-            return None;
+            return (None, None);
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2623,8 +2681,9 @@ impl HostHeap {
                     crate::texevents::not_held(handle);
                 }
             }
-            return None;
+            return (None, None);
         };
+        let mut pre_watched: Option<Option<WatchedBufferCopy>> = None;
         if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
@@ -2654,7 +2713,7 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Some(view);
+                        return (Some(view), None);
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -2767,6 +2826,17 @@ impl HostHeap {
                         event.map(|(kept, _)| (kept, 0))
                     } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                         None
+                    } else if for_draw && view.is_buffer() && !copy_memo() {
+                        // Resolve the buffer's shadow once and reuse it for both
+                        // descriptor creation and `draw::State::heap_buffers` (#2839).
+                        let watched = buffer_copy_watched(&view);
+                        let prefound = watched
+                            .as_ref()
+                            .and_then(|(found, _)| found.as_ref())
+                            .map(|((shadow, _, _), by_range)| (shadow, *by_range));
+                        let made_res = make_with_buffer_copy(&view, self.cpu(index), prefound);
+                        pre_watched = Some(watched);
+                        made_res
                     } else {
                         make(&view, self.cpu(index))
                     };
@@ -2812,7 +2882,7 @@ impl HostHeap {
                 self.made_ready[index as usize].store(published, std::sync::atomic::Ordering::Release);
             }
         }
-        Some(view)
+        (Some(view), pre_watched)
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -3120,16 +3190,49 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
     buffer_copy_watched(view)?.0
 }
 
+/// Pure 16-byte-aligned encoder for [`HostHeap::heap_view`] (CBV-safe).
+#[inline]
+pub(crate) fn encode_heap_view_16(start: u64, end: u64, address: u64, size: u32) -> Option<u32> {
+    let stop = address.checked_add(u64::from(size))?;
+    if address < start || stop > end {
+        return None;
+    }
+    let off = address - start;
+    off.is_multiple_of(16).then(|| (off / 16) as u32)
+}
+
+/// Pure 4-byte-aligned encoder for [`HostHeap::heap_view_dword`] (`BYTES_IN_HEAP`
+/// sub-16B producer): encodes `units16 | (rem_dwords << 28)` where
+/// `rem_dwords = ((off & 12) >> 2)`.
+#[inline]
+pub(crate) fn encode_heap_view_dword(start: u64, end: u64, address: u64, size: u32) -> Option<u32> {
+    let stop = address.checked_add(u64::from(size))?;
+    if address < start || stop > end {
+        return None;
+    }
+    let off = address - start;
+    if !off.is_multiple_of(4) {
+        return None;
+    }
+    let units16 = off >> 4;
+    if units16 >= (1u64 << 28) {
+        return None;
+    }
+    let rem_dwords = ((off & 12) >> 2) as u32;
+    Some((units16 as u32) | (rem_dwords << 28))
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) type WatchedBufferCopy =
+    (Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64));
+
 /// The host copy as [`buffer_copy_by`] gives it, if the view's memory has
 /// one, with the title memory `[start, end)` whose host copies decide the
 /// answer: the range the view reads together with the whole buffer it is
 /// of. While no change of the copies there is told
 /// (`super::stage::changed`), the answer stands. `None` for other views and
 /// empty ranges.
-#[allow(clippy::type_complexity)]
-pub(crate) fn buffer_copy_watched(
-    view: &View,
-) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+pub(crate) fn buffer_copy_watched(view: &View) -> Option<WatchedBufferCopy> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -3900,21 +4003,32 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     })
 }
 
-fn buffer_srv(
+fn buffer_srv_with_copy(
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    prefound: Option<(&crate::shadow::Found, (u64, u64))>,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    let owned: crate::shadow::Found;
+    let shadow: &crate::shadow::Shadow = if let Some((found, by)) = prefound
+        && by == (address, len)
+        && !copy_memo()
+    {
+        found
     } else {
-        crate::shadow::found(address, len)
-    }) else {
-        null_buffer(buffer_null::NO_COPY);
-        return None;
+        let Some(found) = (if copy_memo() {
+            find_in_list(address, len).map(crate::shadow::Found::Shared)
+        } else {
+            crate::shadow::found(address, len)
+        }) else {
+            null_buffer(buffer_null::NO_COPY);
+            return None;
+        };
+        owned = found;
+        &owned
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = buffer_srv_on(shadow, address, len, desc, at)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
@@ -4128,24 +4242,35 @@ fn buffer_srv_on(
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
-/// written by shaders (upload memory).
+/// bytes) on its host copy, as [`buffer_srv_with_copy`]; false if the copy
+/// cannot be written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
-fn buffer_uav(
+fn buffer_uav_with_copy(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    prefound: Option<(&crate::shadow::Found, (u64, u64))>,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    let owned: crate::shadow::Found;
+    let shadow: &crate::shadow::Shadow = if let Some((found, by)) = prefound
+        && by == (address, len)
+        && !copy_memo()
+    {
+        found
     } else {
-        crate::shadow::found(address, len)
-    }) else {
-        null_buffer(w::NO_COPY);
-        return None;
+        let Some(found) = (if copy_memo() {
+            find_in_list(address, len).map(crate::shadow::Found::Shared)
+        } else {
+            crate::shadow::found(address, len)
+        }) else {
+            null_buffer(w::NO_COPY);
+            return None;
+        };
+        owned = found;
+        &owned
     };
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -4535,6 +4660,14 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with_buffer_copy(view, at, None)
+}
+
+fn make_with_buffer_copy(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    prefound: Option<(&crate::shadow::Found, (u64, u64))>,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4608,7 +4741,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer_srv_with_copy(data as u64, len, srv_desc(desc), at, prefound)
             } else {
                 None
             }
@@ -4618,7 +4751,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav_with_copy(data as u64, len, uav_desc(desc), at, prefound)
                     }
                     _ => None,
                 };
@@ -4732,9 +4865,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav_with_copy(address, len, uav_desc(words), at, prefound)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv_with_copy(address, len, srv_desc(words), at, prefound)
             }
         }
     }
@@ -5186,6 +5319,15 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
     desc
 }
 
+/// A constant-buffer view that reads zeros (`BufferLocation = 0, SizeInBytes = 0`).
+fn null_cbv_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+    // SAFETY: a slot of our heap; a zero location makes a null CBV.
+    unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+    crate::shows::wrote(at, None, "null");
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -5496,6 +5638,11 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(
+            view_stride(&View::Constant(0, 256)),
+            Some(larp_shader::emit::SLOT_STRIDE_CBV),
+            "constant view publishes SLOT_STRIDE_CBV in t255"
+        );
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
         assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
         assert_eq!(view_stride(&srv(12)), Some(8));
@@ -6947,5 +7094,37 @@ mod tests {
         assert_eq!(made(kept), kept_made);
         assert_eq!(stride(kept), 4);
         assert!(listed(kept));
+    }
+
+    #[test]
+    fn heap_view_dword_encodes_sub16b_offsets_while_heap_view_stays_16b_aligned() {
+        let start = 0x1_0000_0000u64;
+        let end = start + larp_shader::emit::CONSTANTS_REACH;
+
+        // 16-byte aligned: both encoders agree (rem_dwords == 0).
+        let w0 = encode_heap_view_dword(start, end, start + 0x100, 16).unwrap();
+        assert_eq!(encode_heap_view_16(start, end, start + 0x100, 16), Some(0x10));
+        assert_eq!(w0, 0x10);
+        assert_eq!((w0 & larp_shader::emit::BYTES_IN_HEAP), 0);
+
+        // +4, +8, +12 byte offsets: heap_view rejects (CBV safety), heap_view_dword encodes rem_dwords in bits 29:28.
+        for (rem, rem_dwords) in [(4u64, 1u32), (8, 2), (12, 3)] {
+            let addr = start + 0x240 + rem;
+            assert_eq!(encode_heap_view_16(start, end, addr, 16), None);
+            let encoded = encode_heap_view_dword(start, end, addr, 16).unwrap();
+            assert_eq!(encoded & 0x0fff_ffff, 0x24);
+            assert_eq!((encoded >> 28) & 3, rem_dwords);
+            let decoded_off = u64::from(encoded & 0x0fff_ffff) * 16 + u64::from((encoded >> 28) & 3) * 4;
+            assert_eq!(decoded_off, 0x240 + rem);
+            assert_eq!(encoded & larp_shader::emit::BYTES_IN_HEAP, 0);
+        }
+
+        // Sub-dword (non-4B) alignments and out-of-range addresses are rejected.
+        for bad in [1u64, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15] {
+            assert_eq!(encode_heap_view_dword(start, end, start + bad, 4), None);
+        }
+        assert_eq!(encode_heap_view_dword(start, end, start - 4, 4), None);
+        assert_eq!(encode_heap_view_dword(start, end, end - 4, 8), None);
+        assert_eq!(encode_heap_view_dword(start, end, u64::MAX - 2, 8), None);
     }
 }
