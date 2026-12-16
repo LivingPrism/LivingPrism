@@ -512,6 +512,61 @@ fn read_cpuid_brand() -> Option<String> {
     None
 }
 
+/// Baseline Windows virtual memory commit floor (`26 GiB`) added to adapter VRAM for the
+/// non-blocking pagefile preflight advisory (`26 GiB + adapter_vram`).
+pub const COMMIT_PREFLIGHT_BASE_GIB: u64 = 26;
+/// Baseline Windows virtual memory commit floor in MiB (`26 * 1024 = 26,624 MiB`).
+pub const COMMIT_PREFLIGHT_BASE_MB: u64 = COMMIT_PREFLIGHT_BASE_GIB * 1024;
+
+/// Minimum recommended Windows total commit limit (`ullTotalPageFile`) in MiB:
+/// `26 GiB + adapter_vram_mb`.
+pub fn recommended_commit_limit_mb(adapter_vram_mb: u64) -> u64 {
+    COMMIT_PREFLIGHT_BASE_MB.saturating_add(adapter_vram_mb)
+}
+
+/// Non-blocking virtual memory / pagefile advisory emitted when Windows total commit limit
+/// (`ullTotalPageFile`) is below `26 GiB + adapter_vram`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagefilePreflightAdvisory {
+    pub commit_limit_mb: u64,
+    pub recommended_commit_mb: u64,
+    pub adapter_vram_mb: u64,
+    pub phys_total_mb: u64,
+    pub pagefile_mb: u64,
+}
+
+impl PagefilePreflightAdvisory {
+    /// Full bilingual diagnostic message for `--check` and health summaries.
+    pub fn message(&self, is_ar: bool) -> String {
+        let cur_gb = self.commit_limit_mb as f64 / 1024.0;
+        let need_gb = self.recommended_commit_mb as f64 / 1024.0;
+        if is_ar {
+            format!(
+                "حد الذاكرة الافتراضية في ويندوز ({cur_gb:.1} غيغا) أقل من الموصى به ({need_gb:.1} غيغا = 26 غيغا + VRAM) — أبقِ ملف الصفحة بإدارة النظام تلقائياً لمنع كراش نفاد الذاكرة أثناء اللعب"
+            )
+        } else {
+            format!(
+                "Windows virtual memory commit limit ({cur_gb:.1} GB) is below recommended {need_gb:.1} GB (26 GB + VRAM) — keep Windows paging file system-managed to prevent mid-game OOM crashes"
+            )
+        }
+    }
+
+    /// Compact non-blocking bilingual advisory banner sized for the Play-tab Hero strip.
+    pub fn short_banner(&self, is_ar: bool) -> String {
+        let cur_gb = self.commit_limit_mb as f64 / 1024.0;
+        let need_gb = self.recommended_commit_mb as f64 / 1024.0;
+        if is_ar {
+            format!(
+                "الذاكرة الافتراضية ({cur_gb:.1} غيغا < {need_gb:.1} غيغا) — أبقِ ملف الصفحة بإدارة النظام لمنع كراش OOM"
+            )
+        } else {
+            format!(
+                "Virtual memory low ({cur_gb:.1} / {need_gb:.1} GB) — keep Windows pagefile system-managed to prevent mid-game OOM"
+            )
+        }
+    }
+}
+
 /// Host physical RAM vs Windows commit limit / pagefile snapshot (`GlobalMemoryStatusEx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryCommitInfo {
@@ -538,6 +593,48 @@ impl MemoryCommitInfo {
                 "Low pagefile ({pf_gb:.1} GB / {ram_gb} GB RAM) — shader compilation may fail (STATUS_COMMITMENT_LIMIT)"
             )
         })
+    }
+
+    /// Non-blocking preflight advisory when Windows total commit limit (`ullTotalPageFile`)
+    /// is below `26 GiB + adapter_vram_mb`.
+    pub fn pagefile_preflight_advisory(
+        &self,
+        adapter_vram_mb: u64,
+    ) -> Option<PagefilePreflightAdvisory> {
+        evaluate_pagefile_preflight(self, adapter_vram_mb)
+    }
+
+    /// Unified non-blocking bilingual advisory banner preferring the `26 GiB + VRAM`
+    /// system-managed pagefile advisory and falling back to [`Self::warning_banner`].
+    pub fn advisory_banner(&self, adapter_vram_mb: u64, is_ar: bool) -> Option<String> {
+        if let Some(adv) = self.pagefile_preflight_advisory(adapter_vram_mb) {
+            return Some(adv.short_banner(is_ar));
+        }
+        self.warning_banner(is_ar)
+    }
+}
+
+/// Pure, deterministic non-blocking virtual memory / pagefile preflight check.
+/// Returns `Some(PagefilePreflightAdvisory)` when `mem.commit_limit_mb < 26 GiB + adapter_vram_mb`
+/// (ignoring zero/failed `GlobalMemoryStatusEx` probes to avoid false positives).
+pub fn evaluate_pagefile_preflight(
+    mem: &MemoryCommitInfo,
+    adapter_vram_mb: u64,
+) -> Option<PagefilePreflightAdvisory> {
+    if mem.phys_total_mb == 0 || mem.commit_limit_mb == 0 {
+        return None;
+    }
+    let recommended_commit_mb = recommended_commit_limit_mb(adapter_vram_mb);
+    if mem.commit_limit_mb < recommended_commit_mb {
+        Some(PagefilePreflightAdvisory {
+            commit_limit_mb: mem.commit_limit_mb,
+            recommended_commit_mb,
+            adapter_vram_mb,
+            phys_total_mb: mem.phys_total_mb,
+            pagefile_mb: mem.pagefile_mb,
+        })
+    } else {
+        None
     }
 }
 

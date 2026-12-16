@@ -61,4 +61,6 @@
     0xf8f50ab85e7b10bb, // CS_DrawBatch
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
     0xbad01f53f53248e5, // plane-shot LDS fault (131 dwords)
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha (Aftermath OOB LDS read on uint[385])
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts (Aftermath OOB LDS read on uint[929])
 ]

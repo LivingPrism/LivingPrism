@@ -189,11 +189,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
+        uint max_x = split ? (SPLIT * 65535u) : 65535u;
+        uint3 g;
+        // Unfilled/garbage sentinel counts (e.g. 0xFFFF_FFFF, 0xCDCD_CDCD) run empty
+        // instead of clamping to 65,535 groups over uninitialized buffers.
+        if (given.x > max_x || given.y > 65535u || given.z > 65535u) {
+            g = uint3(0, 0, 0);
+        } else if (split) {
+            g = (given.y <= 1u && given.z <= 1u) ? given : uint3(min(given.x, 65535u), given.y, given.z);
+        } else {
+            g = given;
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
@@ -539,24 +544,25 @@ pub(crate) fn bound(
 }
 
 /// Policy for GPU clamping of non-rect `DRAW`/`INDEXED` indirect executions
-/// (`LARP_CLAMP_INDIRECT_DRAWS=auto|1|0`).
+/// (`LARP_CLAMP_INDIRECT_DRAWS=1|auto|0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawClampMode {
     /// `0`/`off`/`false`/`no`: run raw (unsafe at world entry / newly created buffers).
     Off,
-    /// `auto` (default): clamp ALL `DRAW`/`INDEXED` indirect draws during the
-    /// 180-frame 3D world-entry & frame-reset window, on any newly-created
-    /// shadow buffer (`born_frame` within 16 frames), and unconditionally on
-    /// `VS_DistantWindowEmissivesDeferred` (`81749e9de9a48b7b`). Zero
-    /// steady-state FPS cost while maintaining 100% world-entry TDR immunity.
+    /// `auto`: clamp `DRAW`/`INDEXED` indirect draws during the world-entry &
+    /// frame-reset window, on newly-created shadow buffers, and on known
+    /// sentinel-count shaders (`81749e9de9a48b7b`, `5661fc67ffeefd94`, `b8fc3874094e2b6d`).
     Auto,
-    /// `1`/`on`/`true`/`yes`/`all`: clamp every `DRAW`/`INDEXED` indirect draw.
+    /// `1`/`on`/`true`/`yes`/`all` (default for `DRAW`/`INDEXED`): clamp every
+    /// non-rect `DRAW`/`INDEXED` indirect draw (~15–40/frame, `< 0.2 ms`) so
+    /// unfilled `0xFFFF_FFFF`/`0xCDCD_CDCD` counts (such as `b8fc3874094e2b6d`)
+    /// can never trigger a 2s Windows GPU TDR (`0x887A0006`) on AMD or NVIDIA.
     All,
 }
 
-fn parse_draw_clamp_mode(raw: Option<&str>) -> DrawClampMode {
+fn parse_clamp_mode(raw: Option<&str>, default: DrawClampMode) -> DrawClampMode {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DrawClampMode::Auto;
+        return default;
     };
     if v == "0"
         || v.eq_ignore_ascii_case("off")
@@ -571,48 +577,136 @@ fn parse_draw_clamp_mode(raw: Option<&str>) -> DrawClampMode {
         || v.eq_ignore_ascii_case("all")
     {
         DrawClampMode::All
-    } else {
+    } else if v.eq_ignore_ascii_case("auto") {
         DrawClampMode::Auto
+    } else {
+        default
     }
 }
 
-/// Frames after a real 3D world entry (draws jumping from `< 500` to
-/// `>= 1,500`) or a frame reset during which ALL `DRAW`/`INDEXED` indirect
-/// draws are clamped.
+fn parse_draw_clamp_mode(raw: Option<&str>) -> DrawClampMode {
+    parse_clamp_mode(raw, DrawClampMode::All)
+}
+
+fn parse_mesh_guard_mode(raw: Option<&str>) -> DrawClampMode {
+    parse_clamp_mode(raw, DrawClampMode::Auto)
+}
+
+/// Frames after a real 3D world entry or a frame reset during which ALL
+/// `DRAW`/`INDEXED` indirect draws are clamped when `LARP_CLAMP_INDIRECT_DRAWS=auto`.
 const DRAW_CLAMP_WINDOW_FRAMES: u64 = 300;
+/// World-entry / fade-in / frame-reset clamp window for indirect `MESH` dispatches
+/// (~2s at 25–30 FPS, re-armed immediately on fade-in via `WAS_FADE_DRAWS`) so
+/// loading transitions never pass uninitialized indirect args while eliminating
+/// the 12-second world-entry slow-start and keeping 0 ms steady-state tax.
+const MESH_CLAMP_WINDOW_FRAMES: u64 = 60;
+/// Consecutive low-draw (`< 400`) frames required before declaring a menu/loading
+/// transition. Prevents a single deferred-translation frame boundary (`LARP_DEFER_LISTS=1`)
+/// from falsely re-arming clamp windows forever during steady-state 3D gameplay.
+const LOW_DRAW_STREAK_MIN: u64 = 4;
+/// Consecutive fade/transition (`< 2,500` draws) frames before a jump to full
+/// 3D world (`>= 4,000` draws) re-arms `MESH_CLAMP_UNTIL_FRAME` (catches the
+/// loading-screen `1,300 -> 7,900` transition where draws stayed `>= 400`).
+const FADE_DRAW_STREAK_MIN: u64 = 4;
 /// Frames after a `Shadow` buffer's creation during which any `DRAW`/`INDEXED`
-/// indirect draw reading it is clamped.
+/// indirect draw reading it is clamped under `Auto`.
 const NEW_SHADOW_CLAMP_FRAMES: u64 = 32;
 
 static CLAMP_UNTIL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MESH_CLAMP_UNTIL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_FRAME_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOW_DRAW_STREAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(LOW_DRAW_STREAK_MIN);
 static WAS_LOW_DRAWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static FADE_DRAW_STREAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(FADE_DRAW_STREAK_MIN);
+static MID_DRAW_STREAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAS_FADE_DRAWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Arms a [`DRAW_CLAMP_WINDOW_FRAMES`]-frame window during which all
-/// `DRAW`/`INDEXED` indirect draws are clamped (called on frame resets and
-/// every real 3D world-entry transition).
+/// `DRAW`/`INDEXED` indirect draws are clamped (and a short
+/// [`MESH_CLAMP_WINDOW_FRAMES`]-frame window for indirect `MESH` dispatches)
+/// on frame resets and real 3D world-entry transitions.
 pub(crate) fn arm_draw_clamp_window() {
-    let until = crate::frame::current().saturating_add(DRAW_CLAMP_WINDOW_FRAMES);
-    CLAMP_UNTIL_FRAME.fetch_max(until, std::sync::atomic::Ordering::Relaxed);
+    let now = crate::frame::current();
+    let draw_until = now.saturating_add(DRAW_CLAMP_WINDOW_FRAMES);
+    if CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Relaxed) < draw_until {
+        CLAMP_UNTIL_FRAME.fetch_max(draw_until, std::sync::atomic::Ordering::Release);
+    }
+    let mesh_until = now.saturating_add(MESH_CLAMP_WINDOW_FRAMES);
+    if MESH_CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Relaxed) < mesh_until {
+        MESH_CLAMP_UNTIL_FRAME.fetch_max(mesh_until, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Called once per frame in `frame.rs` to detect menu/loading -> 3D world
-/// transitions (`< 400` draws -> `>= 400` draws, matching
-/// `IMMEDIATE_3D_DRAW_THRESHOLD` with zero dead-zone) so the clamp window
-/// never expires during loading screens and never stays stuck on low-draw 3D
-/// scenes. Publishes `CLAMP_UNTIL_FRAME` (`Release`) strictly BEFORE clearing
-/// `WAS_LOW_DRAWS` (`Release`) so concurrent recording threads (`Acquire`)
-/// never observe an unclamped gap.
+/// transitions (`< 400` draws for [`LOW_DRAW_STREAK_MIN`] consecutive frames ->
+/// `>= 400` draws) so transient 1-frame deferred-translation wobbles never
+/// falsely re-arm indirect clamping during steady-state 3D gameplay.
+/// Publishes `CLAMP_UNTIL_FRAME` / `MESH_CLAMP_UNTIL_FRAME` (`Release`)
+/// strictly BEFORE clearing `WAS_LOW_DRAWS` (`Release`) so concurrent
+/// recording threads (`Acquire`) never observe an unclamped gap.
 pub(crate) fn tick_frame(frame: u64) {
     let total = crate::draw::drawn();
     let prev = LAST_FRAME_DRAWN.swap(total, std::sync::atomic::Ordering::Relaxed);
     let delta = total.saturating_sub(prev);
     if delta < 400 {
-        WAS_LOW_DRAWS.store(true, std::sync::atomic::Ordering::Release);
-    } else if WAS_LOW_DRAWS.load(std::sync::atomic::Ordering::Acquire) {
-        let until = frame.saturating_add(DRAW_CLAMP_WINDOW_FRAMES);
-        CLAMP_UNTIL_FRAME.fetch_max(until, std::sync::atomic::Ordering::Release);
-        WAS_LOW_DRAWS.store(false, std::sync::atomic::Ordering::Release);
+        let streak = LOW_DRAW_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if streak >= LOW_DRAW_STREAK_MIN {
+            WAS_LOW_DRAWS.store(true, std::sync::atomic::Ordering::Release);
+        }
+    } else {
+        LOW_DRAW_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        if WAS_LOW_DRAWS.load(std::sync::atomic::Ordering::Acquire) {
+            CLAMP_UNTIL_FRAME.fetch_max(
+                frame.saturating_add(DRAW_CLAMP_WINDOW_FRAMES),
+                std::sync::atomic::Ordering::Release,
+            );
+            MESH_CLAMP_UNTIL_FRAME.fetch_max(
+                frame.saturating_add(MESH_CLAMP_WINDOW_FRAMES),
+                std::sync::atomic::Ordering::Release,
+            );
+            WAS_LOW_DRAWS.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    // Also detect fade/cutscene -> full 3D streaming transitions (`< 2,500` draws
+    // for 4+ frames jumping to `>= 4,000` draws) so `MESH_CLAMP_UNTIL_FRAME`
+    // re-arms cleanly even when loading screens stay above 400 draws/frame.
+    if delta < 2500 {
+        MID_DRAW_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        let streak = FADE_DRAW_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if streak >= FADE_DRAW_STREAK_MIN {
+            WAS_FADE_DRAWS.store(true, std::sync::atomic::Ordering::Release);
+        }
+    } else if delta >= 4000 {
+        FADE_DRAW_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        MID_DRAW_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        if WAS_FADE_DRAWS.load(std::sync::atomic::Ordering::Acquire) {
+            CLAMP_UNTIL_FRAME.fetch_max(
+                frame.saturating_add(DRAW_CLAMP_WINDOW_FRAMES),
+                std::sync::atomic::Ordering::Release,
+            );
+            MESH_CLAMP_UNTIL_FRAME.fetch_max(
+                frame.saturating_add(MESH_CLAMP_WINDOW_FRAMES),
+                std::sync::atomic::Ordering::Release,
+            );
+            WAS_FADE_DRAWS.store(false, std::sync::atomic::Ordering::Release);
+        }
+    } else {
+        // Reset fade streak on intermediate 3D frames (`2500..4000`, e.g., indoors/cutscenes).
+        // After 4 consecutive `>= 2500`-draw frames, arm the clamp window once and clear
+        // `WAS_FADE_DRAWS` so indoor scenes never stay stuck re-arming indefinitely (~6 ms/frame tax).
+        FADE_DRAW_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mid = MID_DRAW_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if mid >= FADE_DRAW_STREAK_MIN && WAS_FADE_DRAWS.load(std::sync::atomic::Ordering::Acquire) {
+            CLAMP_UNTIL_FRAME.fetch_max(
+                frame.saturating_add(DRAW_CLAMP_WINDOW_FRAMES),
+                std::sync::atomic::Ordering::Release,
+            );
+            MESH_CLAMP_UNTIL_FRAME.fetch_max(
+                frame.saturating_add(MESH_CLAMP_WINDOW_FRAMES),
+                std::sync::atomic::Ordering::Release,
+            );
+            WAS_FADE_DRAWS.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -641,7 +735,10 @@ fn should_clamp_draw_with(
         DrawClampMode::All => true,
         DrawClampMode::Auto => {
             was_low_draws
-                || matches!(first_stage_hash, Some("81749e9de9a48b7b" | "5661fc67ffeefd94"))
+                || matches!(
+                    first_stage_hash,
+                    Some("81749e9de9a48b7b" | "5661fc67ffeefd94" | "b8fc3874094e2b6d")
+                )
                 || frame <= clamp_until
                 || frame.saturating_sub(shadow_born) <= NEW_SHADOW_CLAMP_FRAMES
         }
@@ -662,6 +759,81 @@ pub(crate) fn should_clamp_draw(shadow_born: u64, first_stage_hash: Option<&str>
     let frame = crate::frame::current();
     let clamp_until = CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Acquire);
     should_clamp_draw_with(mode, frame, clamp_until, was_low_draws, shadow_born, first_stage_hash)
+}
+
+/// The clamp's kind for an indirect mesh dispatch record (`draw.rs`'s `MESH`).
+const MESH_KIND: u32 = 10;
+
+/// Policy for clamping indirect mesh dispatch records (`LARP_GUARD_MESH_INDIRECT`):
+/// - `auto` (default): clamps indirect `MESH` dispatches during world-entry /
+///   frame-reset windows and for newly allocated argument buffers (`NEW_SHADOW_CLAMP_FRAMES`),
+///   preventing unfilled `0xFFFF_FFFF` (4B-group) AMD RDNA `0x887A0006` GPU hangs
+///   with zero steady-state FPS cost.
+/// - `1`/`on`/`all`: clamps every indirect `MESH` dispatch unconditionally.
+/// - `0`/`off`: disables indirect mesh clamping.
+fn mesh_guard_mode() -> DrawClampMode {
+    static MODE: std::sync::OnceLock<DrawClampMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_mesh_guard_mode(std::env::var("LARP_GUARD_MESH_INDIRECT").ok().as_deref());
+        tracing::info!(?mode, "indirect mesh: GPU argument clamp policy (LARP_GUARD_MESH_INDIRECT)");
+        mode
+    })
+}
+
+/// Pure decision helper for whether an indirect `MESH` dispatch should run
+/// through [`bound_mesh`]. Never clamps steady-state per-frame dynamic/ring
+/// `Shadow` buffers (`NEW_SHADOW_CLAMP_FRAMES`) because RAGE issues hundreds
+/// of indirect mesh dispatches per frame from transient buffers (~6 ms GPU tax).
+#[inline]
+fn should_clamp_mesh_with(
+    mode: DrawClampMode,
+    frame: u64,
+    mesh_clamp_until: u64,
+    was_low_draws: bool,
+) -> bool {
+    match mode {
+        DrawClampMode::Off => false,
+        DrawClampMode::All => true,
+        DrawClampMode::Auto => was_low_draws || frame <= mesh_clamp_until,
+    }
+}
+
+/// Whether this indirect `MESH` (or world-entry `DISPATCH`) execution should run
+/// through GPU clamping. Checks both `WAS_LOW_DRAWS` and `WAS_FADE_DRAWS` so
+/// Frame 0 entering full 3D from a 400..2499-draw fade screen is clamped before
+/// `tick_frame()` completes.
+pub(crate) fn should_clamp_mesh(_shadow_born: u64) -> bool {
+    let mode = mesh_guard_mode();
+    if mode != DrawClampMode::Auto {
+        return mode == DrawClampMode::All;
+    }
+    let was_low_or_fade = WAS_LOW_DRAWS.load(std::sync::atomic::Ordering::Acquire)
+        || WAS_FADE_DRAWS.load(std::sync::atomic::Ordering::Acquire);
+    if was_low_or_fade && crate::pipeline::is_active_3d() {
+        arm_draw_clamp_window();
+    }
+    let frame = crate::frame::current();
+    let mesh_clamp_until = MESH_CLAMP_UNTIL_FRAME.load(std::sync::atomic::Ordering::Acquire);
+    should_clamp_mesh_with(mode, frame, mesh_clamp_until, was_low_or_fade)
+}
+
+/// Clamps indirect `MESH` records (`x, y, z` groups; unfilled `> 65,535` sentinels
+/// zeroed, `y`/`z` forced to 1, and list budget enforced) into list scratch space.
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (MESH_KIND, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -1464,7 +1636,7 @@ mod tests {
         // The shader has the count of parts and the size of one as its own
         // text; the host executes `SPLIT` records of at most `PART` groups.
         assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};")));
-        assert!(SOURCE.contains(&format!("given.x <= SPLIT * {PART}u")));
+        assert!(SOURCE.contains(&format!("uint max_x = split ? (SPLIT * {PART}u) : {PART}u;")));
         assert!(SOURCE.contains(&format!("min(groups.x - before, {PART}u)")));
     }
 
@@ -1666,13 +1838,16 @@ mod tests {
 
     #[test]
     fn draw_clamp_policy_covers_world_entry_new_buffers_and_window_emissives() {
-        use super::{DrawClampMode, parse_draw_clamp_mode, should_clamp_draw_with};
-        assert_eq!(parse_draw_clamp_mode(None), DrawClampMode::Auto);
+        use super::{DrawClampMode, parse_draw_clamp_mode, parse_mesh_guard_mode, should_clamp_draw_with};
+        assert_eq!(parse_draw_clamp_mode(None), DrawClampMode::All);
         assert_eq!(parse_draw_clamp_mode(Some("auto")), DrawClampMode::Auto);
         assert_eq!(parse_draw_clamp_mode(Some("0")), DrawClampMode::Off);
         assert_eq!(parse_draw_clamp_mode(Some("off")), DrawClampMode::Off);
         assert_eq!(parse_draw_clamp_mode(Some("1")), DrawClampMode::All);
         assert_eq!(parse_draw_clamp_mode(Some("all")), DrawClampMode::All);
+        assert_eq!(parse_mesh_guard_mode(None), DrawClampMode::Auto);
+        assert_eq!(parse_mesh_guard_mode(Some("1")), DrawClampMode::All);
+        assert_eq!(parse_mesh_guard_mode(Some("0")), DrawClampMode::Off);
 
         // Auto: steady-state old buffer on ordinary draw stays raw (zero FPS cost).
         assert!(!should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, false, 500, Some("1111111111111111")));
@@ -1682,12 +1857,21 @@ mod tests {
         assert!(should_clamp_draw_with(DrawClampMode::Auto, 850, 900, false, 500, Some("1111111111111111")));
         // Auto: newly created shadow buffer (<= 32 frames old) clamps even in steady state.
         assert!(should_clamp_draw_with(DrawClampMode::Auto, 1000, 900, false, 990, Some("1111111111111111")));
-        // Auto: VS_DistantWindowEmissivesDeferred & 5661fc67ffeefd94 always clamp.
+        // Auto: known sentinel-count shaders always clamp.
         assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, false, 10, Some("81749e9de9a48b7b")));
         assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, false, 10, Some("5661fc67ffeefd94")));
+        assert!(should_clamp_draw_with(DrawClampMode::Auto, 5000, 900, false, 10, Some("b8fc3874094e2b6d")));
         // Explicit Off/All overrides.
         assert!(!should_clamp_draw_with(DrawClampMode::Off, 10, 900, true, 10, Some("81749e9de9a48b7b")));
         assert!(should_clamp_draw_with(DrawClampMode::All, 5000, 0, false, 0, Some("1111111111111111")));
+
+        // Indirect MESH guard: only clamps on world-entry/reset window (never steady state).
+        use super::should_clamp_mesh_with;
+        assert!(!should_clamp_mesh_with(DrawClampMode::Auto, 1000, 900, false));
+        assert!(should_clamp_mesh_with(DrawClampMode::Auto, 1000, 0, true));
+        assert!(should_clamp_mesh_with(DrawClampMode::Auto, 850, 900, false));
+        assert!(!should_clamp_mesh_with(DrawClampMode::Off, 10, 900, true));
+        assert!(should_clamp_mesh_with(DrawClampMode::All, 5000, 0, false));
     }
 
     #[test]

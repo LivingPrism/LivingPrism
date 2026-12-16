@@ -120,6 +120,7 @@ groupshared uint lds[929];
 // Per host wave h (0..31): dwords h * 26 + c its count of lanes in class c, h * 26 + 25 whether it has a live
 // lane; written before the barrier 0xf34, read after it by the other host wave of the console wave.
 groupshared uint xch[32 * 26];
+groupshared uint any_live;
 
 // The heap slot of the list entry for byte b of a table (its user-data dword's value).
 uint list_word(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
@@ -150,6 +151,7 @@ void main(uint3 group_id : SV_GroupID)
 
     // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
     lds[928u] = 0u;
+    any_live = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint first;
     InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
@@ -193,12 +195,6 @@ void main(uint3 group_id : SV_GroupID)
         live = true;
     }
 
-    // Thread 0's test (0xfc-0x130 for gid = s6 << 10), which every thread makes for itself: thread 0 alone
-    // clears the counts (0x28c-0xf2c) and makes their sums (0xfc0-0x1050), and only when it is live.
-    uint x0, y0;
-    divide(group << 10u, width, y0, x0);
-    bool live0 = edge_x > float(x0 << 4u) && edge_y > float(y0 << 4u) && (group << 10u) < count;
-
     // 0x138-0x280: its classes, at most two, as a mask.
     uint mask = 0u;
     if (live && (word & 1u) != 0u)
@@ -240,10 +236,16 @@ void main(uint3 group_id : SV_GroupID)
             xch[host_wave * 26u + c] = n;
     }
     if (lane == 0u)
+    {
         xch[host_wave * 26u + 25u] = (live_lanes != 0u) ? 1u : 0u;
+        if (live_lanes != 0u)
+            InterlockedOr(any_live, 1u);
+    }
 
-    // 0x28c-0xf2c: the counts cleared, dwords 0 to 799, when thread 0 is live.
-    if (live0 && t < 800u)
+    // 0x28c-0xf2c: clear counts dwords 0 to 799 unconditionally across the group so
+    // padded-pitch groups where thread 0 falls in right-margin padding still zero
+    // LDS cleanly for live rows (dead groups write nothing to global memory).
+    if (t < 800u)
         lds[t] = 0u;
     GroupMemoryBarrierWithGroupSync();          // 0xf34
 
@@ -259,10 +261,10 @@ void main(uint3 group_id : SV_GroupID)
     }
     GroupMemoryBarrierWithGroupSync();          // 0xfbc
 
-    // 0xfc0-0x1050, when thread 0 is live, class c by thread c: the counts made exclusive sums over the 16
-    // waves (0xffc), and the group's first element, the dword at element s6, byte 4 c of table 1 +0x40 (its
-    // stride 100; descriptor 0xfc8, load 0x1038).
-    if (live0 && t < 25u)
+    // 0xfc0-0x1050, whenever any lane in the group is live, class c by thread c: the counts made exclusive sums
+    // over the 16 waves (0xffc), and the group's first element, the dword at element s6, byte 4 c of table 1 +0x40
+    // (its stride 100; descriptor 0xfc8, load 0x1038). Matches `eae3498e6553afa8`'s `any_live` gate.
+    if (any_live != 0u && t < 25u)
     {
         uint c = t;
         uint sum = 0u;

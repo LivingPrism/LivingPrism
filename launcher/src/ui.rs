@@ -14,14 +14,16 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, GENERIC_WRITE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DEBUG_LEVEL_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_ELLIPSE, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1Factory, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -88,18 +90,23 @@ use crate::cache_prune::{
 };
 use crate::config::{
     AddonState, AddonsStatus, EngineTweaksStatus, HealthReport, WorkspaceMode, WorkspacePaths,
-    cycle_arabic_vice_font, inspect_addons, inspect_engine_tweaks, inspect_health,
+    cycle_arabic_vice_font, inspect_addons, inspect_engine_tweaks, inspect_health_with_hardware,
     rollback_latest, set_prewarm_mode, set_shader_cache_cap, toggle_arabic_vice,
     toggle_custom_loading_screen, toggle_living_vice, write_game_dir,
 };
 use crate::diagnostics::{
-    ENGINE_LAUNCH_MUTEX_NAME, ElevatedLaunchOutcome, LAUNCHER_GUI_MUTEX_NAME, MutexAcquireOutcome,
-    NamedMutexGuard, TdrProtectionState, TdrStatus, focus_existing_window_by_class,
-    is_engine_process_running, launch_tdr_guard_elevated, probe_tdr_status,
+    CrashSeverity, ENGINE_LAUNCH_MUTEX_NAME, ElevatedLaunchOutcome, LAUNCHER_GUI_MUTEX_NAME,
+    LastSessionTriage, LogLineLevel, MutexAcquireOutcome, NamedMutexGuard, RecentLogTail,
+    SupportBundleContext, TdrProtectionState, TdrStatus, build_support_bundle_zip,
+    copy_text_to_clipboard, focus_existing_window_by_class, is_engine_process_running,
+    launch_tdr_guard_elevated, probe_tdr_status, read_recent_engine_log, scan_last_session_triage,
 };
 use crate::graphics::{GraphicsSettingId, GraphicsSettings, apply_graphics_settings};
 use crate::hardware::{
     GpuVendor, MemoryCommitInfo, SystemSpecs, detect_memory_commit_info, detect_system_specs,
+};
+use crate::nvidia_dxcache::{
+    NvidiaDxCacheRepairReport, NvidiaDxCacheStats, inspect_nvidia_dxcache, maintain_nvidia_dxcache,
 };
 use crate::recommender::{
     ConsoleProfile, Preset, Recommendation, apply_recommendation, recommend,
@@ -108,8 +115,9 @@ use crate::runner::{
     ElevatedProcessHandle, LaunchContext, NVIDIA_RECOMMENDED_SHADER_HEAP_MB,
     NvidiaHeapPrelaunchAction, clear_nvidia_heap_prompt_declined, decide_nvidia_heap_prelaunch,
     finalize_game_logs, is_nvidia_heap_prompt_declined, launch_nvidia_shader_heap_2048_elevated,
-    mark_nvidia_heap_prompt_declined, nvidia_resident_cap_fallback_mb, open_logs_folder, open_url,
-    pick_folder_dialog, probe_nvidia_shader_heap_mb, spawn_game_launcher_with_context,
+    mark_nvidia_heap_prompt_declined, nvidia_resident_cap_fallback_mb, open_logs_folder,
+    open_report_or_logs, open_url, pick_folder_dialog, probe_nvidia_shader_heap_mb,
+    reveal_file_in_explorer, spawn_game_launcher_with_context,
 };
 use crate::runtime_dl::{
     AGILITY_SDK_VERSION, DLSS_SDK_VERSION, DownloadState, FSR_SDK_VERSION, XESS_SDK_VERSION,
@@ -145,7 +153,7 @@ const GFX_VIEW_TOP: f32 = 152.0;
 const GFX_VIEW_BOTTOM: f32 = 648.0;
 const GFX_VIEW_H: f32 = GFX_VIEW_BOTTOM - GFX_VIEW_TOP;
 const GFX_ROW_H: f32 = 42.0;
-const GFX_CONTENT_H: f32 = 546.0;
+const GFX_CONTENT_H: f32 = 636.0;
 pub const GFX_MAX_SCROLL: f32 = GFX_CONTENT_H - GFX_VIEW_H;
 
 pub const MAIN_WINDOW_CLASS_NAME: PCWSTR = w!("LivingPrismMainWindowClass");
@@ -160,6 +168,7 @@ const WM_APP_NV_HEAP_LAUNCH_READY: u32 = WM_APP + 107;
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 108;
 const WM_APP_UPDATE_PROGRESS: u32 = WM_APP + 109;
 const WM_APP_UPDATE_DONE: u32 = WM_APP + 110;
+const WM_APP_NV_DXCACHE_REPAIRED: u32 = WM_APP + 111;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_ANIM_MS: u32 = 16;
 
@@ -229,6 +238,8 @@ enum ControlId {
     BtnProfileSeriesX,
     BtnProfileSeriesS,
     BtnPlay,
+    BtnOpenCrashReport,
+    BtnDismissCrashBanner,
     BtnPresetMaxFps,
     BtnPresetBalanced,
     BtnPresetUltraRr,
@@ -273,6 +284,10 @@ enum ControlId {
     BtnCacheCap15,
     BtnCacheCap20,
     BtnPruneCacheNow,
+    BtnRepairNvidiaDxCache,
+    BtnExportSupportZip,
+    BtnCopyDiagSummary,
+    BtnJournalOpenLogs,
     BtnUninstall,
     // Auto-Updater controls
     BtnCheckUpdates,
@@ -495,6 +510,7 @@ pub struct UiState {
     pub nv_heap_launch_pending: bool,
     pub nv_heap_probe_count: Arc<AtomicUsize>,
     pub cache_pruning: bool,
+    pub dxcache_repairing: bool,
     pub preset: Preset,
     pub recommendation: Recommendation,
     pub console_profile: ConsoleProfile,
@@ -505,6 +521,9 @@ pub struct UiState {
     pub update: UpdateUiState,
     pub update_committing: Arc<AtomicBool>,
     pub game_running: bool,
+    pub last_triage: LastSessionTriage,
+    pub crash_banner_dismissed: bool,
+    pub recent_log: RecentLogTail,
     hovered: Option<ControlId>,
     toast: Option<Toast>,
 }
@@ -535,7 +554,14 @@ impl UiState {
         } else {
             ShaderCacheStats::default()
         };
-        let health = inspect_health(&root);
+        let health = inspect_health_with_hardware(
+            &root,
+            specs.gpu.vendor,
+            specs.gpu.vram_mb,
+            specs.ram_total_mb,
+            &mem_commit,
+            probe_cache_sync,
+        );
         let addons = inspect_addons(&root);
         let tweaks = inspect_engine_tweaks(&root);
         let active_save = inspect_workspace_saves(&workspace);
@@ -549,6 +575,8 @@ impl UiState {
         let nv_heap_probe_done = specs.gpu.vendor != GpuVendor::Nvidia || !health.has_engine;
         let nv_heap_prompt_declined =
             specs.gpu.vendor == GpuVendor::Nvidia && is_nvidia_heap_prompt_declined(&root);
+        let last_triage = scan_last_session_triage(&root);
+        let recent_log = read_recent_engine_log(&root, 12);
         Self {
             workspace,
             root,
@@ -573,6 +601,7 @@ impl UiState {
             nv_heap_launch_pending: false,
             nv_heap_probe_count: Arc::new(AtomicUsize::new(0)),
             cache_pruning: false,
+            dxcache_repairing: false,
             preset,
             recommendation,
             console_profile,
@@ -583,6 +612,9 @@ impl UiState {
             update: UpdateUiState::Idle,
             update_committing: Arc::new(AtomicBool::new(false)),
             game_running: false,
+            last_triage,
+            crash_banner_dismissed: false,
+            recent_log,
             hovered: None,
             toast: None,
         }
@@ -612,8 +644,20 @@ impl UiState {
 
     fn refresh_from_disk(&mut self) {
         self.workspace = WorkspacePaths::from_root(&self.root);
+        self.mem_commit = detect_memory_commit_info();
         self.tdr = probe_tdr_status();
-        self.health = inspect_health(&self.root);
+        let prev_dxcache = self.health.nvidia_dxcache;
+        self.health = inspect_health_with_hardware(
+            &self.root,
+            self.specs.gpu.vendor,
+            self.specs.gpu.vram_mb,
+            self.specs.ram_total_mb,
+            &self.mem_commit,
+            false,
+        );
+        if self.specs.gpu.vendor == GpuVendor::Nvidia && prev_dxcache.applicable {
+            self.health.nvidia_dxcache = prev_dxcache;
+        }
         self.addons = inspect_addons(&self.root);
         self.tweaks = inspect_engine_tweaks(&self.root);
         self.active_save = inspect_workspace_saves(&self.workspace);
@@ -635,6 +679,66 @@ impl UiState {
         self.recommendation = recommend(&self.specs, self.preset, &self.amdnr);
         self.gfx = GraphicsSettings::load_read_only(&self.root, &self.specs, &self.amdnr);
         self.gfx_dirty = false;
+        let prev_src = self.last_triage.source_file.clone();
+        self.last_triage = scan_last_session_triage(&self.root);
+        if self.last_triage.source_file != prev_src {
+            self.crash_banner_dismissed = false;
+        }
+        self.recent_log = read_recent_engine_log(&self.root, 12);
+    }
+
+    /// Build a clean, privacy-safe plain-text diagnostic report for the 1-click "Copy Summary" button.
+    pub fn format_diagnostic_summary(&self) -> String {
+        let vram_gb = (self.specs.gpu.vram_mb + 512) / 1024;
+        let ram_gb = (self.specs.ram_total_mb + 512) / 1024;
+        let commit_gb = self.mem_commit.commit_limit_mb as f64 / 1024.0;
+        let diff_n = self.gfx.diff_from_recommended(&self.specs, &self.amdnr).len();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "LivingPrism Launcher v2.4.1 ({CURRENT_RELEASE_TAG})\r\n"
+        ));
+        out.push_str(&format!(
+            "GPU: {} ({vram_gb} GB · {} · Driver {})\r\n",
+            self.specs.gpu.name,
+            self.specs.gpu.arch.badge_label(),
+            self.specs.gpu.driver_version
+        ));
+        out.push_str(&format!(
+            "CPU: {} ({} threads) | RAM: {ram_gb} GB | Commit Limit: {commit_gb:.1} GB\r\n",
+            self.specs.cpu.brand, self.specs.cpu.logical_cores
+        ));
+        out.push_str(&format!(
+            "TDR: {} | Shader Cache: {} | Modified Graphics Settings: {diff_n}\r\n",
+            self.tdr.status_pill(false),
+            format_gb_short(self.cache_stats.total_bytes),
+        ));
+        if self.gfx.anisotropy != crate::graphics::AnisotropyChoice::Auto
+            || self.gfx.sun_leaf_alpha
+            || self.gfx.rt_specular_full
+        {
+            out.push_str(&format!(
+                "Enhancements: AF={} | RT Sun Leaf={} | RT Specular Full={}\r\n",
+                self.gfx.anisotropy.label(false),
+                if self.gfx.sun_leaf_alpha { "On" } else { "Off" },
+                if self.gfx.rt_specular_full { "Full" } else { "Auto" },
+            ));
+        }
+        if let Some(dx) = self.health.nvidia_dxcache.summary_line(false) {
+            out.push_str(&format!("{dx}\r\n"));
+        }
+        out.push_str(&format!(
+            "Last Session Triage: [{}] {}\r\n",
+            self.last_triage.badge_label(false),
+            self.last_triage.headline(false),
+        ));
+        if let Some(src) = &self.recent_log.source_name {
+            out.push_str(&format!("--- Recent Engine Log ({src}) ---\r\n"));
+            for entry in &self.recent_log.entries {
+                out.push_str(&entry.text);
+                out.push_str("\r\n");
+            }
+        }
+        crate::diagnostics::redact_current_user(&out)
     }
 
     fn select_preset(&mut self, preset: Preset) {
@@ -710,6 +814,7 @@ impl UiState {
             && !self.is_downloading()
             && !self.is_updating()
             && !self.cache_pruning
+            && !self.dxcache_repairing
             && !self.nv_heap_launch_pending
             && self.nv_heap_probe_count.load(Ordering::Acquire) == 0
     }
@@ -751,19 +856,19 @@ impl UiState {
                     UpdateUiState::Available(_) | UpdateUiState::ApplyFailed { .. } => {
                         boxes.push(hb(
                             ControlId::BtnUpdateNow,
-                            mr(l, 750.0, 86.0, 138.0, 28.0),
+                            mr(l, 750.0, 80.0, 138.0, 26.0),
                             self.can_start_update(),
                         ));
                         boxes.push(hb(
                             ControlId::BtnUpdateReleaseNotes,
-                            mr(l, 896.0, 86.0, 138.0, 28.0),
+                            mr(l, 896.0, 80.0, 138.0, 26.0),
                             true,
                         ));
                     }
                     UpdateUiState::Updating { .. } => {
                         boxes.push(hb(
                             ControlId::BtnCancelUpdate,
-                            mr(l, 964.0, 86.0, 70.0, 28.0),
+                            mr(l, 964.0, 80.0, 70.0, 26.0),
                             !self.is_update_committing(),
                         ));
                     }
@@ -772,46 +877,59 @@ impl UiState {
                 if dl_busy {
                     boxes.push(hb(
                         ControlId::BtnCancelDownload,
-                        mr(l, 576.0, 232.0, 94.0, 26.0),
+                        mr(l, 566.0, 178.0, 94.0, 26.0),
                         true,
                     ));
                 } else if !missing_rt.is_empty() {
                     boxes.push(hb(
                         ControlId::BtnSetupMissingRuntimes,
-                        mr(l, 244.0, 232.0, 176.0, 26.0),
+                        mr(l, 244.0, 178.0, 176.0, 26.0),
                         !self.game_running && !upd_busy,
                     ));
                 } else if self.needs_nvidia_heap_banner() {
                     boxes.push(hb(
                         ControlId::BtnFixNvidiaHeap,
-                        mr(l, 244.0, 232.0, 194.0, 26.0),
+                        mr(l, 244.0, 178.0, 194.0, 26.0),
                         !self.game_running && !self.nv_heap_launch_pending && !upd_busy,
                     ));
                 }
                 boxes.push(hb(
                     ControlId::BtnProfileSeriesX,
-                    mr(l, 689.0, 203.0, 79.0, 38.0),
+                    mr(l, 677.0, 159.0, 79.0, 40.0),
                     !self.game_running && !self.nv_heap_launch_pending && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnProfileSeriesS,
-                    mr(l, 770.0, 203.0, 79.0, 38.0),
+                    mr(l, 758.0, 159.0, 79.0, 40.0),
                     !self.game_running && !self.nv_heap_launch_pending && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnPlay,
-                    mr(l, 866.0, 198.0, 178.0, 48.0),
+                    mr(l, 852.0, 152.0, 192.0, 52.0),
                     !self.game_running
                         && !dl_busy
                         && !upd_busy
                         && !self.cache_pruning
+                        && !self.dxcache_repairing
                         && !self.nv_heap_launch_pending
                         && self.health.can_launch(),
                 ));
-                boxes.push(hb(ControlId::BtnApplySmart, mr(l, 924.0, 280.0, 120.0, 30.0), true));
-                boxes.push(hb(ControlId::BtnPresetMaxFps, mr(l, 244.0, 320.0, 256.0, 84.0), true));
-                boxes.push(hb(ControlId::BtnPresetBalanced, mr(l, 516.0, 320.0, 256.0, 84.0), true));
-                boxes.push(hb(ControlId::BtnPresetUltraRr, mr(l, 788.0, 320.0, 256.0, 84.0), true));
+                if self.last_triage.is_incident() && !self.crash_banner_dismissed {
+                    boxes.push(hb(
+                        ControlId::BtnOpenCrashReport,
+                        mr(l, 796.0, 233.0, 142.0, 24.0),
+                        true,
+                    ));
+                    boxes.push(hb(
+                        ControlId::BtnDismissCrashBanner,
+                        mr(l, 946.0, 233.0, 88.0, 24.0),
+                        true,
+                    ));
+                }
+                boxes.push(hb(ControlId::BtnApplySmart, mr(l, 924.0, 356.0, 120.0, 28.0), true));
+                boxes.push(hb(ControlId::BtnPresetMaxFps, mr(l, 244.0, 392.0, 258.0, 74.0), true));
+                boxes.push(hb(ControlId::BtnPresetBalanced, mr(l, 515.0, 392.0, 258.0, 74.0), true));
+                boxes.push(hb(ControlId::BtnPresetUltraRr, mr(l, 786.0, 392.0, 258.0, 74.0), true));
             }
             ActiveTab::Graphics => {
                 boxes.push(hb(
@@ -833,18 +951,19 @@ impl UiState {
                         l,
                         id,
                         idx,
-                        28.0,
+                        24.0,
                         scroll,
                         GraphicsSettings::is_enabled(id, &self.specs, &self.amdnr),
                     );
                 }
+                push_enhancements_hitboxes(&mut boxes, l, 226.0, scroll);
                 for (idx, id) in GraphicsSettingId::VISUAL_QUALITY.iter().copied().enumerate() {
                     push_stepper_hitboxes(
                         &mut boxes,
                         l,
                         id,
                         idx,
-                        236.0,
+                        328.0,
                         scroll,
                         GraphicsSettings::is_enabled(id, &self.specs, &self.amdnr),
                     );
@@ -927,19 +1046,19 @@ impl UiState {
                     UpdateUiState::Available(_) | UpdateUiState::ApplyFailed { .. } => {
                         boxes.push(hb(
                             ControlId::BtnUpdateNow,
-                            mr(l, 760.0, 45.0, 138.0, 26.0),
+                            mr(l, 760.0, 44.0, 138.0, 24.0),
                             self.can_start_update(),
                         ));
                         boxes.push(hb(
                             ControlId::BtnUpdateReleaseNotes,
-                            mr(l, 906.0, 45.0, 138.0, 26.0),
+                            mr(l, 906.0, 44.0, 138.0, 24.0),
                             true,
                         ));
                     }
                     UpdateUiState::Updating { .. } => {
                         boxes.push(hb(
                             ControlId::BtnCancelUpdate,
-                            mr(l, 964.0, 45.0, 80.0, 26.0),
+                            mr(l, 964.0, 44.0, 80.0, 24.0),
                             !self.is_update_committing(),
                         ));
                     }
@@ -948,98 +1067,126 @@ impl UiState {
                 if dl_busy {
                     boxes.push(hb(
                         ControlId::BtnCancelDownload,
-                        mr(l, 884.0, 80.0, 160.0, 24.0),
+                        mr(l, 884.0, 77.0, 160.0, 22.0),
                         true,
                     ));
                 } else {
                     boxes.push(hb(
                         ControlId::BtnSetupMissingRuntimes,
-                        mr(l, 884.0, 80.0, 160.0, 24.0),
+                        mr(l, 884.0, 77.0, 160.0, 22.0),
                         has_missing && !self.game_running && !upd_busy,
                     ));
                 }
                 boxes.push(hb(
                     ControlId::BtnDownloadAgilitySdk,
-                    mr(l, 916.0, 156.0, 112.0, 26.0),
+                    mr(l, 916.0, 139.0, 112.0, 23.0),
                     !dl_busy && !upd_busy && !self.game_running,
                 ));
                 boxes.push(hb(
                     ControlId::BtnDownloadFsr,
-                    mr(l, 916.0, 197.0, 112.0, 26.0),
+                    mr(l, 916.0, 172.0, 112.0, 23.0),
                     !dl_busy && !upd_busy && !self.game_running,
                 ));
                 boxes.push(hb(
                     ControlId::BtnDownloadDlss,
-                    mr(l, 916.0, 238.0, 112.0, 26.0),
+                    mr(l, 916.0, 205.0, 112.0, 23.0),
                     !dl_busy && !upd_busy && !self.game_running,
                 ));
                 boxes.push(hb(
                     ControlId::BtnDownloadXess,
-                    mr(l, 916.0, 279.0, 112.0, 26.0),
+                    mr(l, 916.0, 238.0, 112.0, 23.0),
                     !dl_busy && !upd_busy && !self.game_running,
                 ));
                 if self.specs.gpu.vendor == GpuVendor::Amd {
                     boxes.push(hb(
                         ControlId::BtnImportAmdnr,
-                        mr(l, 774.0, 197.0, 132.0, 26.0),
+                        mr(l, 774.0, 172.0, 132.0, 23.0),
                         !dl_busy && !upd_busy && !self.game_running && !self.cache_pruning,
                     ));
                     boxes.push(hb(
                         ControlId::BtnFetchAmdnrRelease,
-                        mr(l, 774.0, 238.0, 132.0, 26.0),
+                        mr(l, 774.0, 205.0, 132.0, 23.0),
                         true,
                     ));
                 } else if self.specs.gpu.vendor == GpuVendor::Nvidia {
                     boxes.push(hb(
                         ControlId::BtnNvidiaHeap2048,
-                        mr(l, 738.0, 238.0, 168.0, 26.0),
+                        mr(l, 738.0, 205.0, 168.0, 23.0),
                         self.health.has_engine
                             && !self.game_running
                             && !self.nv_heap_launch_pending
                             && !upd_busy,
                     ));
                 }
-                // System Health & Maintenance (L1 TDR Guard + L3 Shader Cache Pruner)
+                // System Health & Maintenance (L1 TDR Guard + L3 Shader Cache Pruner + NVIDIA DXCache Repair)
+                if self.specs.gpu.vendor == GpuVendor::Nvidia {
+                    boxes.push(hb(
+                        ControlId::BtnRepairNvidiaDxCache,
+                        mr(l, 854.0, 292.0, 190.0, 20.0),
+                        !self.game_running
+                            && !self.cache_pruning
+                            && !self.dxcache_repairing
+                            && !self.nv_heap_launch_pending
+                            && !upd_busy,
+                    ));
+                }
                 boxes.push(hb(
                     ControlId::BtnToggleTdrGuard,
-                    mr(l, 846.0, 383.0, 182.0, 28.0),
+                    mr(l, 846.0, 323.0, 182.0, 25.0),
                     !self.game_running && !upd_busy && self.tdr.can_toggle(),
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCapOff,
-                    mr(l, 662.0, 430.0, 54.0, 26.0),
+                    mr(l, 662.0, 362.0, 54.0, 24.0),
                     !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCap10,
-                    mr(l, 722.0, 430.0, 56.0, 26.0),
+                    mr(l, 722.0, 362.0, 56.0, 24.0),
                     !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCap15,
-                    mr(l, 784.0, 430.0, 56.0, 26.0),
+                    mr(l, 784.0, 362.0, 56.0, 24.0),
                     !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnCacheCap20,
-                    mr(l, 846.0, 430.0, 56.0, 26.0),
+                    mr(l, 846.0, 362.0, 56.0, 24.0),
                     !self.game_running && !self.cache_pruning && !upd_busy,
                 ));
                 boxes.push(hb(
                     ControlId::BtnPruneCacheNow,
-                    mr(l, 910.0, 430.0, 118.0, 26.0),
+                    mr(l, 910.0, 362.0, 118.0, 24.0),
                     !self.game_running
                         && !self.cache_pruning
                         && !upd_busy
                         && self.tweaks.shader_cache_cap != ShaderCacheCap::Off,
                 ));
+                // Built-In Recent Engine Log / Journal Viewer actions
+                boxes.push(hb(
+                    ControlId::BtnExportSupportZip,
+                    mr(l, 676.0, 400.0, 112.0, 22.0),
+                    true,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnCopyDiagSummary,
+                    mr(l, 794.0, 400.0, 142.0, 22.0),
+                    true,
+                ));
+                boxes.push(hb(
+                    ControlId::BtnJournalOpenLogs,
+                    mr(l, 942.0, 400.0, 102.0, 22.0),
+                    true,
+                ));
                 boxes.push(hb(
                     ControlId::BtnUninstall,
-                    mr(l, 898.0, 584.0, 130.0, 30.0),
+                    mr(l, 898.0, 628.0, 130.0, 26.0),
                     !self.game_running
                         && !dl_busy
                         && !upd_busy
                         && !self.cache_pruning
+                        && !self.dxcache_repairing
                         && !self.nv_heap_launch_pending,
                 ));
             }
@@ -1076,6 +1223,33 @@ fn push_stepper_hitboxes(
     let next_r = mr(lang, cell_x + 348.0, clipped_top, 30.0, clipped_h);
     boxes.push(hb(ControlId::GfxStepPrev(id), prev_r, enabled));
     boxes.push(hb(ControlId::GfxStepNext(id), next_r, enabled));
+}
+
+fn push_enhancements_hitboxes(
+    boxes: &mut Vec<HitBox>,
+    lang: Lang,
+    section_vy: f32,
+    scroll: f32,
+) {
+    let panel_y = GFX_VIEW_TOP + section_vy - scroll;
+    let btn_y = panel_y + 30.0;
+    let btn_h = 28.0;
+    if btn_y + btn_h <= GFX_VIEW_TOP || btn_y >= GFX_VIEW_BOTTOM {
+        return;
+    }
+    let clipped_top = btn_y.max(GFX_VIEW_TOP);
+    let clipped_bottom = (btn_y + btn_h).min(GFX_VIEW_BOTTOM);
+    let clipped_h = clipped_bottom - clipped_top;
+    if clipped_h < 6.0 {
+        return;
+    }
+    for (idx, id) in GraphicsSettingId::ENHANCEMENTS.iter().copied().enumerate() {
+        let cell_x = 244.0 + (idx as f32) * 263.0;
+        let prev_r = mr(lang, cell_x + 14.0, clipped_top, 30.0, clipped_h);
+        let next_r = mr(lang, cell_x + 218.0, clipped_top, 30.0, clipped_h);
+        boxes.push(hb(ControlId::GfxStepPrev(id), prev_r, true));
+        boxes.push(hb(ControlId::GfxStepNext(id), next_r, true));
+    }
 }
 
 pub fn clamp_gfx_scroll(val: f32) -> f32 {
@@ -1132,8 +1306,8 @@ fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
 }
 
 // ============================================================================
-// Color Palette — Editorial Matte Charcoal + Warm Gold
-// ZERO purple, ZERO violet, ZERO cyan, ZERO neon gradients!
+// Color Palette — Warm Obsidian + Solar Gold (#E5A93C) + Prism Cyan/Emerald
+// Disciplined studio-grade luxury: crisp contrast, tactile depth, zero clutter.
 // ============================================================================
 
 const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -1145,37 +1319,93 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-const C_BG: D2D1_COLOR_F = rgba(16, 17, 20, 1.0); // #101114 Matte Charcoal Canvas
+const C_BG: D2D1_COLOR_F = rgba(16, 17, 20, 1.0); // #101114 Warm Obsidian Canvas
 const C_SIDEBAR: D2D1_COLOR_F = rgba(12, 13, 16, 1.0); // #0C0D10 Sidebar & Titlebar Chrome
-const C_HERO: D2D1_COLOR_F = rgba(21, 23, 28, 1.0); // #15171C Hero Band
-const C_PANEL: D2D1_COLOR_F = rgba(22, 24, 29, 1.0); // #16181D Flat Panel
-const C_PANEL_DIM: D2D1_COLOR_F = rgba(18, 20, 25, 1.0); // #121419 Table / Inset
-const C_HOVER: D2D1_COLOR_F = rgba(29, 32, 39, 1.0); // #1D2027 Subtle Hover
+const C_HERO: D2D1_COLOR_F = rgba(20, 23, 29, 1.0); // #14171D Elevated Hero Deck
+const C_PANEL: D2D1_COLOR_F = rgba(23, 26, 33, 1.0); // #171A21 Architectural Card Surface
+const C_PANEL_DIM: D2D1_COLOR_F = rgba(19, 22, 28, 1.0); // #13161C Matte Inset / Telemetry Tile
+const C_TERMINAL: D2D1_COLOR_F = rgba(13, 15, 20, 1.0); // #0D0F14 Deep Journal Terminal Well
+const C_HOVER: D2D1_COLOR_F = rgba(31, 35, 44, 1.0); // #1F232C Tactile Hover
 const C_WIN_MIN_HOVER: D2D1_COLOR_F = rgba(31, 34, 42, 1.0); // #1F222A
 const C_WIN_CLOSE_HOVER: D2D1_COLOR_F = rgba(200, 62, 62, 1.0); // #C83E3E Muted Crimson
 const C_DANGER_BG: D2D1_COLOR_F = rgba(38, 22, 24, 1.0);
-const C_DANGER_BORDER: D2D1_COLOR_F = rgba(145, 58, 62, 1.0);
-const C_ACTIVE_BG: D2D1_COLOR_F = rgba(28, 26, 21, 1.0); // Subtle Warm Charcoal Active
-const C_BORDER: D2D1_COLOR_F = rgba(37, 40, 48, 1.0); // #252830 Crisp 1px Hairline
+const C_DANGER_BORDER: D2D1_COLOR_F = rgba(156, 62, 68, 1.0);
+const C_ACTIVE_BG: D2D1_COLOR_F = rgba(31, 28, 22, 1.0); // Warm Obsidian-Gold Active
+const C_BORDER: D2D1_COLOR_F = rgba(38, 42, 52, 1.0); // #262A34 Crisp 1px Hairline
+const C_BORDER_STRONG: D2D1_COLOR_F = rgba(54, 60, 74, 1.0); // #363C4A Architectural Edge
 const C_SIDEBAR_BORDER: D2D1_COLOR_F = rgba(35, 38, 46, 1.0); // #23262E
+const C_SHEEN: D2D1_COLOR_F = rgba(255, 255, 255, 0.055); // Subtle Top-Edge Specular Sheen
 
-const C_GOLD: D2D1_COLOR_F = rgba(229, 169, 60, 1.0); // #E5A93C Warm Gold Accent
-const C_GOLD_HOVER: D2D1_COLOR_F = rgba(240, 186, 82, 1.0); // #F0BA52 Bright Gold
+const C_GOLD: D2D1_COLOR_F = rgba(229, 169, 60, 1.0); // #E5A93C Solar Gold Accent
+const C_GOLD_HOVER: D2D1_COLOR_F = rgba(242, 190, 92, 1.0); // #F2BE5C Luminous Gold
 const C_GOLD_MID: D2D1_COLOR_F = rgba(196, 138, 36, 1.0); // #C48A24 Deep Gold Facet
 const C_GOLD_SHADOW: D2D1_COLOR_F = rgba(158, 109, 24, 1.0); // #9E6D18 Shadow Gold Facet
-const C_GOLD_INK: D2D1_COLOR_F = rgba(13, 14, 16, 1.0); // #0D0E10 Dark Ink on Gold
-const C_GOLD_SUBTLE_BG: D2D1_COLOR_F = rgba(34, 29, 19, 1.0); // Subtle Gold Tint
+const C_GOLD_INK: D2D1_COLOR_F = rgba(13, 14, 16, 1.0); // #0D0E10 Obsidian Ink on Gold
+const C_GOLD_SUBTLE_BG: D2D1_COLOR_F = rgba(36, 30, 20, 1.0); // Warm Gold Tint
 
-const C_DOT_OK: D2D1_COLOR_F = rgba(74, 222, 128, 1.0); // #4ADE80 Subtle Healthy Dot
-const C_DOT_WARN: D2D1_COLOR_F = rgba(229, 169, 60, 1.0); // Warm Gold Warning Dot
-const C_DOT_ERR: D2D1_COLOR_F = rgba(248, 113, 113, 1.0); // #F87171 Muted Error Dot
-const C_DOT_OFF: D2D1_COLOR_F = rgba(75, 80, 92, 1.0); // #4B505C Inactive Dot
+const C_CYAN: D2D1_COLOR_F = rgba(90, 212, 216, 1.0); // #5AD4D8 Refined Prism Cyan
+const C_CYAN_SOFT: D2D1_COLOR_F = rgba(90, 212, 216, 0.11);
+const C_OK_SOFT: D2D1_COLOR_F = rgba(74, 222, 128, 0.11);
+const C_OK_BORDER: D2D1_COLOR_F = rgba(74, 222, 128, 0.42);
+const C_WARN_SOFT: D2D1_COLOR_F = rgba(229, 169, 60, 0.12);
+const C_ERR_SOFT: D2D1_COLOR_F = rgba(248, 113, 113, 0.13);
+
+const C_DOT_OK: D2D1_COLOR_F = rgba(74, 222, 128, 1.0); // #4ADE80 Emerald Healthy
+const C_DOT_WARN: D2D1_COLOR_F = rgba(229, 169, 60, 1.0); // Solar Gold Warning
+const C_DOT_ERR: D2D1_COLOR_F = rgba(248, 113, 113, 1.0); // #F87171 Crimson Error
+const C_DOT_OFF: D2D1_COLOR_F = rgba(75, 80, 92, 1.0); // #4B505C Inactive
 
 const C_TEXT: D2D1_COLOR_F = rgba(240, 242, 245, 1.0); // #F0F2F5 Primary Ink
-const C_TEXT_LABEL: D2D1_COLOR_F = rgba(188, 193, 204, 1.0); // #BCC1CC Clean Setting Label
-const C_TEXT_SEC: D2D1_COLOR_F = rgba(143, 149, 163, 1.0); // #8F95A3 Secondary Ink
-const C_TEXT_MUTED: D2D1_COLOR_F = rgba(92, 97, 110, 1.0); // #5C616E Muted Metadata
+const C_TEXT_LABEL: D2D1_COLOR_F = rgba(190, 196, 208, 1.0); // #BEC4D0 Setting Label
+const C_TEXT_SEC: D2D1_COLOR_F = rgba(145, 151, 166, 1.0); // #9197A6 Secondary Ink
+const C_TEXT_MUTED: D2D1_COLOR_F = rgba(94, 100, 114, 1.0); // #5E6472 Muted Metadata
 const C_WHITE: D2D1_COLOR_F = rgba(255, 255, 255, 1.0);
+
+/// Bitmask of 45°-chamfered corners matching architectural bevel language (mirrored in RTL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChamferCorners(u8);
+
+impl ChamferCorners {
+    const TOP_LEFT: Self = Self(1);
+    const TOP_RIGHT: Self = Self(2);
+    const BOTTOM_RIGHT: Self = Self(4);
+    const BOTTOM_LEFT: Self = Self(8);
+
+    const fn has(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Mirror chamfered corners horizontally for Arabic RTL so every architectural bevel stays symmetrical.
+    const fn mirror_rtl(self, lang: Lang) -> Self {
+        match lang {
+            Lang::En => self,
+            Lang::Ar => {
+                let mut out = 0u8;
+                if self.has(Self::TOP_LEFT) {
+                    out |= Self::TOP_RIGHT.0;
+                }
+                if self.has(Self::TOP_RIGHT) {
+                    out |= Self::TOP_LEFT.0;
+                }
+                if self.has(Self::BOTTOM_LEFT) {
+                    out |= Self::BOTTOM_RIGHT.0;
+                }
+                if self.has(Self::BOTTOM_RIGHT) {
+                    out |= Self::BOTTOM_LEFT.0;
+                }
+                Self(out)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayCtaVisual {
+    Ready,
+    Running,
+    Busy,
+    NeedsSetup,
+}
 
 // ============================================================================
 // Direct2D + DirectWrite Editorial Scene Renderer
@@ -1315,6 +1545,486 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn linear_gradient_brush(
+        &self,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color })
+            .collect();
+        let coll = unsafe {
+            self.rt
+                .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        }
+        .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                X: start.0,
+                Y: start.1,
+            },
+            endPoint: Vector2 { X: end.0, Y: end.1 },
+        };
+        unsafe { self.rt.CreateLinearGradientBrush(&props, None, &coll) }.ok()
+    }
+
+    fn radial_gradient_brush(
+        &self,
+        center: (f32, f32),
+        radius_x: f32,
+        radius_y: f32,
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) -> Option<ID2D1RadialGradientBrush> {
+        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color })
+            .collect();
+        let coll = unsafe {
+            self.rt
+                .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        }
+        .ok()?;
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: Vector2 {
+                X: center.0,
+                Y: center.1,
+            },
+            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+            radiusX: radius_x,
+            radiusY: radius_y,
+        };
+        unsafe { self.rt.CreateRadialGradientBrush(&props, None, &coll) }.ok()
+    }
+
+    /// Build a pixel-crisp 45°-chamfered `ID2D1PathGeometry` with per-corner bevels (RTL-mirrored).
+    fn build_chamfer_path(
+        &self,
+        rect: D2D_RECT_F,
+        cut: f32,
+        corners: ChamferCorners,
+        inset: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 1.0 || h <= 1.0 {
+            return None;
+        }
+        let mirrored = corners.mirror_rtl(self.lang);
+        let c = cut.max(0.0).min(w.min(h) * 0.45);
+        let l = rect.left + inset;
+        let t = rect.top + inset;
+        let r = rect.right - inset;
+        let b = rect.bottom - inset;
+        let k = inset * 0.4142;
+        let at = |corner: ChamferCorners| -> f32 {
+            if mirrored.has(corner) && c > 0.0 {
+                (c - k).max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let tl = at(ChamferCorners::TOP_LEFT);
+        let tr = at(ChamferCorners::TOP_RIGHT);
+        let br = at(ChamferCorners::BOTTOM_RIGHT);
+        let bl = at(ChamferCorners::BOTTOM_LEFT);
+
+        let geo = unsafe { self.d2d.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geo.Open() }.ok()?;
+        let mut pts = Vec::with_capacity(8);
+        pts.push(Vector2 { X: r - tr, Y: t });
+        if tr > 0.0 {
+            pts.push(Vector2 { X: r, Y: t + tr });
+        }
+        pts.push(Vector2 { X: r, Y: b - br });
+        if br > 0.0 {
+            pts.push(Vector2 { X: r - br, Y: b });
+        }
+        pts.push(Vector2 { X: l + bl, Y: b });
+        if bl > 0.0 {
+            pts.push(Vector2 { X: l, Y: b - bl });
+        }
+        pts.push(Vector2 { X: l, Y: t + tl });
+        unsafe {
+            sink.BeginFigure(Vector2 { X: l + tl, Y: t }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+        }
+        Some(geo)
+    }
+
+    fn fill_chamfered_rect(
+        &self,
+        rect: D2D_RECT_F,
+        cut: f32,
+        corners: ChamferCorners,
+        color: D2D1_COLOR_F,
+    ) {
+        if let (Some(geo), Some(b)) = (
+            self.build_chamfer_path(rect, cut, corners, 0.0),
+            self.brush(color),
+        ) {
+            unsafe { self.rt.FillGeometry(&geo, &b, None) };
+        }
+    }
+
+    fn stroke_chamfered_rect(
+        &self,
+        rect: D2D_RECT_F,
+        cut: f32,
+        corners: ChamferCorners,
+        color: D2D1_COLOR_F,
+        width: f32,
+    ) {
+        if let (Some(geo), Some(b)) = (
+            self.build_chamfer_path(rect, cut, corners, width * 0.5),
+            self.brush(color),
+        ) {
+            unsafe { self.rt.DrawGeometry(&geo, &b, width, None) };
+        }
+    }
+
+    fn fill_chamfered_linear_gradient(
+        &self,
+        rect: D2D_RECT_F,
+        cut: f32,
+        corners: ChamferCorners,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        if let (Some(geo), Some(brush)) = (
+            self.build_chamfer_path(rect, cut, corners, 0.0),
+            self.linear_gradient_brush(start, end, stops),
+        ) {
+            unsafe { self.rt.FillGeometry(&geo, &brush, None) };
+        }
+    }
+
+    /// Architectural chamfered surface with subtle 1px top-edge inner highlight sheen.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chamfered_panel(
+        &self,
+        rect: D2D_RECT_F,
+        cut: f32,
+        corners: ChamferCorners,
+        bg: D2D1_COLOR_F,
+        border: D2D1_COLOR_F,
+        border_w: f32,
+        top_sheen: bool,
+    ) {
+        self.fill_chamfered_rect(rect, cut, corners, bg);
+        if top_sheen {
+            let mirrored = corners.mirror_rtl(self.lang);
+            let tl = if mirrored.has(ChamferCorners::TOP_LEFT) {
+                cut
+            } else {
+                0.0
+            };
+            let tr = if mirrored.has(ChamferCorners::TOP_RIGHT) {
+                cut
+            } else {
+                0.0
+            };
+            let x1 = rect.left + tl + 1.0;
+            let x2 = rect.right - tr - 1.0;
+            if x2 > x1 {
+                self.draw_line(x1, rect.top + 1.5, x2, rect.top + 1.5, C_SHEEN, 1.0);
+            }
+        }
+        self.stroke_chamfered_rect(rect, cut, corners, border, border_w);
+    }
+
+    /// Ambient warm-obsidian radial spotlight centered in the upper hero region, fading smoothly
+    /// to 0.0 well before the bottom-outer corner (keeping #101114 canvas pure).
+    fn draw_obsidian_radial_backdrop(&self, rect: D2D_RECT_F) {
+        let cx = match self.lang {
+            Lang::En => rect.left + (rect.right - rect.left) * 0.28,
+            Lang::Ar => rect.right - (rect.right - rect.left) * 0.28,
+        };
+        let cy = rect.top + 86.0;
+        if let Some(brush) = self.radial_gradient_brush(
+            (cx, cy),
+            440.0,
+            240.0,
+            &[
+                (0.0, rgba(229, 169, 60, 0.055)),
+                (0.48, rgba(90, 212, 216, 0.022)),
+                (1.0, rgba(16, 17, 20, 0.0)),
+            ],
+        ) {
+            unsafe { self.rt.FillRectangle(&rect, &brush) };
+        }
+    }
+
+    /// Signature 1.5px LivingPrism hairline top accent rule (`Solar Gold -> Prism Cyan`, RTL-aware).
+    fn draw_prism_accent_rule(&self, x: f32, y: f32, w: f32) {
+        let r = mr(self.lang, x, y, w, 1.5);
+        let (start, end) = match self.lang {
+            Lang::En => ((r.left, r.top), (r.right, r.top)),
+            Lang::Ar => ((r.right, r.top), (r.left, r.top)),
+        };
+        if let Some(brush) = self.linear_gradient_brush(
+            start,
+            end,
+            &[
+                (0.0, rgba(229, 169, 60, 0.92)),
+                (0.36, rgba(229, 169, 60, 0.45)),
+                (0.72, rgba(90, 212, 216, 0.48)),
+                (1.0, rgba(90, 212, 216, 0.06)),
+            ],
+        ) {
+            unsafe { self.rt.FillRectangle(&r, &brush) };
+        }
+    }
+
+    /// Architectural slanted kicker bar (`3px` slanted parallelogram) paired with section heading.
+    fn draw_section_kicker(&self, x: f32, y: f32, w: f32, h: f32, title: &str, accent: D2D1_COLOR_F) {
+        let bar_h = 10.0;
+        let bar_w = 4.0;
+        let slant = 3.0;
+        let by = y + (h - bar_h) * 0.5;
+        let bar_box = mr(self.lang, x, by, bar_w + slant, bar_h);
+        let pts = match self.lang {
+            Lang::En => [
+                (bar_box.left + slant, bar_box.top),
+                (bar_box.right, bar_box.top),
+                (bar_box.right - slant, bar_box.bottom),
+                (bar_box.left, bar_box.bottom),
+            ],
+            Lang::Ar => [
+                (bar_box.left, bar_box.top),
+                (bar_box.right - slant, bar_box.top),
+                (bar_box.right, bar_box.bottom),
+                (bar_box.left + slant, bar_box.bottom),
+            ],
+        };
+        self.fill_quad(pts, accent);
+        self.draw_text(
+            title,
+            mr(self.lang, x + 13.0, y, (w - 13.0).max(20.0), h),
+            10.2,
+            DWRITE_FONT_WEIGHT_BOLD,
+            C_TEXT_SEC,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
+    /// Compact architectural chamfered telemetry badge pill.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_status_badge(
+        &self,
+        rect: D2D_RECT_F,
+        text: &str,
+        fg: D2D1_COLOR_F,
+        bg: D2D1_COLOR_F,
+        border: D2D1_COLOR_F,
+        font_size: f32,
+        force_ltr: bool,
+    ) {
+        self.fill_chamfered_rect(rect, 5.0, ChamferCorners::TOP_RIGHT, bg);
+        self.stroke_chamfered_rect(rect, 5.0, ChamferCorners::TOP_RIGHT, border, 1.0);
+        self.draw_text(
+            text,
+            rect,
+            font_size,
+            DWRITE_FONT_WEIGHT_BOLD,
+            fg,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            force_ltr,
+        );
+    }
+
+    /// Elevated 45°-chamfered hero PLAY CTA button with Solar Gold specular gradient and state feedback.
+    fn draw_play_cta_button(
+        &self,
+        rect: D2D_RECT_F,
+        label: &str,
+        sublabel: &str,
+        visual: PlayCtaVisual,
+        hovered: bool,
+    ) {
+        let cut = 11.0;
+        let corner = ChamferCorners::BOTTOM_RIGHT;
+
+        match visual {
+            PlayCtaVisual::Ready => {
+                // Subtle warm drop-halo underneath the chamfered CTA
+                let halo = D2D_RECT_F {
+                    left: rect.left + 2.0,
+                    top: rect.top + 4.0,
+                    right: rect.right - 2.0,
+                    bottom: rect.bottom + 3.0,
+                };
+                self.fill_chamfered_rect(
+                    halo,
+                    cut,
+                    corner,
+                    rgba(229, 169, 60, if hovered { 0.24 } else { 0.14 }),
+                );
+                let top_c = if hovered {
+                    rgba(250, 206, 114, 1.0)
+                } else {
+                    C_GOLD_HOVER
+                };
+                let mid_c = if hovered { C_GOLD_HOVER } else { C_GOLD };
+                let bot_c = if hovered { C_GOLD } else { C_GOLD_MID };
+                self.fill_chamfered_linear_gradient(
+                    rect,
+                    cut,
+                    corner,
+                    (rect.left, rect.top),
+                    (rect.right, rect.bottom),
+                    &[(0.0, top_c), (0.55, mid_c), (1.0, bot_c)],
+                );
+                // Specular top sheen
+                self.draw_line(
+                    rect.left + 1.0,
+                    rect.top + 1.0,
+                    rect.right - 1.0,
+                    rect.top + 1.0,
+                    rgba(255, 255, 255, 0.34),
+                    1.0,
+                );
+                self.stroke_chamfered_rect(rect, cut, corner, rgba(255, 224, 148, 0.45), 1.0);
+            }
+            PlayCtaVisual::Running => {
+                self.fill_chamfered_linear_gradient(
+                    rect,
+                    cut,
+                    corner,
+                    (rect.left, rect.top),
+                    (rect.left, rect.bottom),
+                    &[(0.0, rgba(25, 56, 42, 1.0)), (1.0, rgba(18, 40, 30, 1.0))],
+                );
+                self.stroke_chamfered_rect(rect, cut, corner, C_DOT_OK, 1.2);
+            }
+            PlayCtaVisual::Busy => {
+                self.fill_chamfered_linear_gradient(
+                    rect,
+                    cut,
+                    corner,
+                    (rect.left, rect.top),
+                    (rect.left, rect.bottom),
+                    &[(0.0, rgba(44, 36, 22, 1.0)), (1.0, rgba(30, 25, 16, 1.0))],
+                );
+                self.stroke_chamfered_rect(rect, cut, corner, C_GOLD, 1.2);
+            }
+            PlayCtaVisual::NeedsSetup => {
+                self.fill_chamfered_linear_gradient(
+                    rect,
+                    cut,
+                    corner,
+                    (rect.left, rect.top),
+                    (rect.left, rect.bottom),
+                    &[(0.0, rgba(27, 30, 38, 1.0)), (1.0, rgba(20, 22, 28, 1.0))],
+                );
+                self.draw_line(
+                    rect.left + 1.0,
+                    rect.top + 1.0,
+                    rect.right - 1.0,
+                    rect.top + 1.0,
+                    C_SHEEN,
+                    1.0,
+                );
+                self.stroke_chamfered_rect(rect, cut, corner, C_BORDER_STRONG, 1.0);
+            }
+        }
+
+        let (main_fg, sub_fg, badge_bg) = match visual {
+            PlayCtaVisual::Ready => (C_GOLD_INK, rgba(24, 20, 14, 0.78), rgba(13, 14, 16, 0.14)),
+            PlayCtaVisual::Running => (C_DOT_OK, rgba(180, 240, 205, 0.85), rgba(74, 222, 128, 0.16)),
+            PlayCtaVisual::Busy => (C_GOLD, rgba(229, 169, 60, 0.80), rgba(229, 169, 60, 0.14)),
+            PlayCtaVisual::NeedsSetup => (C_TEXT_SEC, C_TEXT_MUTED, rgba(255, 255, 255, 0.04)),
+        };
+
+        // Crisp square icon tile on leading edge (left in EN, right in AR)
+        let tile_sz = 30.0;
+        let tile_y = rect.top + (rect.bottom - rect.top - tile_sz) * 0.5;
+        let tile_rect = match self.lang {
+            Lang::En => D2D_RECT_F {
+                left: rect.left + 12.0,
+                top: tile_y,
+                right: rect.left + 12.0 + tile_sz,
+                bottom: tile_y + tile_sz,
+            },
+            Lang::Ar => D2D_RECT_F {
+                left: rect.right - 12.0 - tile_sz,
+                top: tile_y,
+                right: rect.right - 12.0,
+                bottom: tile_y + tile_sz,
+            },
+        };
+        self.fill_rect(tile_rect, badge_bg);
+        let glyph = match (visual, self.lang) {
+            (PlayCtaVisual::Running, _) => "●",
+            (PlayCtaVisual::Busy, _) => "◌",
+            (_, Lang::Ar) => "◀",
+            (_, Lang::En) => "▶",
+        };
+        self.draw_text(
+            glyph,
+            tile_rect,
+            12.0,
+            DWRITE_FONT_WEIGHT_BOLD,
+            main_fg,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+        );
+
+        let text_left = match self.lang {
+            Lang::En => tile_rect.right + 10.0,
+            Lang::Ar => rect.left + 14.0,
+        };
+        let text_right = match self.lang {
+            Lang::En => rect.right - 14.0,
+            Lang::Ar => tile_rect.left - 10.0,
+        };
+        let lbl_rect = D2D_RECT_F {
+            left: text_left,
+            top: rect.top + 7.0,
+            right: text_right,
+            bottom: rect.top + 30.0,
+        };
+        let sub_rect = D2D_RECT_F {
+            left: text_left,
+            top: rect.top + 29.0,
+            right: text_right,
+            bottom: rect.bottom - 6.0,
+        };
+        self.draw_text(
+            label,
+            lbl_rect,
+            14.2,
+            DWRITE_FONT_WEIGHT_BOLD,
+            main_fg,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+        self.draw_text(
+            sublabel,
+            sub_rect,
+            9.4,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            sub_fg,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    }
+
     fn flat_button(
         &self,
         rect: D2D_RECT_F,
@@ -1325,22 +2035,34 @@ impl<'a> Canvas<'a> {
         enabled: bool,
     ) {
         let bg = if !enabled {
-            rgba(20, 22, 27, 0.7)
+            rgba(19, 21, 26, 0.72)
         } else if hovered {
             C_HOVER
         } else {
             style.bg
         };
         let border = if !enabled {
-            rgba(37, 40, 48, 0.5)
+            rgba(38, 42, 52, 0.55)
         } else if hovered {
             C_GOLD
         } else {
             style.border
         };
         let fg = if enabled { style.fg } else { C_TEXT_MUTED };
-        self.fill_round_rect(rect, 4.0, bg);
-        self.stroke_round_rect(rect, 4.0, border, 1.0);
+        let h = rect.bottom - rect.top;
+        let cut = if h >= 28.0 { 5.0 } else { 4.0 };
+        self.fill_chamfered_rect(rect, cut, ChamferCorners::BOTTOM_RIGHT, bg);
+        if enabled {
+            self.draw_line(
+                rect.left + 1.0,
+                rect.top + 1.0,
+                rect.right - 1.0,
+                rect.top + 1.0,
+                rgba(255, 255, 255, if hovered { 0.07 } else { 0.035 }),
+                1.0,
+            );
+        }
+        self.stroke_chamfered_rect(rect, cut, ChamferCorners::BOTTOM_RIGHT, border, 1.0);
         self.draw_text(
             text,
             rect,
@@ -1362,16 +2084,33 @@ impl<'a> Canvas<'a> {
         hovered: bool,
         enabled: bool,
     ) {
-        let bg = if !enabled {
-            C_PANEL
-        } else if hovered {
-            C_GOLD_HOVER
+        let cut = 7.0;
+        if enabled {
+            let c_top = if hovered {
+                rgba(250, 206, 114, 1.0)
+            } else {
+                C_GOLD_HOVER
+            };
+            let c_bot = if hovered { C_GOLD } else { C_GOLD_MID };
+            self.fill_chamfered_linear_gradient(
+                rect,
+                cut,
+                ChamferCorners::BOTTOM_RIGHT,
+                (rect.left, rect.top),
+                (rect.right, rect.bottom),
+                &[(0.0, c_top), (1.0, c_bot)],
+            );
+            self.draw_line(
+                rect.left + 1.0,
+                rect.top + 1.0,
+                rect.right - 1.0,
+                rect.top + 1.0,
+                rgba(255, 255, 255, 0.28),
+                1.0,
+            );
         } else {
-            C_GOLD
-        };
-        self.fill_round_rect(rect, 4.0, bg);
-        if !enabled {
-            self.stroke_round_rect(rect, 4.0, C_BORDER, 1.0);
+            self.fill_chamfered_rect(rect, cut, ChamferCorners::BOTTOM_RIGHT, C_PANEL);
+            self.stroke_chamfered_rect(rect, cut, ChamferCorners::BOTTOM_RIGHT, C_BORDER, 1.0);
         }
         self.draw_text(
             text,
@@ -1384,6 +2123,64 @@ impl<'a> Canvas<'a> {
             false,
             false,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mono_text(
+        &self,
+        text: &str,
+        rect: D2D_RECT_F,
+        font_size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        color: D2D1_COLOR_F,
+        h_align: DWRITE_TEXT_ALIGNMENT,
+        v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+    ) {
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        let Ok(format) = (unsafe {
+            self.dw.CreateTextFormat(
+                w!("Consolas"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                w!("en-US"),
+            )
+        }) else {
+            return;
+        };
+        let _ = unsafe { format.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT) };
+        let _ = unsafe { format.SetTextAlignment(h_align) };
+        let _ = unsafe { format.SetParagraphAlignment(v_align) };
+        let _ = unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) };
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        if let Ok(ellipsis) = unsafe { self.dw.CreateEllipsisTrimmingSign(&format) } {
+            let _ = unsafe { format.SetTrimming(&trimming, Some(&ellipsis)) };
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if let (Ok(layout), Some(brush)) = (
+            unsafe { self.dw.CreateTextLayout(&wide, &format, w, h) },
+            self.brush(color),
+        ) {
+            let _ = unsafe { layout.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT) };
+            unsafe {
+                self.rt.DrawTextLayout(
+                    Vector2 {
+                        X: rect.left,
+                        Y: rect.top,
+                    },
+                    &layout,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1532,6 +2329,8 @@ fn render_scene_animated(
 
     // Subtle vertical slide-in on startup / tab change using D2D transform (zero offscreen layer cost).
     let content_clip = mr(state.lang, SIDEBAR_W, TITLEBAR_H, LOGICAL_W - SIDEBAR_W, LOGICAL_H - TITLEBAR_H);
+    c.draw_obsidian_radial_backdrop(content_clip);
+
     let has_slide = anim.slide_y.abs() > 0.05;
     if has_slide {
         unsafe {
@@ -1553,6 +2352,9 @@ fn render_scene_animated(
             rt.PopAxisAlignedClip();
         }
     }
+
+    // Crisp 1.5px LivingPrism top accent hairline (`Gold -> Cyan` gradient) along content top edge.
+    c.draw_prism_accent_rule(SIDEBAR_W, TITLEBAR_H, LOGICAL_W - SIDEBAR_W);
 
     if anim.fade_dim > 0.005 {
         c.fill_rect(content_clip, rgba(16, 17, 20, anim.fade_dim));
@@ -2003,7 +2805,7 @@ fn draw_sidebar(c: &Canvas<'_>, state: &UiState, nav_indicator_y: f32) {
         DWRITE_TEXT_ALIGNMENT_LEADING
     };
     c.draw_text(
-        "LarpCity · VIctory · Darner · XCL",
+        "LarpCity · VIctory · Kelvaroq · XEL",
         mr(l, 20.0, 628.0, SIDEBAR_W - 32.0, 16.0),
         8.8,
         DWRITE_FONT_WEIGHT_NORMAL,
@@ -2057,7 +2859,7 @@ fn draw_sidebar_utility(
 }
 
 // ============================================================================
-// Tab 1 — Play (Editorial Hero + Verified Profile + Preset + Runtime Summary)
+// Tab 1 — Play (Studio Command Deck + Crash Triage + Readiness Tiles + Presets)
 // ============================================================================
 
 fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
@@ -2065,14 +2867,13 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     let is_ar = l == Lang::Ar;
     let specs = &state.specs;
 
-    // 1. Editorial Hero Header Band (#15171C + 1px bottom hairline)
-    c.fill_rect(
-        mr(l, SIDEBAR_W, TITLEBAR_H, LOGICAL_W - SIDEBAR_W, 226.0),
-        C_HERO,
-    );
-    c.hline(SIDEBAR_W, 264.0, LOGICAL_W - SIDEBAR_W, C_BORDER);
+    // 1. Architectural Hero Command Deck (`y = 38..216`, height `178px`)
+    let hero_rect = mr(l, SIDEBAR_W, TITLEBAR_H, LOGICAL_W - SIDEBAR_W, 178.0);
+    c.fill_rect(hero_rect, C_HERO);
+    c.draw_obsidian_radial_backdrop(hero_rect);
+    c.hline(SIDEBAR_W, 216.0, LOGICAL_W - SIDEBAR_W, C_BORDER);
 
-    // Eyebrow: Verified Hardware Profile badge if matched, else clean "LIVINGPRISM v2.4.1"
+    // Eyebrow with slanted Solar Gold architectural bar
     let eyebrow = if is_ar {
         state
             .recommendation
@@ -2086,10 +2887,26 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             .as_deref()
             .unwrap_or("LIVINGPRISM v2.4.1")
     };
+    let eb_box = mr(l, 244.0, 54.0, 7.0, 10.0);
+    let eb_pts = match l {
+        Lang::En => [
+            (eb_box.left + 3.0, eb_box.top),
+            (eb_box.right, eb_box.top),
+            (eb_box.right - 3.0, eb_box.bottom),
+            (eb_box.left, eb_box.bottom),
+        ],
+        Lang::Ar => [
+            (eb_box.left, eb_box.top),
+            (eb_box.right - 3.0, eb_box.top),
+            (eb_box.right, eb_box.bottom),
+            (eb_box.left + 3.0, eb_box.bottom),
+        ],
+    };
+    c.fill_quad(eb_pts, C_GOLD);
     c.draw_text(
         eyebrow,
-        mr(l, 244.0, 58.0, 480.0, 20.0),
-        10.5,
+        mr(l, 257.0, 50.0, 466.0, 18.0),
+        10.2,
         DWRITE_FONT_WEIGHT_BOLD,
         C_GOLD,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2098,15 +2915,15 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         false,
     );
 
-    // Large crisp editorial Hero Title (30pt Bold — 100% LivingPrism branded)
+    // Hero Display Title (`28pt Bold`)
     c.draw_text(
         if is_ar {
             "محرك LivingPrism"
         } else {
             "LivingPrism Engine"
         },
-        mr(l, 244.0, 80.0, 480.0, 44.0),
-        30.0,
+        mr(l, 244.0, 70.0, 480.0, 38.0),
+        28.0,
         DWRITE_FONT_WEIGHT_BOLD,
         C_TEXT,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2118,7 +2935,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     // Sleek non-intrusive Update Banner / Card (shown ONLY when a newer GitHub release is available or active)
     draw_play_update_card(c, state);
 
-    // Single crisp technical metadata line
+    // Crisp single-line system signature
     let vram_gb = (specs.gpu.vram_mb + 512) / 1024;
     let ram_gb = (specs.ram_total_mb + 512) / 1024;
     let short_gpu = compact_gpu_name(&specs.gpu.name);
@@ -2136,8 +2953,8 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         &meta,
-        mr(l, 244.0, 134.0, 620.0, 22.0),
-        11.5,
+        mr(l, 244.0, 111.0, 620.0, 19.0),
+        11.2,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2146,9 +2963,9 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         !is_ar,
     );
 
-    // Conditional amber/red warning when GPU unsupported, low Windows pagefile, or disk < 10 GB
+    // Conditional non-blocking advisory line (`y = 132..149`) when GPU unsupported, low pagefile, low disk, or NVIDIA DXCache bloat
     if !specs.gpu.arch.is_supported() {
-        c.dot(248.0, 172.0, C_DOT_ERR);
+        c.dot(248.0, 140.0, C_DOT_ERR);
         let msg = if is_ar {
             "هذه البطاقة لا تدعم DXR 1.1 العتادي المطلوب للتشغيل"
         } else {
@@ -2156,21 +2973,21 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         };
         c.draw_text(
             msg,
-            mr(l, 260.0, 162.0, 560.0, 20.0),
-            10.5,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            mr(l, 260.0, 131.0, 600.0, 18.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             C_DOT_ERR,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
             false,
         );
-    } else if let Some(pf_warn) = state.mem_commit.warning_banner(is_ar) {
-        c.dot(248.0, 172.0, C_DOT_WARN);
+    } else if let Some(pf_warn) = state.mem_commit.advisory_banner(specs.gpu.vram_mb, is_ar) {
+        c.dot(248.0, 140.0, C_DOT_WARN);
         c.draw_text(
             &pf_warn,
-            mr(l, 260.0, 162.0, 770.0, 20.0),
-            10.3,
+            mr(l, 260.0, 131.0, 770.0, 18.0),
+            10.0,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             C_GOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2179,7 +2996,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             false,
         );
     } else if specs.disk.low_space_warning {
-        c.dot(248.0, 172.0, C_DOT_WARN);
+        c.dot(248.0, 140.0, C_DOT_WARN);
         let free_gb = specs.disk.free_mb as f64 / 1024.0;
         let msg = if is_ar {
             format!("{free_gb:.1} غيغابايت متاحة — يُنصح بإبقاء 10+ غيغابايت لكاش الشيدرات")
@@ -2188,9 +3005,25 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         };
         c.draw_text(
             &msg,
-            mr(l, 260.0, 162.0, 560.0, 20.0),
-            10.5,
+            mr(l, 260.0, 131.0, 600.0, 18.0),
+            10.2,
             DWRITE_FONT_WEIGHT_NORMAL,
+            C_GOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    } else if specs.gpu.vendor == GpuVendor::Nvidia
+        && state.health.nvidia_dxcache.needs_rotation()
+        && let Some(dx_warn) = state.health.nvidia_dxcache.summary_line(is_ar)
+    {
+        c.dot(248.0, 140.0, C_DOT_WARN);
+        c.draw_text(
+            &dx_warn,
+            mr(l, 260.0, 131.0, 770.0, 18.0),
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             C_GOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2199,9 +3032,9 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
     }
 
-    // Launch readiness line (bottom-left of Hero)
+    // Launch readiness line (`y = 154..172`)
     let ready = state.health.can_launch();
-    c.dot(248.0, 222.0, if ready { C_DOT_OK } else { C_DOT_ERR });
+    c.dot(248.0, 163.0, if ready { C_DOT_OK } else { C_DOT_ERR });
     let ready_txt = if state.game_running {
         if is_ar {
             "اللعبة قيد التشغيل"
@@ -2210,9 +3043,9 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         }
     } else if ready {
         if is_ar {
-            "جاهز للتشغيل"
+            "جاهز للتشغيل · جميع الملفات متحققة"
         } else {
-            "Ready to launch"
+            "Ready to launch · Runtime & game files verified"
         }
     } else if !state.health.has_engine {
         if is_ar {
@@ -2227,18 +3060,17 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         ready_txt,
-        mr(l, 260.0, 212.0, 410.0, 20.0),
-        11.0,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        if ready { C_TEXT_SEC } else { C_DOT_ERR },
+        mr(l, 260.0, 154.0, 408.0, 18.0),
+        10.8,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        if ready { C_TEXT_LABEL } else { C_DOT_ERR },
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         false,
         false,
     );
 
-    // Compact official runtime setup action / live download progress / external-save hint
-    // (zero clutter for fully installed setups that already have saves).
+    // Contextual helper strip (`y = 178..204`)
     let missing_rt = state
         .health
         .missing_required_runtimes(state.specs.gpu.vendor);
@@ -2256,8 +3088,8 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         };
         c.draw_text(
             stage,
-            mr(l, 244.0, 232.0, 322.0, 16.0),
-            9.8,
+            mr(l, 244.0, 177.0, 314.0, 15.0),
+            9.6,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             C_GOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2265,10 +3097,10 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             false,
             false,
         );
-        c.fill_round_rect(mr(l, 244.0, 251.0, 322.0, 5.0), 2.5, C_BG);
-        c.fill_round_rect(mr(l, 244.0, 251.0, 322.0 * ratio, 5.0), 2.5, C_GOLD);
+        c.fill_rect(mr(l, 244.0, 196.0, 314.0, 5.0), C_BG);
+        c.fill_rect(mr(l, 244.0, 196.0, 314.0 * ratio, 5.0), C_GOLD);
         c.flat_button(
-            mr(l, 576.0, 232.0, 94.0, 26.0),
+            mr(l, 566.0, 178.0, 94.0, 26.0),
             if is_ar { "إلغاء" } else { "Cancel" },
             flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
             10.2,
@@ -2277,14 +3109,14 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
     } else if !missing_rt.is_empty() {
         c.flat_button(
-            mr(l, 244.0, 232.0, 176.0, 26.0),
+            mr(l, 244.0, 178.0, 176.0, 26.0),
             if is_ar {
                 "تجهيز المكتبات تلقائياً"
             } else {
                 "Setup Runtimes"
             },
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
-            10.4,
+            10.2,
             state.hovered == Some(ControlId::BtnSetupMissingRuntimes),
             !state.game_running && !state.is_updating(),
         );
@@ -2296,9 +3128,9 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         };
         c.draw_text(
             &miss_txt,
-            mr(l, 428.0, 235.0, 244.0, 20.0),
-            10.2,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            mr(l, 428.0, 181.0, 236.0, 20.0),
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             C_GOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2307,7 +3139,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
     } else if state.needs_nvidia_heap_banner() {
         c.flat_button(
-            mr(l, 244.0, 232.0, 194.0, 26.0),
+            mr(l, 244.0, 178.0, 194.0, 26.0),
             if is_ar {
                 "رفع ذاكرة الشيدر (2048 MB)"
             } else {
@@ -2352,8 +3184,8 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         };
         c.draw_text(
             &warn_txt,
-            mr(l, 446.0, 235.0, 228.0, 20.0),
-            10.0,
+            mr(l, 446.0, 181.0, 220.0, 20.0),
+            9.8,
             DWRITE_FONT_WEIGHT_NORMAL,
             C_GOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2364,7 +3196,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
     } else if state.active_save.is_none()
         && let Some(top_ext) = state.external_saves.first()
     {
-        c.dot(248.0, 244.0, C_GOLD);
+        c.dot(248.0, 190.0, C_GOLD);
         let hint = if is_ar {
             format!(
                 "تم رصد تخزينة خارجية ({}) — استوردها من المودات والتعريب",
@@ -2378,8 +3210,8 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         };
         c.draw_text(
             &hint,
-            mr(l, 260.0, 234.0, 415.0, 20.0),
-            10.2,
+            mr(l, 260.0, 180.0, 405.0, 20.0),
+            10.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             C_GOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2389,30 +3221,37 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
     }
 
-    // Console Profile Segmented Control (Series X | Series S)
-    let seg_outer = mr(l, 686.0, 200.0, 166.0, 44.0);
-    c.fill_round_rect(seg_outer, 4.0, C_BG);
-    c.stroke_round_rect(seg_outer, 4.0, C_BORDER, 1.0);
+    // Architectural Console Profile Segmented Control (Series X | Series S) (`674..840`, `156..202`)
+    let seg_outer = mr(l, 674.0, 156.0, 166.0, 46.0);
+    c.draw_chamfered_panel(
+        seg_outer,
+        6.0,
+        ChamferCorners::TOP_RIGHT,
+        C_BG,
+        C_BORDER_STRONG,
+        1.0,
+        false,
+    );
     for (prof, cid, x) in [
-        (ConsoleProfile::SeriesX, ControlId::BtnProfileSeriesX, 689.0f32),
-        (ConsoleProfile::SeriesS, ControlId::BtnProfileSeriesS, 770.0f32),
+        (ConsoleProfile::SeriesX, ControlId::BtnProfileSeriesX, 677.0f32),
+        (ConsoleProfile::SeriesS, ControlId::BtnProfileSeriesS, 758.0f32),
     ] {
-        let r = mr(l, x, 203.0, 79.0, 38.0);
+        let r = mr(l, x, 159.0, 79.0, 40.0);
         let active = state.console_profile == prof;
         let hovered = !state.game_running
             && !state.nv_heap_launch_pending
             && !state.is_updating()
             && state.hovered == Some(cid);
         if active {
-            c.fill_round_rect(r, 3.0, C_ACTIVE_BG);
-            c.stroke_round_rect(r, 3.0, C_GOLD, 1.0);
+            c.fill_chamfered_rect(r, 4.0, ChamferCorners::TOP_RIGHT, C_ACTIVE_BG);
+            c.stroke_chamfered_rect(r, 4.0, ChamferCorners::TOP_RIGHT, C_GOLD, 1.0);
         } else if hovered {
-            c.fill_round_rect(r, 3.0, C_HOVER);
+            c.fill_rect(r, C_HOVER);
         }
         c.draw_text(
             prof.label(),
             r,
-            11.5,
+            11.4,
             if active {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD
             } else {
@@ -2426,81 +3265,127 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
     }
 
-    // Solid Warm Gold PLAY Button
-    let play_rect = mr(l, 866.0, 198.0, 178.0, 48.0);
-    let can_play = !state.game_running
-        && !state.is_downloading()
-        && !state.is_updating()
-        && !state.cache_pruning
-        && !state.nv_heap_launch_pending
-        && ready;
-    let play_lbl = if state.game_running {
-        if is_ar { "قيد التشغيل" } else { "RUNNING" }
-    } else if state.nv_heap_launch_pending {
-        if is_ar { "جارٍ التجهيز" } else { "PREPARING" }
-    } else if is_ar {
-        "تشغيل  ◀"
+    // Elevated 45°-Chamfered Primary PLAY CTA Button (`852..1044`, `152..204`)
+    let play_rect = mr(l, 852.0, 152.0, 192.0, 52.0);
+    let busy = state.is_downloading()
+        || state.is_updating()
+        || state.cache_pruning
+        || state.dxcache_repairing
+        || state.nv_heap_launch_pending;
+    let can_play = !state.game_running && !busy && ready;
+    let cta_visual = if state.game_running {
+        PlayCtaVisual::Running
+    } else if busy {
+        PlayCtaVisual::Busy
+    } else if ready {
+        PlayCtaVisual::Ready
     } else {
-        "▶  PLAY"
+        PlayCtaVisual::NeedsSetup
     };
-    c.solid_gold_button(
+    let (play_lbl, play_sub) = match cta_visual {
+        PlayCtaVisual::Ready => (
+            if is_ar { "تشغيل" } else { "PLAY" },
+            if is_ar {
+                match state.console_profile {
+                    ConsoleProfile::SeriesX => "جاهز · Series X",
+                    ConsoleProfile::SeriesS => "جاهز · Series S",
+                }
+            } else {
+                match state.console_profile {
+                    ConsoleProfile::SeriesX => "Ready · Series X",
+                    ConsoleProfile::SeriesS => "Ready · Series S",
+                }
+            },
+        ),
+        PlayCtaVisual::Running => (
+            if is_ar { "قيد التشغيل" } else { "RUNNING" },
+            if is_ar { "الجلسة نشطة" } else { "Session active" },
+        ),
+        PlayCtaVisual::Busy => (
+            if is_ar { "جارٍ التجهيز" } else { "PREPARING" },
+            if is_ar { "يرجى الانتظار" } else { "Please wait" },
+        ),
+        PlayCtaVisual::NeedsSetup => (
+            if is_ar { "تشغيل" } else { "PLAY" },
+            if is_ar { "يلزم تحديد اللعبة" } else { "Setup required" },
+        ),
+    };
+    c.draw_play_cta_button(
         play_rect,
         play_lbl,
-        14.5,
+        play_sub,
+        cta_visual,
         can_play && state.hovered == Some(ControlId::BtnPlay),
-        can_play,
     );
 
-    // 2. Middle Section — Performance Preset
-    c.draw_text(
+    // 2. Actionable Last-Session / Crash Triage Strip (`y = 226..264`, height `38px`)
+    draw_play_crash_triage_strip(c, state);
+
+    // 3. Hardware & System Readiness Telemetry Strip (4 compact chamfered tiles, `y = 274..346`)
+    draw_play_readiness_tiles(c, state);
+
+    // 4. Performance Preset Section (`y = 356..466`)
+    c.draw_section_kicker(
+        244.0,
+        360.0,
+        320.0,
+        20.0,
         if is_ar {
             "ملف الأداء"
         } else {
             "PERFORMANCE PRESET"
         },
-        mr(l, 244.0, 284.0, 320.0, 20.0),
-        10.5,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_GOLD,
     );
     c.flat_button(
-        mr(l, 924.0, 280.0, 120.0, 30.0),
+        mr(l, 924.0, 356.0, 120.0, 28.0),
         if is_ar { "تطبيق" } else { "Apply" },
         flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
-        11.5,
+        11.2,
         state.hovered == Some(ControlId::BtnApplySmart),
         true,
     );
 
     let presets = [
         (Preset::MaxFps, ControlId::BtnPresetMaxFps, 244.0f32),
-        (Preset::Balanced, ControlId::BtnPresetBalanced, 516.0f32),
-        (Preset::UltraRr, ControlId::BtnPresetUltraRr, 788.0f32),
+        (Preset::Balanced, ControlId::BtnPresetBalanced, 515.0f32),
+        (Preset::UltraRr, ControlId::BtnPresetUltraRr, 786.0f32),
     ];
     for (preset, cid, x) in presets {
-        let rect = mr(l, x, 320.0, 256.0, 84.0);
+        let rect = mr(l, x, 392.0, 258.0, 74.0);
         let selected = state.preset == preset;
         let hovered = state.hovered == Some(cid);
-        let bg = if selected {
-            C_ACTIVE_BG
-        } else if hovered {
-            C_HOVER
+        if selected {
+            c.fill_chamfered_linear_gradient(
+                rect,
+                10.0,
+                ChamferCorners::TOP_RIGHT,
+                (rect.left, rect.top),
+                (rect.left, rect.bottom),
+                &[(0.0, rgba(40, 34, 22, 1.0)), (1.0, rgba(24, 22, 19, 1.0))],
+            );
+            c.stroke_chamfered_rect(rect, 10.0, ChamferCorners::TOP_RIGHT, C_GOLD, 1.4);
+            // Crisp top accent bar on selected preset
+            c.fill_rect(mr(l, x + 1.0, 392.0, 56.0, 2.5), C_GOLD);
         } else {
-            C_PANEL
-        };
-        let border = if selected { C_GOLD } else { C_BORDER };
-        c.fill_round_rect(rect, 4.0, bg);
-        c.stroke_round_rect(rect, 4.0, border, if selected { 1.5 } else { 1.0 });
+            let bg = if hovered { C_HOVER } else { C_PANEL };
+            let border = if hovered { C_BORDER_STRONG } else { C_BORDER };
+            c.draw_chamfered_panel(
+                rect,
+                10.0,
+                ChamferCorners::TOP_RIGHT,
+                bg,
+                border,
+                1.0,
+                true,
+            );
+        }
 
         let title = preset_editorial_title(preset, is_ar);
         c.draw_text(
             title,
-            mr(l, x + 16.0, 333.0, 130.0, 22.0),
-            13.5,
+            mr(l, x + 16.0, 404.0, 134.0, 20.0),
+            13.2,
             DWRITE_FONT_WEIGHT_BOLD,
             C_TEXT,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2510,15 +3395,13 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
 
         if preset == Preset::Balanced {
-            c.draw_text(
-                if is_ar { "موصى به" } else { "Recommended" },
-                mr(l, x + 146.0, 335.0, 94.0, 18.0),
-                9.8,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            c.draw_status_badge(
+                mr(l, x + 152.0, 405.0, 88.0, 18.0),
+                if is_ar { "موصى به" } else { "RECOMMENDED" },
                 C_GOLD,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
+                C_WARN_SOFT,
+                rgba(229, 169, 60, 0.45),
+                8.4,
                 false,
             );
         }
@@ -2526,10 +3409,10 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         let spec_line = preset_factual_summary(specs, preset, &state.amdnr, is_ar);
         c.draw_text(
             &spec_line,
-            mr(l, x + 16.0, 363.0, 224.0, 24.0),
-            10.8,
+            mr(l, x + 16.0, 432.0, 226.0, 22.0),
+            10.5,
             DWRITE_FONT_WEIGHT_NORMAL,
-            C_TEXT_SEC,
+            if selected { C_TEXT_LABEL } else { C_TEXT_SEC },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -2537,32 +3420,40 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         );
     }
 
-    // 3. Bottom Section — Runtime Summary (4 clean flat hairline rows, ZERO pills)
-    c.draw_text(
+    // 5. Compact Runtime & Addons Summary (`y = 478..646`)
+    c.draw_section_kicker(
+        244.0,
+        478.0,
+        320.0,
+        18.0,
         if is_ar {
             "ملخص التشغيل"
         } else {
             "RUNTIME SUMMARY"
         },
-        mr(l, 244.0, 428.0, 320.0, 20.0),
-        10.5,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_CYAN,
     );
 
-    let table_rect = mr(l, 244.0, 456.0, 800.0, 152.0);
-    c.fill_round_rect(table_rect, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(table_rect, 4.0, C_BORDER, 1.0);
+    let table_rect = mr(l, 244.0, 502.0, 800.0, 144.0);
+    c.draw_chamfered_panel(
+        table_rect,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
 
     let ws_tag = state.health.workspace_mode.label(is_ar);
     let eng_val = if state.health.has_engine {
         match (
-            state.health.play_log.last_fps,
-            state.health.play_log.last_vram_used_mb,
+            state.health.play_log.last_fps.or(state.last_triage.last_fps),
+            state
+                .health
+                .play_log
+                .last_vram_used_mb
+                .or(state.last_triage.last_vram_used_mb),
         ) {
             (Some(fps), Some(vram)) => {
                 let vgb = vram as f32 / 1024.0;
@@ -2664,7 +3555,7 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
 
     draw_summary_row(
         c,
-        456.0,
+        502.0,
         if is_ar { "المحرك" } else { "Engine" },
         &eng_val,
         Some(if state.health.has_engine {
@@ -2674,11 +3565,11 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         }),
         false,
     );
-    c.hline(244.0, 494.0, 800.0, C_BORDER);
+    c.hline(244.0, 538.0, 800.0, C_BORDER);
 
     draw_summary_row(
         c,
-        494.0,
+        538.0,
         if is_ar {
             "تنقية تتبع الأشعة"
         } else {
@@ -2700,21 +3591,21 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
         }),
         state.amdnr.is_installed() && !(is_ar && state.amdnr.has_incomplete_components()),
     );
-    c.hline(244.0, 532.0, 800.0, C_BORDER);
+    c.hline(244.0, 574.0, 800.0, C_BORDER);
 
     draw_summary_row(
         c,
-        532.0,
+        574.0,
         if is_ar { "الإضافات" } else { "Addons" },
         &addons_val,
         None,
         !is_ar,
     );
-    c.hline(244.0, 570.0, 800.0, C_BORDER);
+    c.hline(244.0, 610.0, 800.0, C_BORDER);
 
     draw_summary_row(
         c,
-        570.0,
+        610.0,
         if is_ar { "مجلد اللعبة" } else { "Game Folder" },
         &gd_val,
         Some(if state.health.game_dir_valid {
@@ -2723,6 +3614,465 @@ fn draw_play_tab(c: &Canvas<'_>, state: &UiState) {
             C_DOT_ERR
         }),
         state.health.game_dir.is_some(),
+    );
+}
+
+fn draw_play_crash_triage_strip(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let strip = mr(l, 244.0, 226.0, 800.0, 38.0);
+    let show_incident = state.last_triage.is_incident() && !state.crash_banner_dismissed;
+
+    if show_incident {
+        let is_crit = state.last_triage.severity == CrashSeverity::Critical;
+        let (bg, border, accent, badge_bg) = if is_crit {
+            (rgba(36, 20, 23, 1.0), C_DANGER_BORDER, C_DOT_ERR, C_ERR_SOFT)
+        } else {
+            (rgba(34, 28, 18, 1.0), C_GOLD, C_GOLD, C_WARN_SOFT)
+        };
+        c.draw_chamfered_panel(strip, 8.0, ChamferCorners::TOP_RIGHT, bg, border, 1.0, true);
+        c.fill_rect(mr(l, 244.0, 226.0, 3.0, 38.0), accent);
+
+        c.draw_status_badge(
+            mr(l, 256.0, 235.0, 88.0, 20.0),
+            state.last_triage.badge_label(is_ar),
+            accent,
+            badge_bg,
+            border,
+            8.8,
+            !is_ar,
+        );
+        let headline = state.last_triage.headline(is_ar);
+        c.draw_text(
+            &headline,
+            mr(l, 354.0, 227.0, 434.0, 36.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            C_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+        c.flat_button(
+            mr(l, 796.0, 233.0, 142.0, 24.0),
+            if is_ar {
+                "فتح التقرير / اللوق"
+            } else {
+                "Open Crash Report"
+            },
+            flat(
+                if is_crit { C_DANGER_BG } else { C_GOLD_SUBTLE_BG },
+                border,
+                accent,
+            ),
+            9.8,
+            state.hovered == Some(ControlId::BtnOpenCrashReport),
+            true,
+        );
+        c.flat_button(
+            mr(l, 946.0, 233.0, 88.0, 24.0),
+            if is_ar { "إخفاء" } else { "Dismiss" },
+            flat(C_PANEL, C_BORDER, C_TEXT_SEC),
+            9.8,
+            state.hovered == Some(ControlId::BtnDismissCrashBanner),
+            true,
+        );
+    } else {
+        // Calm obsidian-emerald ready/clean status bar (never noisy!)
+        let is_clean = state.last_triage.severity == CrashSeverity::Clean;
+        let accent = if is_clean { C_DOT_OK } else { C_CYAN };
+        let badge_bg = if is_clean { C_OK_SOFT } else { C_CYAN_SOFT };
+        let badge_border = if is_clean {
+            C_OK_BORDER
+        } else {
+            rgba(90, 212, 216, 0.38)
+        };
+        c.draw_chamfered_panel(
+            strip,
+            8.0,
+            ChamferCorners::TOP_RIGHT,
+            rgba(18, 22, 26, 1.0),
+            rgba(36, 48, 46, 1.0),
+            1.0,
+            true,
+        );
+        c.fill_rect(mr(l, 244.0, 226.0, 3.0, 38.0), accent);
+        c.draw_status_badge(
+            mr(l, 256.0, 235.0, 72.0, 20.0),
+            if state.crash_banner_dismissed {
+                if is_ar { "جاهز" } else { "READY" }
+            } else {
+                state.last_triage.badge_label(is_ar)
+            },
+            accent,
+            badge_bg,
+            badge_border,
+            8.8,
+            !is_ar,
+        );
+        let headline = if state.crash_banner_dismissed {
+            if is_ar {
+                "جاهز للتشغيل · يمكنك مراجعة سجل المحرك الكامل من تبويب المحرك وحول"
+            } else {
+                "Ready to launch · Full session logs remain available in Runtime & About"
+            }
+            .to_string()
+        } else {
+            state.last_triage.headline(is_ar)
+        };
+        c.draw_text(
+            &headline,
+            mr(l, 338.0, 227.0, 530.0, 36.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_TEXT_LABEL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+        let right_meta = if is_ar {
+            format!(
+                "\u{2066}{}\u{2069} شيدر \u{200F}·\u{200F} {}",
+                state.health.shader_count,
+                state.health.workspace_mode.label(true)
+            )
+        } else {
+            format!(
+                "{} shaders · {}",
+                state.health.shader_count,
+                state.health.workspace_mode.label(false)
+            )
+        };
+        c.draw_text(
+            &right_meta,
+            mr(l, 872.0, 227.0, 158.0, 36.0),
+            9.6,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            C_TEXT_MUTED,
+            if is_ar {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            } else {
+                DWRITE_TEXT_ALIGNMENT_TRAILING
+            },
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            !is_ar,
+        );
+    }
+}
+
+fn draw_play_readiness_tiles(c: &Canvas<'_>, state: &UiState) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let specs = &state.specs;
+    let y = 274.0;
+    let h = 72.0;
+    let w = 191.0;
+
+    // Tile 1: GPU & VRAM Tier
+    let vram_gb = (specs.gpu.vram_mb + 512) / 1024;
+    let tier_lbl = if !specs.gpu.arch.is_supported() {
+        if is_ar { "غير مدعوم" } else { "Unsupported" }
+    } else if specs.gpu.vram_mb >= 14_000 {
+        if is_ar { "فئة ألترا" } else { "Ultra Tier" }
+    } else if specs.gpu.vram_mb >= 10_000 {
+        if is_ar { "فئة عالية" } else { "High Tier" }
+    } else {
+        if is_ar { "فئة متوازنة" } else { "Balanced Tier" }
+    };
+    let t1_val = compact_gpu_name(&specs.gpu.name);
+    let t1_sub = if is_ar {
+        format!(
+            "\u{202A}{vram_gb} GB\u{202C} \u{200F}·\u{200F} \u{202A}{}\u{202C} \u{200F}·\u{200F} {tier_lbl}",
+            specs.gpu.arch.badge_label()
+        )
+    } else {
+        format!("{vram_gb} GB · {} · {tier_lbl}", specs.gpu.arch.badge_label())
+    };
+    let t1_dot = if specs.gpu.arch.is_supported() {
+        C_DOT_OK
+    } else {
+        C_DOT_ERR
+    };
+    draw_telemetry_tile(
+        c,
+        244.0,
+        y,
+        w,
+        h,
+        if is_ar { "البطاقة والذاكرة" } else { "GPU & VRAM TIER" },
+        &t1_val,
+        &t1_sub,
+        t1_dot,
+        true,
+        !is_ar,
+    );
+
+    // Tile 2: Pagefile / Commit Headroom
+    let commit_gb = state.mem_commit.commit_limit_mb as f64 / 1024.0;
+    let need_gb = crate::hardware::recommended_commit_limit_mb(specs.gpu.vram_mb) as f64 / 1024.0;
+    let pf_low = state.health.pagefile_advisory.is_some() || state.mem_commit.low_pagefile_warning;
+    let (t2_val, t2_sub, t2_dot) = if state.mem_commit.commit_limit_mb == 0 {
+        (
+            if is_ar { "تلقائي" } else { "System-Managed" }.to_string(),
+            if is_ar { "فحص الذاكرة الافتراضية" } else { "Virtual memory preflight" }.to_string(),
+            C_DOT_OFF,
+        )
+    } else if pf_low {
+        (
+            if is_ar {
+                format!("\u{2066}{commit_gb:.1} GB\u{2069} منخفض")
+            } else {
+                format!("{commit_gb:.1} GB Commit")
+            },
+            if is_ar {
+                format!("الموصى به فوق \u{2066}{need_gb:.0} GB\u{2069}")
+            } else {
+                format!("Rec ≥ {need_gb:.0} GB · Advisory")
+            },
+            C_DOT_WARN,
+        )
+    } else {
+        (
+            if is_ar {
+                format!("\u{2066}{commit_gb:.1} GB\u{2069} متاحة")
+            } else {
+                format!("{commit_gb:.1} GB Commit")
+            },
+            if is_ar {
+                format!("سليم (فوق \u{2066}{need_gb:.0} GB\u{2069})")
+            } else {
+                format!("Headroom OK (≥ {need_gb:.0} GB)")
+            },
+            C_DOT_OK,
+        )
+    };
+    draw_telemetry_tile(
+        c,
+        447.0,
+        y,
+        w,
+        h,
+        if is_ar {
+            "الذاكرة الافتراضية"
+        } else {
+            "PAGEFILE HEADROOM"
+        },
+        &t2_val,
+        &t2_sub,
+        t2_dot,
+        !is_ar,
+        !is_ar,
+    );
+
+    // Tile 3: NVIDIA DXCache Health (NVIDIA-only) or calm Shader Cache status on AMD/Intel
+    let (t3_kicker, t3_val, t3_sub, t3_dot, t3_val_ltr) = if specs.gpu.vendor == GpuVendor::Nvidia {
+        let dx = state.health.nvidia_dxcache;
+        let cap_gb = dx.threshold_gb();
+        let sz = format_gb_short(if dx.needs_rotation() {
+            dx.largest_active_bytes
+        } else {
+            dx.active_bytes
+        });
+        if dx.needs_rotation() {
+            (
+                if is_ar { "كاش NVIDIA DXCache" } else { "NVIDIA DXCACHE" },
+                format!("{sz} > {cap_gb} GB"),
+                if is_ar {
+                    "يُنصح بالتدوير من المحرك"
+                } else {
+                    "Oversized · Repair in Runtime"
+                }
+                .to_string(),
+                C_DOT_WARN,
+                true,
+            )
+        } else {
+            (
+                if is_ar { "كاش NVIDIA DXCache" } else { "NVIDIA DXCACHE" },
+                format!("{sz} / {cap_gb} GB"),
+                if is_ar {
+                    "سليم ضمن الحد الآمن"
+                } else {
+                    "Clean · Auto-cap healthy"
+                }
+                .to_string(),
+                C_DOT_OK,
+                true,
+            )
+        }
+    } else {
+        let cap = state.tweaks.shader_cache_cap;
+        let over = state.cache_stats.exceeds_cap(cap);
+        let sz = format_gb_short(state.cache_stats.total_bytes);
+        let cap_lbl = cap.label(is_ar);
+        (
+            if is_ar { "كاش الشيدرز" } else { "SHADER CACHE" },
+            if is_ar {
+                format!("\u{2066}{sz}\u{2069} · سليم")
+            } else {
+                format!("{sz} · Healthy")
+            },
+            if is_ar {
+                format!("الحد التلقائي: {cap_lbl}")
+            } else {
+                format!("Auto-Cap: {cap_lbl} · Protected")
+            },
+            if over { C_DOT_WARN } else { C_DOT_OK },
+            !is_ar,
+        )
+    };
+    draw_telemetry_tile(
+        c,
+        650.0,
+        y,
+        w,
+        h,
+        t3_kicker,
+        &t3_val,
+        &t3_sub,
+        t3_dot,
+        t3_val_ltr,
+        false,
+    );
+
+    // Tile 4: Active Graphics Pipeline (Upscaler / FG / RR / Low Latency)
+    let up_lbl = state.gfx.upscaler.label(is_ar);
+    let fg_lbl = match state.gfx.frame_generation {
+        crate::graphics::FrameGenChoice::Off => {
+            if is_ar { "بدون FG" } else { "FG Off" }
+        }
+        crate::graphics::FrameGenChoice::X2 => "FG 2x",
+        crate::graphics::FrameGenChoice::X3 => "FG 3x",
+        crate::graphics::FrameGenChoice::X4 => "FG 4x",
+    };
+    let t4_val = format!("{up_lbl} · {fg_lbl}");
+    let q_lbl = state.gfx.upscaler_quality.label(is_ar);
+    let extra_tag = match state.gfx.ray_reconstruction {
+        crate::graphics::RayReconChoice::FsrRr121 => "FSR-RR",
+        crate::graphics::RayReconChoice::DaniRr09 => "Dani-RR",
+        crate::graphics::RayReconChoice::DlssRr => "DLSS-RR",
+        crate::graphics::RayReconChoice::Off => {
+            if specs.gpu.vendor == GpuVendor::Amd && state.amdnr.is_installed() {
+                "Mochi"
+            } else if !matches!(state.gfx.low_latency, crate::graphics::LowLatencyChoice::Off) {
+                state.gfx.low_latency.label(is_ar)
+            } else {
+                state.gfx.resolution.label(is_ar)
+            }
+        }
+    };
+    let t4_sub = if is_ar {
+        let extra_has_ar = extra_tag
+            .chars()
+            .any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch));
+        if extra_has_ar {
+            format!("{q_lbl} \u{200F}·\u{200F} {extra_tag}")
+        } else {
+            format!("{q_lbl} \u{200F}·\u{200F} \u{202A}{extra_tag}\u{202C}")
+        }
+    } else {
+        format!("{q_lbl} · {extra_tag}")
+    };
+    let t4_dot = if !matches!(
+        state.gfx.ray_reconstruction,
+        crate::graphics::RayReconChoice::Off
+    ) {
+        C_GOLD
+    } else if !matches!(
+        state.gfx.frame_generation,
+        crate::graphics::FrameGenChoice::Off
+    ) {
+        C_CYAN
+    } else {
+        C_DOT_OK
+    };
+    draw_telemetry_tile(
+        c,
+        853.0,
+        y,
+        w,
+        h,
+        if is_ar { "مسار الرسوميات" } else { "ACTIVE PIPELINE" },
+        &t4_val,
+        &t4_sub,
+        t4_dot,
+        !is_ar,
+        !is_ar,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_telemetry_tile(
+    c: &Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    kicker: &str,
+    value: &str,
+    sub: &str,
+    dot_color: D2D1_COLOR_F,
+    force_val_ltr: bool,
+    force_sub_ltr: bool,
+) {
+    let l = c.lang;
+    let is_ar = l == Lang::Ar;
+    let rect = mr(l, x, y, w, h);
+    c.draw_chamfered_panel(
+        rect,
+        8.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
+    c.dot(x + 15.0, y + 16.0, dot_color);
+    c.draw_text(
+        kicker,
+        mr(l, x + 24.0, y + 8.0, w - 34.0, 15.0),
+        8.6,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        false,
+    );
+    let val_align = if is_ar && force_val_ltr {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    };
+    c.draw_text(
+        value,
+        mr(l, x + 12.0, y + 26.0, w - 24.0, 21.0),
+        12.0,
+        DWRITE_FONT_WEIGHT_BOLD,
+        C_TEXT,
+        val_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        force_val_ltr,
+    );
+    let sub_align = if is_ar && force_sub_ltr {
+        DWRITE_TEXT_ALIGNMENT_TRAILING
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    };
+    c.draw_text(
+        sub,
+        mr(l, x + 12.0, y + 48.0, w - 24.0, 16.0),
+        9.4,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        C_TEXT_SEC,
+        sub_align,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false,
+        force_sub_ltr,
     );
 }
 
@@ -2752,16 +4102,18 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
     match &state.update {
         UpdateUiState::Available(rel) | UpdateUiState::ApplyFailed { release: rel, .. } => {
             let is_failed = matches!(state.update, UpdateUiState::ApplyFailed { .. });
-            let card = mr(l, 738.0, 50.0, 306.0, 76.0);
-            c.fill_round_rect(card, 4.0, C_ACTIVE_BG);
-            c.stroke_round_rect(
+            let card = mr(l, 738.0, 46.0, 306.0, 68.0);
+            c.draw_chamfered_panel(
                 card,
-                4.0,
+                8.0,
+                ChamferCorners::TOP_RIGHT,
+                C_ACTIVE_BG,
                 if is_failed { C_DANGER_BORDER } else { C_GOLD },
                 1.0,
+                true,
             );
             c.fill_rect(
-                mr(l, 738.0, 50.0, 3.0, 76.0),
+                mr(l, 738.0, 46.0, 3.0, 68.0),
                 if is_failed { C_DOT_ERR } else { C_GOLD },
             );
 
@@ -2778,8 +4130,8 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
             };
             c.draw_text(
                 &title,
-                mr(l, 750.0, 56.0, 224.0, 20.0),
-                10.6,
+                mr(l, 750.0, 52.0, 224.0, 18.0),
+                10.4,
                 DWRITE_FONT_WEIGHT_BOLD,
                 if is_failed { C_DOT_ERR } else { C_GOLD },
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2792,8 +4144,8 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
             if !size_lbl.is_empty() {
                 c.draw_text(
                     &size_lbl,
-                    mr(l, 976.0, 56.0, 58.0, 20.0),
-                    9.8,
+                    mr(l, 976.0, 52.0, 58.0, 18.0),
+                    9.6,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     C_TEXT_SEC,
                     if is_ar {
@@ -2809,21 +4161,21 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
 
             let can_upd = state.can_start_update();
             c.solid_gold_button(
-                mr(l, 750.0, 86.0, 138.0, 28.0),
+                mr(l, 750.0, 80.0, 138.0, 26.0),
                 if is_ar { "تحديث الآن" } else { "Update Now" },
-                10.8,
+                10.4,
                 can_upd && state.hovered == Some(ControlId::BtnUpdateNow),
                 can_upd,
             );
             c.flat_button(
-                mr(l, 896.0, 86.0, 138.0, 28.0),
+                mr(l, 896.0, 80.0, 138.0, 26.0),
                 if is_ar {
                     "تفاصيل التحديث"
                 } else {
                     "Release Notes"
                 },
                 flat(C_PANEL, C_BORDER, C_TEXT),
-                10.4,
+                10.2,
                 state.hovered == Some(ControlId::BtnUpdateReleaseNotes),
                 true,
             );
@@ -2835,16 +4187,23 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
             total_bytes,
             ..
         } => {
-            let card = mr(l, 738.0, 50.0, 306.0, 76.0);
-            c.fill_round_rect(card, 4.0, C_ACTIVE_BG);
-            c.stroke_round_rect(card, 4.0, C_GOLD, 1.0);
-            c.fill_rect(mr(l, 738.0, 50.0, 3.0, 76.0), C_GOLD);
+            let card = mr(l, 738.0, 46.0, 306.0, 68.0);
+            c.draw_chamfered_panel(
+                card,
+                8.0,
+                ChamferCorners::TOP_RIGHT,
+                C_ACTIVE_BG,
+                C_GOLD,
+                1.0,
+                true,
+            );
+            c.fill_rect(mr(l, 738.0, 46.0, 3.0, 68.0), C_GOLD);
 
             let stage = if is_ar { stage_ar } else { stage_en };
             c.draw_text(
                 stage,
-                mr(l, 750.0, 54.0, 284.0, 18.0),
-                9.8,
+                mr(l, 750.0, 50.0, 284.0, 16.0),
+                9.6,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 C_GOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2856,8 +4215,8 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
             if !metrics_txt.is_empty() {
                 c.draw_text(
                     &metrics_txt,
-                    mr(l, 750.0, 73.0, 206.0, 17.0),
-                    9.2,
+                    mr(l, 750.0, 68.0, 206.0, 16.0),
+                    9.0,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     C_TEXT_SEC,
                     if is_ar {
@@ -2874,13 +4233,13 @@ fn draw_play_update_card(c: &Canvas<'_>, state: &UiState) {
                 Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
                 _ => 0.35,
             };
-            c.fill_round_rect(mr(l, 750.0, 97.0, 206.0, 6.0), 3.0, C_BG);
-            c.fill_round_rect(mr(l, 750.0, 97.0, 206.0 * ratio, 6.0), 3.0, C_GOLD);
+            c.fill_rect(mr(l, 750.0, 91.0, 206.0, 5.0), C_BG);
+            c.fill_rect(mr(l, 750.0, 91.0, 206.0 * ratio, 5.0), C_GOLD);
             c.flat_button(
-                mr(l, 964.0, 86.0, 70.0, 28.0),
+                mr(l, 964.0, 80.0, 70.0, 26.0),
                 if is_ar { "إلغاء" } else { "Cancel" },
                 flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
-                10.0,
+                9.8,
                 state.hovered == Some(ControlId::BtnCancelUpdate),
                 !state.is_update_committing(),
             );
@@ -2899,7 +4258,7 @@ fn draw_summary_row(
 ) {
     let l = c.lang;
     let is_ar = l == Lang::Ar;
-    let h = 38.0;
+    let h = 36.0;
 
     c.draw_text(
         label,
@@ -2944,10 +4303,15 @@ fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
     let l = state.lang;
     let is_ar = l == Lang::Ar;
     let specs = &state.specs;
+    let rec_baseline = GraphicsSettings::recommended_baseline(specs, &state.amdnr);
+    let diff_ids = state
+        .gfx
+        .diff_from_baseline(&rec_baseline, specs, &state.amdnr);
+    let diff_count = diff_ids.len();
 
     c.draw_text(
         if is_ar { "الرسوميات" } else { "Graphics" },
-        mr(l, 244.0, 54.0, 320.0, 34.0),
+        mr(l, 244.0, 54.0, 128.0, 34.0),
         20.0,
         DWRITE_FONT_WEIGHT_BOLD,
         C_TEXT,
@@ -2956,6 +4320,41 @@ fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
         false,
         false,
     );
+
+    // "Modified from Recommended" architectural diff counter badge pill
+    let diff_pill_rect = mr(l, 376.0, 59.0, 228.0, 24.0);
+    if diff_count == 0 {
+        c.draw_status_badge(
+            diff_pill_rect,
+            if is_ar {
+                "✓ مطابق للمقترح"
+            } else {
+                "✓ Matches Recommended"
+            },
+            C_DOT_OK,
+            C_OK_SOFT,
+            C_OK_BORDER,
+            9.6,
+            false,
+        );
+    } else {
+        let diff_lbl = if is_ar {
+            format!("{diff_count} إعداد معدّل عن المقترح")
+        } else if diff_count == 1 {
+            "1 modified from recommended".to_string()
+        } else {
+            format!("{diff_count} modified from recommended")
+        };
+        c.draw_status_badge(
+            diff_pill_rect,
+            &diff_lbl,
+            C_GOLD,
+            C_WARN_SOFT,
+            rgba(229, 169, 60, 0.52),
+            9.6,
+            false,
+        );
+    }
 
     let has_rb = state.health.backup_count > 0 && !state.is_updating();
     let rb_txt = if is_ar {
@@ -3034,10 +4433,15 @@ fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
             true,
         );
     }
+    let rec_btn_style = if diff_count > 0 {
+        flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+    } else {
+        flat(C_PANEL, C_BORDER, C_TEXT_SEC)
+    };
     c.flat_button(
         mr(l, 672.0, 100.0, 122.0, 32.0),
         if is_ar { "الموصى به" } else { "Recommended" },
-        flat(C_PANEL, C_BORDER, C_GOLD),
+        rec_btn_style,
         11.0,
         state.hovered == Some(ControlId::BtnGfxRecommended),
         true,
@@ -3065,55 +4469,73 @@ fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
     let scroll = state.gfx_scroll;
 
     let sec1_hdr_y = GFX_VIEW_TOP + 2.0 - scroll;
-    c.draw_text(
+    c.draw_section_kicker(
+        244.0,
+        sec1_hdr_y,
+        360.0,
+        18.0,
         if is_ar {
             "العرض والأداء"
         } else {
             "DISPLAY & PERFORMANCE"
         },
-        mr(l, 244.0, sec1_hdr_y, 320.0, 20.0),
-        10.5,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_GOLD,
     );
     draw_graphics_grid(
         c,
         state,
+        &rec_baseline,
         &GraphicsSettingId::DISPLAY_PERF,
-        GFX_VIEW_TOP + 28.0 - scroll,
+        GFX_VIEW_TOP + 24.0 - scroll,
     );
 
-    let sec2_hdr_y = GFX_VIEW_TOP + 210.0 - scroll;
-    c.draw_text(
+    let enh_hdr_y = GFX_VIEW_TOP + 204.0 - scroll;
+    c.draw_section_kicker(
+        244.0,
+        enh_hdr_y,
+        480.0,
+        18.0,
+        if is_ar {
+            "تحسينات بصرية (فوق الكونسل)"
+        } else {
+            "ENHANCEMENTS · ABOVE CONSOLE"
+        },
+        C_GOLD,
+    );
+    draw_enhancements_bar(c, state, &rec_baseline, GFX_VIEW_TOP + 226.0 - scroll);
+
+    let sec2_hdr_y = GFX_VIEW_TOP + 304.0 - scroll;
+    c.draw_section_kicker(
+        244.0,
+        sec2_hdr_y,
+        360.0,
+        18.0,
         if is_ar {
             "جودة الرسوميات"
         } else {
             "VISUAL QUALITY"
         },
-        mr(l, 244.0, sec2_hdr_y, 320.0, 20.0),
-        10.5,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_CYAN,
     );
     draw_graphics_grid(
         c,
         state,
+        &rec_baseline,
         &GraphicsSettingId::VISUAL_QUALITY,
-        GFX_VIEW_TOP + 236.0 - scroll,
+        GFX_VIEW_TOP + 328.0 - scroll,
     );
 
-    let hw_y = GFX_VIEW_TOP + 502.0 - scroll;
+    let hw_y = GFX_VIEW_TOP + 592.0 - scroll;
     let hw_box = mr(l, 244.0, hw_y, 788.0, 34.0);
-    c.fill_round_rect(hw_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(hw_box, 4.0, C_BORDER, 1.0);
+    c.draw_chamfered_panel(
+        hw_box,
+        8.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
     let vram_gb = (specs.gpu.vram_mb + 512) / 1024;
     let ram_gb = (specs.ram_total_mb + 512) / 1024;
     let disk_gb = specs.disk.free_mb as f64 / 1024.0;
@@ -3156,28 +4578,40 @@ fn draw_graphics_tab(c: &Canvas<'_>, state: &UiState) {
         let thumb_h = (track_h * (GFX_VIEW_H / GFX_CONTENT_H)).max(36.0);
         let ratio = (state.gfx_scroll / GFX_MAX_SCROLL).clamp(0.0, 1.0);
         let thumb_y = track_y + (track_h - thumb_h) * ratio;
-        c.fill_round_rect(mr(l, 1040.0, track_y, 4.0, track_h), 2.0, rgba(24, 27, 34, 1.0));
-        c.fill_round_rect(
+        c.fill_rect(mr(l, 1040.0, track_y, 4.0, track_h), rgba(24, 27, 34, 1.0));
+        c.fill_rect(
             mr(l, 1040.0, thumb_y, 4.0, thumb_h),
-            2.0,
             if state.gfx_scroll > 0.5 {
                 C_GOLD
             } else {
-                rgba(66, 72, 86, 1.0)
+                rgba(72, 78, 94, 1.0)
             },
         );
     }
 }
 
-fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingId], top_y: f32) {
+fn draw_graphics_grid(
+    c: &Canvas<'_>,
+    state: &UiState,
+    rec_baseline: &GraphicsSettings,
+    items: &[GraphicsSettingId],
+    top_y: f32,
+) {
     let l = state.lang;
     let is_ar = l == Lang::Ar;
     let rows = items.len().div_ceil(2);
     let total_h = (rows as f32) * GFX_ROW_H;
 
     let grid_box = mr(l, 244.0, top_y, 788.0, total_h);
-    c.fill_round_rect(grid_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(grid_box, 4.0, C_BORDER, 1.0);
+    c.draw_chamfered_panel(
+        grid_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
 
     c.vline(638.0, top_y, total_h, C_BORDER);
     for r in 1..rows {
@@ -3190,13 +4624,29 @@ fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingI
         let cell_x = if col == 0 { 244.0 } else { 644.0 };
         let row_y = top_y + (row as f32) * GFX_ROW_H;
         let enabled = GraphicsSettings::is_enabled(id, &state.specs, &state.amdnr);
+        let is_modified = enabled && state.gfx.is_setting_modified_from(id, rec_baseline);
+
+        // Subtle Solar Gold leading accent pip on settings modified from Recommended
+        if is_modified {
+            c.fill_rect(mr(l, cell_x + 4.0, row_y + 12.0, 2.5, 18.0), C_GOLD);
+        }
 
         c.draw_text(
             id.title(is_ar),
             mr(l, cell_x + 14.0, row_y, 164.0, GFX_ROW_H),
             11.5,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            if enabled { C_TEXT_LABEL } else { C_TEXT_MUTED },
+            if is_modified {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            if !enabled {
+                C_TEXT_MUTED
+            } else if is_modified {
+                C_TEXT
+            } else {
+                C_TEXT_LABEL
+            },
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -3204,8 +4654,13 @@ fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingI
         );
 
         let box_r = mr(l, cell_x + 184.0, row_y + 6.0, 194.0, 30.0);
-        c.fill_round_rect(box_r, 4.0, C_BG);
-        c.stroke_round_rect(box_r, 4.0, C_BORDER, 1.0);
+        let stepper_border = if is_modified {
+            rgba(229, 169, 60, 0.42)
+        } else {
+            C_BORDER
+        };
+        c.fill_chamfered_rect(box_r, 4.0, ChamferCorners::BOTTOM_RIGHT, C_BG);
+        c.stroke_chamfered_rect(box_r, 4.0, ChamferCorners::BOTTOM_RIGHT, stepper_border, 1.0);
 
         let prev_r = mr(l, cell_x + 184.0, row_y + 6.0, 30.0, 30.0);
         let next_r = mr(l, cell_x + 348.0, row_y + 6.0, 30.0, 30.0);
@@ -3213,10 +4668,10 @@ fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingI
         let next_hov = enabled && state.hovered == Some(ControlId::GfxStepNext(id));
 
         if prev_hov {
-            c.fill_round_rect(prev_r, 3.0, C_HOVER);
+            c.fill_rect(prev_r, C_HOVER);
         }
         if next_hov {
-            c.fill_round_rect(next_r, 3.0, C_HOVER);
+            c.fill_rect(next_r, C_HOVER);
         }
 
         let (prev_glyph, next_glyph) = if is_ar { ("›", "‹") } else { ("‹", "›") };
@@ -3260,11 +4715,12 @@ fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingI
             .value_label(id, &state.specs, &state.amdnr, is_ar);
         let has_arabic = val_str.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch));
         let accent_val = enabled
-            && matches!(id, GraphicsSettingId::RayReconstruction)
-            && !matches!(
-                state.gfx.ray_reconstruction,
-                crate::graphics::RayReconChoice::Off
-            );
+            && ((matches!(id, GraphicsSettingId::RayReconstruction)
+                && !matches!(
+                    state.gfx.ray_reconstruction,
+                    crate::graphics::RayReconChoice::Off
+                ))
+                || is_modified);
         let val_color = if !enabled {
             C_TEXT_MUTED
         } else if accent_val {
@@ -3278,6 +4734,116 @@ fn draw_graphics_grid(c: &Canvas<'_>, state: &UiState, items: &[GraphicsSettingI
             11.2,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             val_color,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            !has_arabic,
+        );
+    }
+}
+
+fn draw_enhancements_bar(
+    c: &Canvas<'_>,
+    state: &UiState,
+    rec_baseline: &GraphicsSettings,
+    top_y: f32,
+) {
+    let l = state.lang;
+    let is_ar = l == Lang::Ar;
+    let bar_h = 66.0;
+
+    let bar_box = mr(l, 244.0, top_y, 788.0, bar_h);
+    c.draw_chamfered_panel(
+        bar_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
+    c.vline(506.0, top_y, bar_h, C_BORDER);
+    c.vline(769.0, top_y, bar_h, C_BORDER);
+
+    for (idx, &id) in GraphicsSettingId::ENHANCEMENTS.iter().enumerate() {
+        let cell_x = 244.0 + (idx as f32) * 263.0;
+        let is_modified = state.gfx.is_setting_modified_from(id, rec_baseline);
+
+        if is_modified {
+            c.fill_rect(mr(l, cell_x + 4.0, top_y + 10.0, 2.5, 46.0), C_GOLD);
+        }
+
+        c.draw_text(
+            id.title(is_ar),
+            mr(l, cell_x + 14.0, top_y + 6.0, 234.0, 20.0),
+            10.8,
+            if is_modified {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            },
+            if is_modified { C_TEXT } else { C_TEXT_LABEL },
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+
+        let box_r = mr(l, cell_x + 14.0, top_y + 30.0, 234.0, 28.0);
+        let stepper_border = if is_modified {
+            rgba(229, 169, 60, 0.48)
+        } else {
+            C_BORDER
+        };
+        c.fill_chamfered_rect(box_r, 4.0, ChamferCorners::BOTTOM_RIGHT, C_BG);
+        c.stroke_chamfered_rect(box_r, 4.0, ChamferCorners::BOTTOM_RIGHT, stepper_border, 1.0);
+
+        let prev_r = mr(l, cell_x + 14.0, top_y + 30.0, 30.0, 28.0);
+        let next_r = mr(l, cell_x + 218.0, top_y + 30.0, 30.0, 28.0);
+        let prev_hov = state.hovered == Some(ControlId::GfxStepPrev(id));
+        let next_hov = state.hovered == Some(ControlId::GfxStepNext(id));
+
+        if prev_hov {
+            c.fill_rect(prev_r, C_HOVER);
+        }
+        if next_hov {
+            c.fill_rect(next_r, C_HOVER);
+        }
+
+        let (prev_glyph, next_glyph) = if is_ar { ("›", "‹") } else { ("‹", "›") };
+        c.draw_text(
+            prev_glyph,
+            prev_r,
+            13.5,
+            DWRITE_FONT_WEIGHT_BOLD,
+            if prev_hov { C_GOLD } else { C_TEXT_SEC },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+        );
+        c.draw_text(
+            next_glyph,
+            next_r,
+            13.5,
+            DWRITE_FONT_WEIGHT_BOLD,
+            if next_hov { C_GOLD } else { C_TEXT_SEC },
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            true,
+        );
+
+        let val_str = state
+            .gfx
+            .value_label(id, &state.specs, &state.amdnr, is_ar);
+        let has_arabic = val_str.chars().any(|ch| ('\u{0600}'..='\u{06FF}').contains(&ch));
+        c.draw_text(
+            val_str,
+            mr(l, cell_x + 44.0, top_y + 30.0, 174.0, 28.0),
+            11.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            if is_modified { C_GOLD } else { C_TEXT },
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -3313,21 +4879,29 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
     c.hline(244.0, 78.0, 800.0, C_BORDER);
 
     // 1. Addons & Offline Arabic Pack (`84..198`)
-    c.draw_text(
-        if is_ar { "الإضافات والتعريب" } else { "ADDONS & LOCALIZATION" },
-        mr(l, 244.0, 84.0, 260.0, 14.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+    c.draw_section_kicker(
+        244.0,
+        83.0,
+        280.0,
+        15.0,
+        if is_ar {
+            "الإضافات والتعريب"
+        } else {
+            "ADDONS & LOCALIZATION"
+        },
+        C_GOLD,
     );
 
     let addons_box = mr(l, 244.0, 100.0, 800.0, 98.0);
-    c.fill_round_rect(addons_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(addons_box, 4.0, C_BORDER, 1.0);
+    c.draw_chamfered_panel(
+        addons_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
     c.hline(244.0, 149.0, 800.0, C_BORDER);
 
     // Row 1: LivingVice (`100..149`)
@@ -3483,25 +5057,29 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
     );
 
     // 2. LivingPrism Engine Experience (`204..324`)
-    c.draw_text(
+    c.draw_section_kicker(
+        244.0,
+        203.0,
+        320.0,
+        15.0,
         if is_ar {
             "تجربة محرك LivingPrism"
         } else {
             "ENGINE EXPERIENCE"
         },
-        mr(l, 244.0, 204.0, 300.0, 14.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_CYAN,
     );
 
     let exp_box = mr(l, 244.0, 220.0, 800.0, 104.0);
-    c.fill_round_rect(exp_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(exp_box, 4.0, C_BORDER, 1.0);
+    c.draw_chamfered_panel(
+        exp_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
     c.hline(244.0, 268.0, 800.0, C_BORDER);
 
     draw_toggle_row(
@@ -3608,25 +5186,29 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
     );
 
     // 3. Saves, Import & Rolling 10-Slot Auto Backups (`330..518`)
-    c.draw_text(
+    c.draw_section_kicker(
+        244.0,
+        329.0,
+        380.0,
+        15.0,
         if is_ar {
             "التخزينات والنسخ التلقائية"
         } else {
             "SAVES & ROLLING BACKUPS"
         },
-        mr(l, 244.0, 330.0, 360.0, 14.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_GOLD,
     );
 
     let saves_box = mr(l, 244.0, 346.0, 800.0, 172.0);
-    c.fill_round_rect(saves_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(saves_box, 4.0, C_BORDER, 1.0);
+    c.draw_chamfered_panel(
+        saves_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
     c.hline(244.0, 400.0, 800.0, C_BORDER);
     c.hline(244.0, 454.0, 800.0, C_BORDER);
 
@@ -3908,25 +5490,29 @@ fn draw_mods_tab(c: &Canvas<'_>, state: &UiState) {
     );
 
     // 4. Game Directory (Read-Only) (`524..622`)
-    c.draw_text(
+    c.draw_section_kicker(
+        244.0,
+        523.0,
+        360.0,
+        15.0,
         if is_ar {
             "مجلد اللعبة (قراءة فقط)"
         } else {
             "GAME DIRECTORY (READ-ONLY)"
         },
-        mr(l, 244.0, 524.0, 340.0, 14.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_CYAN,
     );
 
     let gd_box = mr(l, 244.0, 540.0, 800.0, 82.0);
-    c.fill_round_rect(gd_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(gd_box, 4.0, C_BORDER, 1.0);
+    c.draw_chamfered_panel(
+        gd_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
 
     let gd_ok = state.health.game_dir_valid;
     c.dot(266.0, 558.0, if gd_ok { C_DOT_OK } else { C_DOT_ERR });
@@ -4060,8 +5646,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             "Runtime & About"
         },
-        mr(l, 244.0, 46.0, 290.0, 26.0),
-        19.5,
+        mr(l, 244.0, 44.0, 290.0, 24.0),
+        19.0,
         DWRITE_FONT_WEIGHT_BOLD,
         C_TEXT,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4092,8 +5678,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             };
             c.draw_text(
                 &tag_line,
-                mr(l, 540.0, 45.0, 212.0, 26.0),
-                10.2,
+                mr(l, 540.0, 44.0, 212.0, 24.0),
+                10.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 if is_failed { C_DOT_ERR } else { C_GOLD },
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -4103,21 +5689,21 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             );
             let can_upd = state.can_start_update();
             c.solid_gold_button(
-                mr(l, 760.0, 45.0, 138.0, 26.0),
+                mr(l, 760.0, 44.0, 138.0, 24.0),
                 if is_ar { "تحديث الآن" } else { "Update Now" },
-                10.4,
+                10.2,
                 can_upd && state.hovered == Some(ControlId::BtnUpdateNow),
                 can_upd,
             );
             c.flat_button(
-                mr(l, 906.0, 45.0, 138.0, 26.0),
+                mr(l, 906.0, 44.0, 138.0, 24.0),
                 if is_ar {
                     "تفاصيل التحديث"
                 } else {
                     "Release Notes"
                 },
                 flat(C_PANEL, C_BORDER, C_TEXT),
-                10.2,
+                10.0,
                 state.hovered == Some(ControlId::BtnUpdateReleaseNotes),
                 true,
             );
@@ -4134,8 +5720,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             let stage_w = if metrics_txt.is_empty() { 412.0 } else { 272.0 };
             c.draw_text(
                 stage,
-                mr(l, 544.0, 42.0, stage_w, 16.0),
-                9.6,
+                mr(l, 544.0, 42.0, stage_w, 15.0),
+                9.4,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 C_GOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4146,8 +5732,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             if !metrics_txt.is_empty() {
                 c.draw_text(
                     &metrics_txt,
-                    mr(l, 820.0, 42.0, 136.0, 16.0),
-                    9.2,
+                    mr(l, 820.0, 42.0, 136.0, 15.0),
+                    9.0,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     C_TEXT_SEC,
                     if is_ar {
@@ -4164,43 +5750,40 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
                 Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
                 _ => 0.35,
             };
-            c.fill_round_rect(mr(l, 544.0, 61.0, 412.0, 5.0), 2.5, C_BG);
-            c.fill_round_rect(mr(l, 544.0, 61.0, 412.0 * ratio, 5.0), 2.5, C_GOLD);
+            c.fill_rect(mr(l, 544.0, 60.0, 412.0, 4.0), C_BG);
+            c.fill_rect(mr(l, 544.0, 60.0, 412.0 * ratio, 4.0), C_GOLD);
             c.flat_button(
-                mr(l, 964.0, 45.0, 80.0, 26.0),
+                mr(l, 964.0, 44.0, 80.0, 24.0),
                 if is_ar { "إلغاء" } else { "Cancel" },
                 flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
-                10.0,
+                9.8,
                 state.hovered == Some(ControlId::BtnCancelUpdate),
                 !state.is_update_committing(),
             );
         }
         _ => {}
     }
-    c.hline(244.0, 76.0, 800.0, C_BORDER);
+    c.hline(244.0, 72.0, 800.0, C_BORDER);
 
-    // 1. Runtime Components & Official Downloader (`81..349`)
-    c.draw_text(
+    // 1. Runtime Components & Official Downloader (`77..286`)
+    c.draw_section_kicker(
+        244.0,
+        79.0,
+        460.0,
+        18.0,
         if is_ar {
             "مكوّنات المحرك والتنزيل الرسمي"
         } else {
             "RUNTIME COMPONENTS & OFFICIAL DOWNLOADER"
         },
-        mr(l, 244.0, 83.0, 460.0, 18.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_GOLD,
     );
     if dl_busy {
         c.flat_button(
-            mr(l, 884.0, 80.0, 160.0, 24.0),
+            mr(l, 884.0, 77.0, 160.0, 22.0),
             if is_ar { "إلغاء العملية" } else { "Cancel" },
             flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
-            10.2,
+            9.8,
             state.hovered == Some(ControlId::BtnCancelDownload),
             true,
         );
@@ -4219,34 +5802,41 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             flat(C_PANEL, C_BORDER, C_TEXT_MUTED)
         };
         c.flat_button(
-            mr(l, 884.0, 80.0, 160.0, 24.0),
+            mr(l, 884.0, 77.0, 160.0, 22.0),
             setup_lbl,
             setup_style,
-            10.2,
+            9.8,
             state.hovered == Some(ControlId::BtnSetupMissingRuntimes),
             has_missing && !state.game_running && !upd_busy,
         );
     }
 
-    let rt_box = mr(l, 244.0, 109.0, 800.0, 240.0);
-    c.fill_round_rect(rt_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(rt_box, 4.0, C_BORDER, 1.0);
-    c.hline(244.0, 149.0, 800.0, C_BORDER);
-    c.hline(244.0, 190.0, 800.0, C_BORDER);
-    c.hline(244.0, 231.0, 800.0, C_BORDER);
-    c.hline(244.0, 272.0, 800.0, C_BORDER);
-    c.hline(244.0, 313.0, 800.0, C_BORDER);
+    let rt_box = mr(l, 244.0, 101.0, 800.0, 185.0);
+    c.draw_chamfered_panel(
+        rt_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
+    c.hline(244.0, 134.0, 800.0, C_BORDER);
+    c.hline(244.0, 167.0, 800.0, C_BORDER);
+    c.hline(244.0, 200.0, 800.0, C_BORDER);
+    c.hline(244.0, 233.0, 800.0, C_BORDER);
+    c.hline(244.0, 266.0, 800.0, C_BORDER);
 
-    // Row 1: LivingPrism Engine + Shader Pack (`109..149`)
-    c.dot(266.0, 129.0, if state.health.has_engine { C_DOT_OK } else { C_DOT_ERR });
+    // Row 1: LivingPrism Engine + Shader Pack (`101..134`)
+    c.dot(264.0, 117.5, if state.health.has_engine { C_DOT_OK } else { C_DOT_ERR });
     c.draw_text(
         if is_ar {
             "محرك LivingPrism والشيدرات"
         } else {
             "LivingPrism Engine & Shaders"
         },
-        mr(l, 278.0, 113.0, 360.0, 16.0),
-        11.5,
+        mr(l, 276.0, 103.0, 380.0, 15.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4268,8 +5858,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         &eng_sub,
-        mr(l, 278.0, 130.0, 620.0, 15.0),
-        9.8,
+        mr(l, 276.0, 118.0, 620.0, 14.0),
+        9.4,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4278,13 +5868,13 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         false,
     );
 
-    // Row 2: Direct3D 12 Agility SDK 1.620.2 (`149..190`)
+    // Row 2: Direct3D 12 Agility SDK 1.620.2 (`134..167`)
     let sdk_ok = state.health.has_agility_sdk;
-    c.dot(266.0, 169.0, if sdk_ok { C_DOT_OK } else { C_DOT_WARN });
+    c.dot(264.0, 150.5, if sdk_ok { C_DOT_OK } else { C_DOT_WARN });
     c.draw_text(
         &format!("Direct3D 12 Agility SDK ({AGILITY_SDK_VERSION})"),
-        mr(l, 278.0, 153.0, 440.0, 16.0),
-        11.5,
+        mr(l, 276.0, 136.0, 440.0, 15.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         if is_ar {
@@ -4309,8 +5899,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         sdk_sub,
-        mr(l, 278.0, 171.0, 620.0, 15.0),
-        9.8,
+        mr(l, 276.0, 151.0, 620.0, 14.0),
+        9.4,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4319,7 +5909,7 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         false,
     );
     c.flat_button(
-        mr(l, 916.0, 156.0, 112.0, 26.0),
+        mr(l, 916.0, 139.0, 112.0, 23.0),
         if sdk_ok {
             if is_ar { "تحديث D3D12" } else { "D3D12" }
         } else if is_ar {
@@ -4332,17 +5922,17 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
         },
-        10.2,
+        9.8,
         state.hovered == Some(ControlId::BtnDownloadAgilitySdk),
         !dl_busy && !upd_busy && !state.game_running,
     );
 
-    // Row 3: AMD FidelityFX FSR 2.4.0 (+ Import AMDNR on AMD) (`190..231`)
+    // Row 3: AMD FidelityFX FSR 2.4.0 (+ Import AMDNR on AMD) (`167..200`)
     let fsr_ok = state.health.has_fsr_runtime;
     let amdnr_incomplete = state.amdnr.has_incomplete_components();
     c.dot(
-        266.0,
-        210.0,
+        264.0,
+        183.5,
         if fsr_ok && !amdnr_incomplete {
             C_DOT_OK
         } else {
@@ -4351,8 +5941,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     );
     c.draw_text(
         &format!("AMD FidelityFX FSR ({FSR_SDK_VERSION})"),
-        mr(l, 278.0, 194.0, 440.0, 16.0),
-        11.5,
+        mr(l, 276.0, 169.0, 440.0, 15.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         if is_ar {
@@ -4389,8 +5979,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         &fsr_sub,
-        mr(l, 278.0, 212.0, 484.0, 15.0),
-        9.8,
+        mr(l, 276.0, 184.0, 486.0, 14.0),
+        9.4,
         if amdnr_incomplete {
             DWRITE_FONT_WEIGHT_SEMI_BOLD
         } else {
@@ -4404,32 +5994,32 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     );
     if state.specs.gpu.vendor == GpuVendor::Amd {
         c.flat_button(
-            mr(l, 774.0, 197.0, 132.0, 26.0),
+            mr(l, 774.0, 172.0, 132.0, 23.0),
             if is_ar { "استيراد AMDNR..." } else { "Import AMDNR..." },
             if amdnr_incomplete {
                 flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
             } else {
                 flat(C_PANEL, C_BORDER, C_TEXT)
             },
-            10.2,
+            9.8,
             state.hovered == Some(ControlId::BtnImportAmdnr),
             !dl_busy && !upd_busy && !state.game_running && !state.cache_pruning,
         );
     }
     c.flat_button(
-        mr(l, 916.0, 197.0, 112.0, 26.0),
+        mr(l, 916.0, 172.0, 112.0, 23.0),
         if fsr_ok { "FSR 2.4" } else if is_ar { "تنزيل FSR" } else { "Get FSR 2.4" },
         if fsr_ok {
             flat(C_PANEL, C_BORDER, C_TEXT)
         } else {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
         },
-        10.2,
+        9.8,
         state.hovered == Some(ControlId::BtnDownloadFsr),
         !dl_busy && !upd_busy && !state.game_running,
     );
 
-    // Row 4: NVIDIA DLSS 310.9.16 (+ NVIDIA Heap 2048 MB on NVIDIA, or Get AMDNR on AMD) (`231..272`)
+    // Row 4: NVIDIA DLSS 310.9.16 (+ NVIDIA Heap 2048 MB on NVIDIA, or Get AMDNR on AMD) (`200..233`)
     let dlss_ok = state.health.has_dlss_complete;
     let dlss_dot = if dlss_ok {
         C_DOT_OK
@@ -4438,11 +6028,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     } else {
         C_DOT_OFF
     };
-    c.dot(266.0, 251.0, dlss_dot);
+    c.dot(264.0, 216.5, dlss_dot);
     c.draw_text(
         &format!("NVIDIA DLSS ({DLSS_SDK_VERSION})"),
-        mr(l, 278.0, 235.0, 440.0, 16.0),
-        11.5,
+        mr(l, 276.0, 202.0, 440.0, 15.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         if is_ar {
@@ -4473,8 +6063,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         dlss_sub,
-        mr(l, 278.0, 253.0, 452.0, 15.0),
-        9.8,
+        mr(l, 276.0, 217.0, 454.0, 14.0),
+        9.4,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4485,14 +6075,14 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     if state.specs.gpu.vendor == GpuVendor::Nvidia {
         let heap_low = state.nv_shader_heap_mb.is_none_or(|mb| mb < 2048);
         c.flat_button(
-            mr(l, 738.0, 238.0, 168.0, 26.0),
+            mr(l, 738.0, 205.0, 168.0, 23.0),
             if is_ar { "هامش NVIDIA 2048 MB" } else { "NVIDIA Heap 2048 MB" },
             if heap_low {
                 flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
             } else {
                 flat(C_PANEL, C_BORDER, C_GOLD)
             },
-            10.0,
+            9.6,
             state.hovered == Some(ControlId::BtnNvidiaHeap2048),
             state.health.has_engine
                 && !state.game_running
@@ -4501,29 +6091,29 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         );
     } else if state.specs.gpu.vendor == GpuVendor::Amd {
         c.flat_button(
-            mr(l, 774.0, 238.0, 132.0, 26.0),
+            mr(l, 774.0, 205.0, 132.0, 23.0),
             if is_ar { "إصدارات AMDNR ↗" } else { "Get AMDNR ↗" },
             flat(C_PANEL, C_BORDER, C_GOLD),
-            10.2,
+            9.8,
             state.hovered == Some(ControlId::BtnFetchAmdnrRelease),
             true,
         );
     }
     let dlss_need = !dlss_ok && state.specs.gpu.vendor == GpuVendor::Nvidia;
     c.flat_button(
-        mr(l, 916.0, 238.0, 112.0, 26.0),
+        mr(l, 916.0, 205.0, 112.0, 23.0),
         if dlss_ok { "DLSS 310" } else if is_ar { "تنزيل DLSS" } else { "Get DLSS" },
         if dlss_need {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
         } else {
             flat(C_PANEL, C_BORDER, C_TEXT)
         },
-        10.2,
+        9.8,
         state.hovered == Some(ControlId::BtnDownloadDlss),
         !dl_busy && !upd_busy && !state.game_running,
     );
 
-    // Row 5: L4 Intel XeSS 3.0.2 (XeSR · XeFG · XeLL) (`272..313`)
+    // Row 5: L4 Intel XeSS 3.0.2 (XeSR · XeFG · XeLL) (`233..266`)
     let xess_ok = state.health.has_xess_runtime;
     let xess_dot = if xess_ok {
         C_DOT_OK
@@ -4532,11 +6122,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     } else {
         C_DOT_OFF
     };
-    c.dot(266.0, 292.0, xess_dot);
+    c.dot(264.0, 249.5, xess_dot);
     c.draw_text(
         &format!("Intel XeSS ({XESS_SDK_VERSION} · XeSR · XeFG · XeLL)"),
-        mr(l, 278.0, 276.0, 560.0, 16.0),
-        11.5,
+        mr(l, 276.0, 235.0, 560.0, 15.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         if is_ar {
@@ -4571,8 +6161,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         &xess_sub,
-        mr(l, 278.0, 294.0, 620.0, 15.0),
-        9.8,
+        mr(l, 276.0, 250.0, 620.0, 14.0),
+        9.4,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4582,19 +6172,19 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     );
     let xess_need = !xess_ok && state.specs.gpu.vendor == GpuVendor::Intel;
     c.flat_button(
-        mr(l, 916.0, 279.0, 112.0, 26.0),
+        mr(l, 916.0, 238.0, 112.0, 23.0),
         if xess_ok { "XeSS 3.0" } else if is_ar { "تنزيل XeSS" } else { "Get XeSS" },
         if xess_need {
             flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
         } else {
             flat(C_PANEL, C_BORDER, C_TEXT)
         },
-        10.2,
+        9.8,
         state.hovered == Some(ControlId::BtnDownloadXess),
         !dl_busy && !upd_busy && !state.game_running,
     );
 
-    // Row 6: Live WinHTTP Download Progress / Status Strip (`313..349`)
+    // Row 6: Compact WinHTTP Download Progress / Verification Footer (`266..286`)
     match &state.download {
         DownloadState::Running {
             stage_en,
@@ -4608,14 +6198,14 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
                 Some(tot) if *tot > 0 => {
                     let tot_mb = (*tot as f64) / (1024.0 * 1024.0);
                     let pct = ((*downloaded_bytes as f64 / *tot as f64) * 100.0).min(100.0);
-                    format!("{stage}  ({dl_mb:.1} / {tot_mb:.1} MB · {pct:.0}%)")
+                    format!("{stage} ({dl_mb:.1}/{tot_mb:.1} MB · {pct:.0}%)")
                 }
-                _ => format!("{stage}  ({dl_mb:.1} MB)"),
+                _ => format!("{stage} ({dl_mb:.1} MB)"),
             };
             c.draw_text(
                 &prog_txt,
-                mr(l, 262.0, 317.0, 764.0, 15.0),
-                10.0,
+                mr(l, 260.0, 267.0, 480.0, 18.0),
+                9.2,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 C_GOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4623,13 +6213,13 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
                 false,
                 false,
             );
-            let bar_bg = mr(l, 262.0, 336.0, 764.0, 5.0);
-            c.fill_round_rect(bar_bg, 2.5, C_BG);
+            let bar_bg = mr(l, 748.0, 274.0, 280.0, 4.0);
+            c.fill_rect(bar_bg, C_BG);
             let ratio = match total_bytes {
                 Some(tot) if *tot > 0 => (*downloaded_bytes as f32 / *tot as f32).clamp(0.05, 1.0),
                 _ => 0.35,
             };
-            c.fill_round_rect(mr(l, 262.0, 336.0, 764.0 * ratio, 5.0), 2.5, C_GOLD);
+            c.fill_rect(mr(l, 748.0, 274.0, 280.0 * ratio, 4.0), C_GOLD);
         }
         DownloadState::Completed {
             msg_en,
@@ -4638,11 +6228,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } => {
             let dot_col = if *warning { C_DOT_WARN } else { C_DOT_OK };
             let txt_col = if *warning { C_GOLD } else { C_DOT_OK };
-            c.dot(266.0, 331.0, dot_col);
+            c.dot(264.0, 276.0, dot_col);
             c.draw_text(
                 if is_ar { msg_ar } else { msg_en },
-                mr(l, 278.0, 321.0, 748.0, 20.0),
-                10.2,
+                mr(l, 276.0, 267.0, 750.0, 18.0),
+                9.4,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 txt_col,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4652,15 +6242,15 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             );
         }
         DownloadState::Cancelled => {
-            c.dot(266.0, 331.0, C_GOLD);
+            c.dot(264.0, 276.0, C_GOLD);
             c.draw_text(
                 if is_ar {
                     "تم إلغاء العملية."
                 } else {
                     "Operation cancelled."
                 },
-                mr(l, 278.0, 321.0, 748.0, 20.0),
-                10.2,
+                mr(l, 276.0, 267.0, 750.0, 18.0),
+                9.4,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 C_GOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4675,11 +6265,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
             } else {
                 err.clone()
             };
-            c.dot(266.0, 331.0, C_DOT_ERR);
+            c.dot(264.0, 276.0, C_DOT_ERR);
             c.draw_text(
                 &err_txt,
-                mr(l, 278.0, 321.0, 748.0, 20.0),
-                10.0,
+                mr(l, 276.0, 267.0, 750.0, 18.0),
+                9.4,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 C_DOT_ERR,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4690,11 +6280,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         }
         DownloadState::Idle => {
             if let Some(warn) = state.amdnr.incomplete_warning(is_ar) {
-                c.dot(266.0, 331.0, C_DOT_WARN);
+                c.dot(264.0, 276.0, C_DOT_WARN);
                 c.draw_text(
                     warn,
-                    mr(l, 278.0, 321.0, 748.0, 20.0),
-                    10.0,
+                    mr(l, 276.0, 267.0, 750.0, 18.0),
+                    9.4,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     C_GOLD,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4709,8 +6299,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
                     } else {
                         "Official downloads use native Windows WinHTTP over HTTPS with CRC-32, PE64 & SHA-256 checks."
                     },
-                    mr(l, 262.0, 321.0, 764.0, 20.0),
-                    10.0,
+                    mr(l, 260.0, 267.0, 766.0, 18.0),
+                    9.2,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     C_TEXT_MUTED,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4722,29 +6312,95 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         }
     }
 
-    // 2. System Health & Maintenance Tools (L1 TDR Guard + L3 Shader Cache Cap/Pruner) (`356..467`)
-    c.draw_text(
+    // 2. System Health & Maintenance Tools (L1 TDR Guard + L3 Shader Cache Cap/Pruner + NVIDIA DXCache) (`293..394`)
+    c.draw_section_kicker(
+        244.0,
+        294.0,
+        320.0,
+        16.0,
         if is_ar {
             "صحة النظام وصيانة الشيدرز"
         } else {
             "SYSTEM HEALTH & MAINTENANCE"
         },
-        mr(l, 244.0, 356.0, 380.0, 14.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_GOLD,
     );
+    if state.specs.gpu.vendor == GpuVendor::Nvidia {
+        let dx_stats = state.health.nvidia_dxcache;
+        if let Some(dx_lbl) = dx_stats.compact_label(is_ar) {
+            c.draw_text(
+                &dx_lbl,
+                mr(l, 566.0, 294.0, 280.0, 16.0),
+                9.4,
+                if dx_stats.needs_rotation() {
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_NORMAL
+                },
+                if dx_stats.needs_rotation() {
+                    C_GOLD
+                } else {
+                    C_TEXT_SEC
+                },
+                if is_ar {
+                    DWRITE_TEXT_ALIGNMENT_LEADING
+                } else {
+                    DWRITE_TEXT_ALIGNMENT_TRAILING
+                },
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+                false,
+            );
+        }
+        let repair_lbl = if state.dxcache_repairing {
+            if is_ar {
+                "جارٍ إصلاح DXCache..."
+            } else {
+                "Repairing DXCache..."
+            }
+        } else if dx_stats.needs_rotation() {
+            if is_ar {
+                "إصلاح DXCache"
+            } else {
+                "Repair DXCache"
+            }
+        } else if is_ar {
+            "إصلاح كاش NVIDIA"
+        } else {
+            "Repair NVIDIA DXCache"
+        };
+        let repair_style = if dx_stats.needs_maintenance() && !state.dxcache_repairing {
+            flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
+        } else {
+            flat(C_PANEL, C_BORDER, C_TEXT)
+        };
+        c.flat_button(
+            mr(l, 854.0, 292.0, 190.0, 20.0),
+            repair_lbl,
+            repair_style,
+            9.4,
+            state.hovered == Some(ControlId::BtnRepairNvidiaDxCache),
+            !state.game_running
+                && !state.cache_pruning
+                && !state.dxcache_repairing
+                && !state.nv_heap_launch_pending
+                && !upd_busy,
+        );
+    }
 
-    let tools_box = mr(l, 244.0, 373.0, 800.0, 94.0);
-    c.fill_round_rect(tools_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(tools_box, 4.0, C_BORDER, 1.0);
-    c.hline(244.0, 420.0, 800.0, C_BORDER);
+    let tools_box = mr(l, 244.0, 316.0, 800.0, 78.0);
+    c.draw_chamfered_panel(
+        tools_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
+    c.hline(244.0, 355.0, 800.0, C_BORDER);
 
-    // Tools Row 1: L1 Windows TDR Guard (`373..420`)
+    // Tools Row 1: L1 Windows TDR Guard (`316..355`)
     let tdr_state = state.tdr.state();
     let tdr_ok = state.tdr.is_protected();
     let tdr_can_toggle = state.tdr.can_toggle();
@@ -4753,11 +6409,11 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         TdrProtectionState::Unknown => C_DOT_OFF,
         TdrProtectionState::Default | TdrProtectionState::Custom(_) => C_DOT_WARN,
     };
-    c.dot(266.0, 396.0, tdr_dot);
+    c.dot(264.0, 335.5, tdr_dot);
     c.draw_text(
         if is_ar { "حماية GPU TDR" } else { "Windows TDR Guard" },
-        mr(l, 278.0, 379.0, 168.0, 17.0),
-        11.5,
+        mr(l, 276.0, 320.0, 168.0, 16.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4768,8 +6424,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     let tdr_pill = state.tdr.status_pill(is_ar);
     c.draw_text(
         &tdr_pill,
-        mr(l, 452.0, 379.0, 220.0, 17.0),
-        10.2,
+        mr(l, 450.0, 320.0, 220.0, 16.0),
+        9.8,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         if tdr_ok {
             C_DOT_OK
@@ -4786,8 +6442,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     let tdr_sub = state.tdr.detail_line(is_ar);
     c.draw_text(
         &tdr_sub,
-        mr(l, 278.0, 398.0, 560.0, 16.0),
-        9.8,
+        mr(l, 276.0, 336.0, 560.0, 15.0),
+        9.4,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4814,18 +6470,18 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         ),
     };
     c.flat_button(
-        mr(l, 846.0, 383.0, 182.0, 28.0),
+        mr(l, 846.0, 323.0, 182.0, 25.0),
         tdr_btn_lbl,
         tdr_btn_style,
-        10.0,
+        9.8,
         state.hovered == Some(ControlId::BtnToggleTdrGuard),
         !state.game_running && !upd_busy && tdr_can_toggle,
     );
 
-    // Tools Row 2: L3 Shader Cache Cap & Auto-Pruner (`420..467`)
+    // Tools Row 2: L3 Shader Cache Cap & Auto-Pruner (`355..394`)
     let cap = state.tweaks.shader_cache_cap;
     let over_cap = state.cache_stats.exceeds_cap(cap);
-    c.dot(266.0, 443.0, if over_cap { C_DOT_WARN } else { C_DOT_OK });
+    c.dot(264.0, 374.5, if over_cap { C_DOT_WARN } else { C_DOT_OK });
     let cache_sz = format_gb_short(state.cache_stats.total_bytes);
     let cache_title = if is_ar {
         format!("كاش الشيدرز: \u{2066}{cache_sz}\u{2069}")
@@ -4834,8 +6490,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     };
     c.draw_text(
         &cache_title,
-        mr(l, 278.0, 426.0, 376.0, 17.0),
-        11.5,
+        mr(l, 276.0, 359.0, 376.0, 16.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         if over_cap { C_GOLD } else { C_TEXT },
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4849,8 +6505,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             "Prunes oldest loose cache only · Warm manifest & saves always protected"
         },
-        mr(l, 278.0, 445.0, 376.0, 16.0),
-        9.6,
+        mr(l, 276.0, 375.0, 376.0, 15.0),
+        9.2,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4866,20 +6522,20 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     ] {
         let sel = cap == opt;
         c.flat_button(
-            mr(l, x, 430.0, w, 26.0),
+            mr(l, x, 362.0, w, 24.0),
             opt.label(is_ar),
             if sel {
                 flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD)
             } else {
                 flat(C_PANEL, C_BORDER, C_TEXT_SEC)
             },
-            9.8,
+            9.6,
             state.hovered == Some(cid),
             !state.game_running && !state.cache_pruning && !upd_busy,
         );
     }
     c.flat_button(
-        mr(l, 910.0, 430.0, 118.0, 26.0),
+        mr(l, 910.0, 362.0, 118.0, 24.0),
         if state.cache_pruning {
             if is_ar { "جارٍ التنظيف..." } else { "Pruning..." }
         } else if is_ar {
@@ -4892,36 +6548,149 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             flat(C_PANEL, C_BORDER, C_TEXT)
         },
-        10.0,
+        9.6,
         state.hovered == Some(ControlId::BtnPruneCacheNow),
         !state.game_running && !state.cache_pruning && !upd_busy && cap != ShaderCacheCap::Off,
     );
 
-    // 3. About, GPLv3 Credits & Safe Built-In Uninstaller (`474..623`)
-    c.draw_text(
+    // 3. Built-In Live Engine Log / Journal Viewer Card (`400..556`)
+    c.draw_section_kicker(
+        244.0,
+        403.0,
+        264.0,
+        16.0,
+        if is_ar {
+            "سجل المحرك الأخير"
+        } else {
+            "RECENT ENGINE LOG / JOURNAL"
+        },
+        C_CYAN,
+    );
+    if let Some(src) = &state.recent_log.source_name {
+        c.draw_status_badge(
+            mr(l, 514.0, 402.0, 152.0, 18.0),
+            src,
+            C_CYAN,
+            C_CYAN_SOFT,
+            rgba(90, 212, 216, 0.35),
+            8.6,
+            true,
+        );
+    }
+    c.flat_button(
+        mr(l, 676.0, 400.0, 112.0, 22.0),
+        if is_ar { "حزمة دعم" } else { "Export ZIP" },
+        flat(C_GOLD_SUBTLE_BG, C_GOLD, C_GOLD),
+        9.4,
+        state.hovered == Some(ControlId::BtnExportSupportZip),
+        true,
+    );
+    c.flat_button(
+        mr(l, 794.0, 400.0, 142.0, 22.0),
+        if is_ar {
+            "نسخ التشخيص"
+        } else {
+            "Copy Summary"
+        },
+        flat(C_PANEL, C_BORDER, C_CYAN),
+        9.4,
+        state.hovered == Some(ControlId::BtnCopyDiagSummary),
+        true,
+    );
+    c.flat_button(
+        mr(l, 942.0, 400.0, 102.0, 22.0),
+        if is_ar { "فتح اللوق" } else { "Open Logs" },
+        flat(C_PANEL, C_BORDER, C_TEXT_SEC),
+        9.4,
+        state.hovered == Some(ControlId::BtnJournalOpenLogs),
+        true,
+    );
+
+    let journal_box = mr(l, 244.0, 426.0, 800.0, 130.0);
+    c.draw_chamfered_panel(
+        journal_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_TERMINAL,
+        C_BORDER,
+        1.0,
+        true,
+    );
+    c.fill_rect(mr(l, 244.0, 426.0, 2.5, 130.0), rgba(90, 212, 216, 0.55));
+
+    if state.recent_log.entries.is_empty() {
+        c.draw_text(
+            if is_ar {
+                "لا توجد سجلات محرك حتى الآن — ستظهر آخر سطور play.log هنا تلقائياً بعد أول تشغيل."
+            } else {
+                "No engine logs recorded yet — recent play.log entries will appear here automatically after launch."
+            },
+            mr(l, 260.0, 426.0, 768.0, 130.0),
+            10.2,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            C_TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+            false,
+        );
+    } else {
+        let max_visible = 10usize;
+        let skip = state.recent_log.entries.len().saturating_sub(max_visible);
+        let pitch = 12.0;
+        let start_y = 431.0;
+        for (idx, entry) in state.recent_log.entries.iter().skip(skip).enumerate() {
+            let line_col = match entry.level {
+                LogLineLevel::Error => C_DOT_ERR,
+                LogLineLevel::Warn => C_GOLD,
+                LogLineLevel::Info => rgba(168, 178, 194, 1.0),
+            };
+            let line_rect = D2D_RECT_F {
+                left: journal_box.left + 12.0,
+                top: start_y + (idx as f32) * pitch,
+                right: journal_box.right - 14.0,
+                bottom: start_y + ((idx + 1) as f32) * pitch,
+            };
+            c.draw_mono_text(
+                &entry.text,
+                line_rect,
+                8.8,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                line_col,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    // 4. About, GPLv3 Credits & Safe Built-In Uninstaller (`563..661`)
+    c.draw_section_kicker(
+        244.0,
+        563.0,
+        360.0,
+        15.0,
         if is_ar {
             "حول LivingPrism وإلغاء التثبيت"
         } else {
             "ABOUT, CREDITS & UNINSTALL"
         },
-        mr(l, 244.0, 474.0, 360.0, 14.0),
-        10.2,
-        DWRITE_FONT_WEIGHT_BOLD,
-        C_TEXT_SEC,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false,
-        false,
+        C_GOLD,
     );
 
-    let about_box = mr(l, 244.0, 491.0, 800.0, 132.0);
-    c.fill_round_rect(about_box, 4.0, C_PANEL_DIM);
-    c.stroke_round_rect(about_box, 4.0, C_BORDER, 1.0);
-    c.hline(244.0, 520.0, 800.0, C_BORDER);
-    c.hline(244.0, 549.0, 800.0, C_BORDER);
-    c.hline(244.0, 576.0, 800.0, C_BORDER);
+    let about_box = mr(l, 244.0, 581.0, 800.0, 80.0);
+    c.draw_chamfered_panel(
+        about_box,
+        10.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL_DIM,
+        C_BORDER,
+        1.0,
+        true,
+    );
+    c.hline(244.0, 602.0, 800.0, C_BORDER);
+    c.hline(244.0, 623.0, 800.0, C_BORDER);
 
-    // About Row 1: Workspace (`491..520`)
+    // About Row 1: Workspace (`581..602`)
     let ws_val = format!(
         "{} · {}",
         state.health.workspace_mode.label(is_ar),
@@ -4929,42 +6698,36 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
     );
     draw_about_row(
         c,
-        491.0,
-        29.0,
+        581.0,
+        21.0,
         if is_ar { "مساحة العمل" } else { "Workspace" },
         &ws_val,
         true,
     );
 
-    // About Row 2: Respectful Upstream GPL-3.0 Community Credits (`520..549`)
+    // About Row 2: Respectful Upstream GPL-3.0 Community Credits & License (`602..623`)
     draw_about_row(
         c,
-        520.0,
-        29.0,
-        if is_ar { "الشكر والتقدير" } else { "Credits" },
-        "LarpCity · VIctory · Darner · XCL · AMDNR · Intel XeSS",
+        602.0,
+        21.0,
+        if is_ar {
+            "الشكر والترخيص"
+        } else {
+            "Credits & License"
+        },
+        "LarpCity · VIctory · Darner · XCL · Kelvaroq · XEL · AMDNR · XeSS · GPL-3.0",
         true,
     );
 
-    // About Row 3: License (`549..576`)
-    draw_about_row(
-        c,
-        549.0,
-        27.0,
-        if is_ar { "الترخيص" } else { "License" },
-        "GNU General Public License v3.0 (GPL-3.0-or-later)",
-        true,
-    );
-
-    // About Row 4: Safe Built-In Uninstaller (`576..623`)
+    // About Row 3: Safe Built-In Uninstaller (`623..661`)
     c.draw_text(
         if is_ar {
             "إلغاء تثبيت LivingPrism"
         } else {
             "Uninstall LivingPrism"
         },
-        mr(l, 262.0, 581.0, 420.0, 18.0),
-        11.8,
+        mr(l, 262.0, 626.0, 420.0, 16.0),
+        11.0,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4978,8 +6741,8 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         } else {
             "Game files, Saves (data\\) & save-backups\\ will NOT be touched."
         },
-        mr(l, 262.0, 600.0, 610.0, 17.0),
-        10.0,
+        mr(l, 262.0, 642.0, 610.0, 15.0),
+        9.4,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4988,19 +6751,20 @@ fn draw_runtime_tab(c: &Canvas<'_>, state: &UiState) {
         false,
     );
     c.flat_button(
-        mr(l, 898.0, 584.0, 130.0, 30.0),
+        mr(l, 898.0, 628.0, 130.0, 26.0),
         if is_ar {
             "إلغاء التثبيت..."
         } else {
             "Uninstall..."
         },
         flat(C_DANGER_BG, C_DANGER_BORDER, C_DOT_ERR),
-        10.8,
+        10.2,
         state.hovered == Some(ControlId::BtnUninstall),
         !state.game_running
             && !dl_busy
             && !upd_busy
             && !state.cache_pruning
+            && !state.dxcache_repairing
             && !state.nv_heap_launch_pending,
     );
 }
@@ -5018,7 +6782,7 @@ fn draw_about_row(
     c.draw_text(
         label,
         mr(l, 262.0, y, 160.0, h),
-        11.2,
+        10.2,
         DWRITE_FONT_WEIGHT_NORMAL,
         C_TEXT_SEC,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -5034,7 +6798,7 @@ fn draw_about_row(
     c.draw_text(
         value,
         mr(l, 430.0, y, 598.0, h),
-        11.2,
+        10.2,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         val_align,
@@ -5050,14 +6814,21 @@ fn draw_toast(c: &Canvas<'_>, lang: Lang, toast: &Toast) {
         ToastKind::Warning => C_GOLD,
         ToastKind::Error => C_DOT_ERR,
     };
-    let rect = mr(lang, 244.0, 632.0, 800.0, 34.0);
-    c.fill_round_rect(rect, 4.0, C_PANEL);
-    c.stroke_round_rect(rect, 4.0, C_BORDER, 1.0);
-    c.fill_rect(mr(lang, 244.0, 632.0, 3.0, 34.0), accent);
+    let rect = mr(lang, 244.0, 636.0, 800.0, 32.0);
+    c.draw_chamfered_panel(
+        rect,
+        7.0,
+        ChamferCorners::TOP_RIGHT,
+        C_PANEL,
+        C_BORDER_STRONG,
+        1.0,
+        true,
+    );
+    c.fill_rect(mr(lang, 244.0, 636.0, 3.0, 32.0), accent);
     c.draw_text(
         &toast.text,
-        mr(lang, 258.0, 632.0, 774.0, 34.0),
-        11.0,
+        mr(lang, 258.0, 636.0, 774.0, 32.0),
+        10.6,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         C_TEXT,
         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -5351,6 +7122,8 @@ enum PostWindowOp {
     PromptNvidiaHeapAndLaunch,
     ToggleTdrGuard(bool),
     OpenLogs(PathBuf),
+    OpenCrashReport(PathBuf, Option<PathBuf>),
+    RevealSupportZip(PathBuf, PathBuf),
     OpenUrl(String),
     OpenReleaseNotes(String),
     FetchAndOpenAmdnrRelease,
@@ -5409,11 +7182,14 @@ struct AppWindow {
     update_committing: Arc<AtomicBool>,
     update_apply_handle: Option<thread::JoinHandle<()>>,
     cache_stats_shared: Arc<Mutex<ShaderCacheStats>>,
+    nv_dxcache_shared: Arc<Mutex<NvidiaDxCacheStats>>,
     cache_prune_result: Arc<Mutex<Option<Result<PruneReport, String>>>>,
+    dxcache_repair_result: Arc<Mutex<Option<NvidiaDxCacheRepairReport>>>,
     cache_scan_busy: Arc<AtomicBool>,
     cache_scan_pending: Arc<AtomicBool>,
     cache_scan_gen: Arc<AtomicUsize>,
     cache_prune_busy: Arc<AtomicBool>,
+    dxcache_repair_busy: Arc<AtomicBool>,
 }
 
 impl AppWindow {
@@ -5609,8 +7385,11 @@ impl AppWindow {
     fn trigger_async_cache_scan(&self) {
         spawn_cache_scan(
             self.state.root.clone(),
+            self.state.specs.gpu.vendor,
+            self.state.specs.ram_total_mb,
             Arc::clone(&self.live_hwnd),
             Arc::clone(&self.cache_stats_shared),
+            Arc::clone(&self.nv_dxcache_shared),
             Arc::clone(&self.cache_scan_busy),
             Arc::clone(&self.cache_scan_pending),
             Arc::clone(&self.cache_scan_gen),
@@ -5664,7 +7443,68 @@ impl AppWindow {
                 self.state.toggle_lang_with_hint();
                 PostWindowOp::None
             }
-            ControlId::BtnOpenLogs => PostWindowOp::OpenLogs(self.state.root.clone()),
+            ControlId::BtnOpenLogs | ControlId::BtnJournalOpenLogs => {
+                PostWindowOp::OpenLogs(self.state.root.clone())
+            }
+            ControlId::BtnOpenCrashReport => PostWindowOp::OpenCrashReport(
+                self.state.root.clone(),
+                self.state.last_triage.source_file.clone(),
+            ),
+            ControlId::BtnDismissCrashBanner => {
+                self.state.crash_banner_dismissed = true;
+                PostWindowOp::None
+            }
+            ControlId::BtnExportSupportZip => {
+                let ctx = SupportBundleContext {
+                    specs: &self.state.specs,
+                    mem_commit: &self.state.mem_commit,
+                    tdr: &self.state.tdr,
+                    health: &self.state.health,
+                    amdnr: &self.state.amdnr,
+                    gfx: &self.state.gfx,
+                    cache_stats: &self.state.cache_stats,
+                    last_triage: &self.state.last_triage,
+                };
+                match build_support_bundle_zip(&self.state.root, &ctx) {
+                    Ok(zip_path) => {
+                        let fname = zip_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("LivingPrism-Support.zip")
+                            .to_string();
+                        self.set_toast(
+                            ToastKind::Success,
+                            format!("Support bundle saved: {fname}"),
+                            format!("تم حفظ حزمة الدعم: \u{2066}{fname}\u{2069}"),
+                        );
+                        PostWindowOp::RevealSupportZip(self.state.root.clone(), zip_path)
+                    }
+                    Err(e) => {
+                        self.set_toast(
+                            ToastKind::Error,
+                            format!("Could not export support bundle: {e}"),
+                            format!("تعذّر حفظ حزمة الدعم: {e}"),
+                        );
+                        PostWindowOp::None
+                    }
+                }
+            }
+            ControlId::BtnCopyDiagSummary => {
+                let summary = self.state.format_diagnostic_summary();
+                match copy_text_to_clipboard(&summary) {
+                    Ok(()) => self.set_toast(
+                        ToastKind::Success,
+                        "Diagnostic summary & recent engine log copied to clipboard.",
+                        "تم نسخ ملخص التشخيص وآخر سجل للمحرك إلى الحافظة.",
+                    ),
+                    Err(e) => self.set_toast(
+                        ToastKind::Error,
+                        format!("Could not copy to clipboard: {e}"),
+                        format!("تعذّر النسخ إلى الحافظة: {e}"),
+                    ),
+                }
+                PostWindowOp::None
+            }
             ControlId::BtnRollback | ControlId::BtnGfxRollback => {
                 if self.state.is_updating() {
                     return PostWindowOp::None;
@@ -6127,15 +7967,52 @@ impl AppWindow {
                 }
                 PostWindowOp::None
             }
+            ControlId::BtnRepairNvidiaDxCache => {
+                if self.state.specs.gpu.vendor != GpuVendor::Nvidia
+                    || self.state.is_updating()
+                    || self.state.cache_pruning
+                    || self.state.dxcache_repairing
+                    || self.state.nv_heap_launch_pending
+                    || self.dxcache_repair_busy.load(Ordering::Acquire)
+                {
+                    return PostWindowOp::None;
+                }
+                if is_engine_process_running() {
+                    self.set_toast(
+                        ToastKind::Warning,
+                        "Close LivingPrism Engine before repairing NVIDIA DXCache.",
+                        "أغلق محرك LivingPrism قبل إصلاح كاش NVIDIA DXCache.",
+                    );
+                } else {
+                    self.state.dxcache_repairing = true;
+                    self.set_toast(
+                        ToastKind::Success,
+                        "Checking NVIDIA DXCache for bloated or stale engine files...",
+                        "جارٍ فحص كاش NVIDIA DXCache وتدوير الملفات المتضخمة...",
+                    );
+                    spawn_nvidia_dxcache_repair(
+                        self.state.specs.gpu.vendor,
+                        self.state.specs.ram_total_mb,
+                        Arc::clone(&self.live_hwnd),
+                        Arc::clone(&self.dxcache_repair_result),
+                        Arc::clone(&self.dxcache_repair_busy),
+                    );
+                }
+                PostWindowOp::None
+            }
             ControlId::BtnUninstall => {
                 if self.state.nv_heap_launch_pending || self.state.is_updating() {
                     return PostWindowOp::None;
                 }
-                if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+                if self.state.cache_pruning
+                    || self.cache_prune_busy.load(Ordering::Acquire)
+                    || self.state.dxcache_repairing
+                    || self.dxcache_repair_busy.load(Ordering::Acquire)
+                {
                     self.set_toast(
                         ToastKind::Warning,
-                        "Wait for shader cache pruning to finish first.",
-                        "انتظر اكتمال تنظيف كاش الشيدرز أولاً.",
+                        "Wait for shader cache maintenance to finish first.",
+                        "انتظر اكتمال صيانة كاش الشيدرز أولاً.",
                     );
                     return PostWindowOp::None;
                 }
@@ -6199,11 +8076,15 @@ impl AppWindow {
                 {
                     return PostWindowOp::None;
                 }
-                if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+                if self.state.cache_pruning
+                    || self.cache_prune_busy.load(Ordering::Acquire)
+                    || self.state.dxcache_repairing
+                    || self.dxcache_repair_busy.load(Ordering::Acquire)
+                {
                     self.set_toast(
                         ToastKind::Warning,
-                        "Wait for shader cache pruning to finish first.",
-                        "انتظر اكتمال تنظيف كاش الشيدرز أولاً.",
+                        "Wait for shader cache maintenance to finish first.",
+                        "انتظر اكتمال صيانة كاش الشيدرز أولاً.",
                     );
                     return PostWindowOp::None;
                 }
@@ -6853,11 +8734,15 @@ impl AppWindow {
         if self.state.nv_heap_launch_pending {
             return PostWindowOp::None;
         }
-        if self.state.cache_pruning || self.cache_prune_busy.load(Ordering::Acquire) {
+        if self.state.cache_pruning
+            || self.cache_prune_busy.load(Ordering::Acquire)
+            || self.state.dxcache_repairing
+            || self.dxcache_repair_busy.load(Ordering::Acquire)
+        {
             self.set_toast(
                 ToastKind::Warning,
-                "Wait for shader cache pruning to finish first.",
-                "انتظر اكتمال تنظيف كاش الشيدرز أولاً.",
+                "Wait for shader cache maintenance to finish first.",
+                "انتظر اكتمال صيانة كاش الشيدرز أولاً.",
             );
             return PostWindowOp::None;
         }
@@ -6913,6 +8798,14 @@ impl AppWindow {
         // L3 Automatic oldest-first shader cache auto-prune before engine opens cache files.
         if self.state.tweaks.shader_cache_cap != ShaderCacheCap::Off {
             let _ = prune_shader_cache_if_needed(&self.state.root, self.state.tweaks.shader_cache_cap);
+        }
+
+        // Safe NVIDIA DXCache bloat rotation & 7-day .old cleanup (strictly no-op on AMD/Intel).
+        if self.state.specs.gpu.vendor == GpuVendor::Nvidia {
+            let _ = maintain_nvidia_dxcache(
+                self.state.specs.gpu.vendor,
+                self.state.specs.ram_total_mb,
+            );
         }
 
         // L5 Automatic rolling pre-launch save backup (deduplicated by content SHA-256).
@@ -7196,11 +9089,14 @@ pub fn smoke_test_live_cached_surface_paint(root: &Path, lang: Lang) -> Result<(
             update_committing,
             update_apply_handle: None,
             cache_stats_shared: Arc::new(Mutex::new(ShaderCacheStats::default())),
+            nv_dxcache_shared: Arc::new(Mutex::new(NvidiaDxCacheStats::default())),
             cache_prune_result: Arc::new(Mutex::new(None)),
+            dxcache_repair_result: Arc::new(Mutex::new(None)),
             cache_scan_busy: Arc::new(AtomicBool::new(false)),
             cache_scan_pending: Arc::new(AtomicBool::new(false)),
             cache_scan_gen: Arc::new(AtomicUsize::new(0)),
             cache_prune_busy: Arc::new(AtomicBool::new(false)),
+            dxcache_repair_busy: Arc::new(AtomicBool::new(false)),
         };
         let app_ptr: *mut AppWindow = &mut app;
 
@@ -7741,11 +9637,14 @@ pub fn run_gui_with_guard_and_args(
             update_committing,
             update_apply_handle: None,
             cache_stats_shared: Arc::new(Mutex::new(ShaderCacheStats::default())),
+            nv_dxcache_shared: Arc::new(Mutex::new(NvidiaDxCacheStats::default())),
             cache_prune_result: Arc::new(Mutex::new(None)),
+            dxcache_repair_result: Arc::new(Mutex::new(None)),
             cache_scan_busy: Arc::new(AtomicBool::new(false)),
             cache_scan_pending: Arc::new(AtomicBool::new(false)),
             cache_scan_gen: Arc::new(AtomicUsize::new(0)),
             cache_prune_busy: Arc::new(AtomicBool::new(false)),
+            dxcache_repair_busy: Arc::new(AtomicBool::new(false)),
         };
         let app_ptr: *mut AppWindow = &mut app;
 
@@ -8011,10 +9910,14 @@ fn spawn_nvidia_heap_probe_and_launch(
 /// Non-blocking background shader cache size scanner with generation-tagged results and
 /// coalesced re-scan (`pending`) so a scan requested during/after pruning is never dropped
 /// and stale pre-prune results can never overwrite fresher post-prune numbers.
+#[allow(clippy::too_many_arguments)]
 fn spawn_cache_scan(
     root: PathBuf,
+    vendor: GpuVendor,
+    ram_total_mb: u64,
     live_hwnd: Arc<Mutex<Option<isize>>>,
     shared: Arc<Mutex<ShaderCacheStats>>,
+    nv_shared: Arc<Mutex<NvidiaDxCacheStats>>,
     busy: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     scan_gen: Arc<AtomicUsize>,
@@ -8034,8 +9937,10 @@ fn spawn_cache_scan(
                 pending_thread.store(false, Ordering::SeqCst);
                 let run_gen = gen_thread.load(Ordering::SeqCst);
                 let stats = inspect_shader_cache(&root);
+                let nv_stats = inspect_nvidia_dxcache(vendor, ram_total_mb);
                 if gen_thread.load(Ordering::SeqCst) == run_gen {
                     *shared.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+                    *nv_shared.lock().unwrap_or_else(|e| e.into_inner()) = nv_stats;
                     let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(raw) = *guard {
                         let target_hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -8062,6 +9967,61 @@ fn spawn_cache_scan(
     if spawned.is_err() {
         pending.store(false, Ordering::SeqCst);
         busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Non-blocking background NVIDIA `DXCache` safe rotation & 7-day `.old` pruner
+/// posting `WM_APP_NV_DXCACHE_REPAIRED` on completion (strictly a no-op on AMD/Intel).
+fn spawn_nvidia_dxcache_repair(
+    vendor: GpuVendor,
+    ram_total_mb: u64,
+    live_hwnd: Arc<Mutex<Option<isize>>>,
+    result_slot: Arc<Mutex<Option<NvidiaDxCacheRepairReport>>>,
+    busy: Arc<AtomicBool>,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let live_hwnd_thread = Arc::clone(&live_hwnd);
+    let result_slot_thread = Arc::clone(&result_slot);
+    let busy_thread = Arc::clone(&busy);
+    let spawned = thread::Builder::new()
+        .name("livingprism-nv-dxcache-repair".to_string())
+        .spawn(move || {
+            let report = maintain_nvidia_dxcache(vendor, ram_total_mb);
+            *result_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+            busy_thread.store(false, Ordering::Release);
+            let guard = live_hwnd_thread.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(raw) = *guard {
+                let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target_hwnd),
+                        WM_APP_NV_DXCACHE_REPAIRED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        });
+    if spawned.is_err() {
+        *result_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(NvidiaDxCacheRepairReport {
+            failed_files: 1,
+            ..Default::default()
+        });
+        busy.store(false, Ordering::Release);
+        let guard = live_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(raw) = *guard {
+            let target_hwnd = HWND(raw as *mut core::ffi::c_void);
+            let _ = unsafe {
+                PostMessageW(
+                    Some(target_hwnd),
+                    WM_APP_NV_DXCACHE_REPAIRED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
     }
 }
 
@@ -8993,6 +10953,25 @@ unsafe fn execute_post_op(hwnd: HWND, op: PostWindowOp) {
             let _ = unsafe { with_app(hwnd, |app| app.finish_open_logs(res)) };
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
+        PostWindowOp::OpenCrashReport(root, report) => {
+            let res = open_report_or_logs(&root, report.as_deref());
+            let _ = unsafe { with_app(hwnd, |app| app.finish_open_logs(res)) };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
+        PostWindowOp::RevealSupportZip(root, zip_path) => {
+            if let Err(e) = reveal_file_in_explorer(&root, &zip_path) {
+                let _ = unsafe {
+                    with_app(hwnd, |app| {
+                        app.set_toast(
+                            ToastKind::Warning,
+                            format!("Support bundle saved (could not open Explorer: {e})"),
+                            format!("تم حفظ حزمة الدعم (تعذّر فتح المستكشف: {e})"),
+                        );
+                    })
+                };
+            }
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        }
         PostWindowOp::OpenUrl(url) => {
             let res = open_url(&url);
             let _ = unsafe { with_app(hwnd, |app| app.finish_open_url(res)) };
@@ -9512,6 +11491,72 @@ unsafe extern "system" fn wnd_proc(
                             .cache_stats_shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        app.state.health.nvidia_dxcache = *app
+                            .nv_dxcache_shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                })
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
+        WM_APP_NV_DXCACHE_REPAIRED => {
+            let _ = unsafe {
+                with_app(hwnd, |app| {
+                    app.state.dxcache_repairing = false;
+                    let rep_opt = app
+                        .dxcache_repair_result
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    app.cache_scan_gen.fetch_add(1, Ordering::SeqCst);
+                    app.trigger_async_cache_scan();
+                    if let Some(rep) = rep_opt {
+                        if rep.skipped_engine_running {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "Close LivingPrism Engine before repairing NVIDIA DXCache.",
+                                "أغلق محرك LivingPrism قبل إصلاح كاش NVIDIA DXCache.",
+                            );
+                        } else if rep.skipped_unsafe_dir {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "Skipped NVIDIA DXCache repair on unsafe symlink/reparse directory.",
+                                "تم تخطي إصلاح كاش NVIDIA DXCache بسبب رابط نظام غير آمن.",
+                            );
+                        } else if rep.changed() {
+                            let rot_n = rep.rotated_files.len();
+                            let prn_n = rep.pruned_old_files.len();
+                            let rot_sz = format_gb_short(rep.rotated_bytes);
+                            let prn_sz = format_gb_short(rep.pruned_old_bytes);
+                            app.set_toast(
+                                ToastKind::Success,
+                                format!(
+                                    "NVIDIA DXCache repaired: rotated {rot_n} oversized file(s) ({rot_sz} -> .old), pruned {prn_n} expired .old ({prn_sz})."
+                                ),
+                                format!(
+                                    "تم إصلاح NVIDIA DXCache: تدوير {rot_n} ملف متضخم ({rot_sz} -> .old) وحذف {prn_n} ملف .old قديم ({prn_sz})."
+                                ),
+                            );
+                        } else if rep.failed_files > 0 {
+                            app.set_toast(
+                                ToastKind::Warning,
+                                "NVIDIA DXCache file is currently in use by driver — close games and retry.",
+                                "ملف NVIDIA DXCache قيد الاستخدام من التعريف — أغلق الألعاب وحاول مجدداً.",
+                            );
+                        } else {
+                            let cap_gb = rep.threshold_bytes / (1024 * 1024 * 1024);
+                            app.set_toast(
+                                ToastKind::Success,
+                                format!(
+                                    "NVIDIA DXCache is healthy (within {cap_gb} GB cap) — nothing to rotate."
+                                ),
+                                format!(
+                                    "كاش NVIDIA DXCache سليم (ضمن حد {cap_gb} GB) — لا يوجد ما يحتاج تدوير."
+                                ),
+                            );
+                        }
                     }
                 })
             };
@@ -9951,6 +11996,204 @@ mod tests {
         let (ni_en, ni_warn) = arabic_vice_pack_badge(&st.addons, false);
         assert!(!ni_warn);
         assert_eq!(ni_en, "Not Installed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nvidia_dxcache_repair_button_is_nvidia_only_and_pagefile_advisory_is_non_blocking() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_nv_dxcache_pf_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let mut st =
+            UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Runtime, false);
+        st.health.has_engine = true;
+        st.health.game_dir_valid = true;
+
+        let find_box = |s: &UiState, id: ControlId| {
+            s.hit_boxes().into_iter().find(|b| b.id == id)
+        };
+
+        // 1. AMD & Intel MUST NOT expose BtnRepairNvidiaDxCache at all.
+        for vendor in [GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other(0)] {
+            st.specs.gpu.vendor = vendor;
+            assert!(
+                find_box(&st, ControlId::BtnRepairNvidiaDxCache).is_none(),
+                "BtnRepairNvidiaDxCache must not appear on {vendor:?}"
+            );
+        }
+
+        // 2. NVIDIA exposes BtnRepairNvidiaDxCache and enforces mutual exclusion while repairing.
+        st.specs.gpu.vendor = GpuVendor::Nvidia;
+        assert!(
+            find_box(&st, ControlId::BtnRepairNvidiaDxCache)
+                .is_some_and(|b| b.enabled),
+            "BtnRepairNvidiaDxCache must be present & enabled on NVIDIA when idle"
+        );
+        st.dxcache_repairing = true;
+        assert!(
+            find_box(&st, ControlId::BtnRepairNvidiaDxCache)
+                .is_some_and(|b| !b.enabled),
+            "BtnRepairNvidiaDxCache must disable while dxcache_repairing"
+        );
+        assert!(
+            find_box(&st, ControlId::BtnUninstall).is_some_and(|b| !b.enabled),
+            "BtnUninstall must disable while dxcache_repairing"
+        );
+        st.active_tab = ActiveTab::Play;
+        assert!(
+            find_box(&st, ControlId::BtnPlay).is_some_and(|b| !b.enabled),
+            "BtnPlay must disable while dxcache_repairing"
+        );
+        st.dxcache_repairing = false;
+
+        // 3. Low virtual memory commit (< 26 GiB + VRAM) is strictly non-blocking for BtnPlay.
+        st.specs.gpu.vram_mb = 16_384;
+        st.mem_commit = crate::hardware::evaluate_memory_commit(
+            16 * 1024 * 1024 * 1024,
+            32 * 1024 * 1024 * 1024,
+        );
+        assert!(st.mem_commit.pagefile_preflight_advisory(st.specs.gpu.vram_mb).is_some());
+        assert!(
+            find_box(&st, ControlId::BtnPlay).is_some_and(|b| b.enabled),
+            "Pagefile preflight advisory must remain strictly non-blocking for BtnPlay"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn luxury_ui_crash_triage_banner_and_runtime_journal_controls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_triage_journal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        std::fs::create_dir_all(tmp.join("logs")).unwrap();
+        std::fs::write(
+            tmp.join("logs").join("play.log"),
+            "2026-12-16T15:24:33.000000Z ERROR larp_gpu::host: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)\n",
+        )
+        .unwrap();
+
+        let mut st =
+            UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Play, false);
+        assert!(st.last_triage.is_incident());
+        assert_eq!(st.last_triage.severity, CrashSeverity::Critical);
+        assert!(!st.recent_log.entries.is_empty());
+
+        let has_btn = |s: &UiState, id: ControlId| {
+            s.hit_boxes().into_iter().any(|b| b.id == id && b.enabled)
+        };
+        assert!(has_btn(&st, ControlId::BtnOpenCrashReport));
+        assert!(has_btn(&st, ControlId::BtnDismissCrashBanner));
+
+        // Dismissing hides crash banner action buttons cleanly.
+        st.crash_banner_dismissed = true;
+        assert!(!has_btn(&st, ControlId::BtnOpenCrashReport));
+        assert!(!has_btn(&st, ControlId::BtnDismissCrashBanner));
+
+        // Runtime tab exposes Export ZIP, Copy Summary & Open Logs journal actions + summary contains key diagnostics.
+        st.active_tab = ActiveTab::Runtime;
+        assert!(has_btn(&st, ControlId::BtnExportSupportZip));
+        assert!(has_btn(&st, ControlId::BtnCopyDiagSummary));
+        assert!(has_btn(&st, ControlId::BtnJournalOpenLogs));
+        let summary = st.format_diagnostic_summary();
+        assert!(summary.contains("LivingPrism Launcher"));
+        assert!(summary.contains("GPU TDR"));
+        assert!(summary.contains("play.log"));
+
+        // Graphics tab exposes the 3 above-console visual enhancement steppers in both EN & AR.
+        st.active_tab = ActiveTab::Graphics;
+        for lang in [Lang::En, Lang::Ar] {
+            st.lang = lang;
+            for id in GraphicsSettingId::ENHANCEMENTS {
+                assert!(
+                    has_btn(&st, ControlId::GfxStepPrev(id)),
+                    "missing GfxStepPrev({id:?}) in {lang:?}"
+                );
+                assert!(
+                    has_btn(&st, ControlId::GfxStepNext(id)),
+                    "missing GfxStepNext({id:?}) in {lang:?}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_5_format_diagnostic_summary_redacts_user_paths_and_current_username() {
+        let tmp = std::env::temp_dir().join(format!(
+            "livingprism_ui_diag_redact_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        std::fs::create_dir_all(tmp.join("logs")).unwrap();
+
+        let cur_user = std::env::var("USERNAME").unwrap_or_default();
+        let cur_user_trimmed = cur_user.trim();
+        let mut play_log = String::from(
+            "2026-12-16T15:24:33.000000Z  INFO larp_gpu::host: opened C:\\Users\\Alice\\AppData\\Local\\LivingPrism\\logs\\play.log\n",
+        );
+        if !cur_user_trimmed.is_empty() {
+            play_log.push_str(&format!(
+                "2026-12-16T15:24:34.000000Z  INFO larp_gpu::host: profile C:\\Users\\{cur_user_trimmed}\\Documents\\save.dat\n"
+            ));
+            play_log.push_str(&format!(
+                "2026-12-16T15:24:35.000000Z  INFO larp_gpu::host: account user={cur_user_trimmed}\n"
+            ));
+        }
+        std::fs::write(tmp.join("logs").join("play.log"), &play_log).unwrap();
+
+        let mut st =
+            UiState::load_read_only_with_options(tmp.clone(), Lang::En, ActiveTab::Runtime, false);
+        st.specs.gpu.name = "Test Radeon GPU".to_string();
+        st.specs.gpu.driver_version = "32.0.1.0".to_string();
+        st.specs.cpu.brand = "Test Ryzen CPU".to_string();
+
+        let summary = st.format_diagnostic_summary();
+        assert!(
+            summary.contains(r"C:\Users\<USER>\AppData\Local\LivingPrism\logs\play.log"),
+            "C:\\Users\\Alice\\... must be redacted to C:\\Users\\<USER>\\...: {summary}"
+        );
+        assert!(
+            !summary.contains("Alice"),
+            "username 'Alice' must never remain unredacted in diagnostic summary: {summary}"
+        );
+
+        let low_user = cur_user_trimmed.to_ascii_lowercase();
+        let is_system_or_placeholder = matches!(
+            low_user.as_str(),
+            "public" | "default" | "default user" | "all users" | "<user>" | "user"
+        );
+        if !cur_user_trimmed.is_empty() && !is_system_or_placeholder {
+            assert!(
+                summary.contains(r"C:\Users\<USER>\Documents\save.dat"),
+                "current user profile path must be redacted to C:\\Users\\<USER>\\...: {summary}"
+            );
+            assert!(
+                !summary
+                    .to_ascii_lowercase()
+                    .contains(&format!(r"\users\{low_user}\")),
+                "current USERNAME profile path leaked into diagnostic summary: {summary}"
+            );
+            if cur_user_trimmed.len() >= 3 {
+                assert!(
+                    summary.contains("user=<USER>"),
+                    "current USERNAME token must be redacted to <USER>: {summary}"
+                );
+                assert!(
+                    !summary.to_ascii_lowercase().contains(&low_user),
+                    "current USERNAME {cur_user_trimmed:?} leaked into diagnostic summary: {summary}"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

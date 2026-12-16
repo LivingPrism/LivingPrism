@@ -1493,42 +1493,40 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let explicit_priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map(|p| p.clamp(-2, 2));
+        let realtime = super::realtime::enabled();
+        let prio = super::realtime::decoder_priority(
+            realtime,
+            std::env::var("LARP_XMA_PRIORITY").ok().as_deref(),
+        );
         tracing::info!(
-            priority = explicit_priority.unwrap_or(15),
-            "XMA decoder: thread (LARP_XMA_PRIORITY)"
+            priority = prio,
+            realtime,
+            "XMA decoder: thread (LARP_XMA_PRIORITY, LARP_AUDIO_REALTIME)"
         );
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
                 crate::modules::placement::console_float_mode();
                 #[cfg(windows)]
-                {
+                let _mmcss = {
                     use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+                        GetCurrentThread, SetThreadPriority,
                     };
-                    let prio = explicit_priority.unwrap_or(THREAD_PRIORITY_TIME_CRITICAL);
                     if prio != 0 {
                         // SAFETY: this thread's own priority.
                         let raised = unsafe { SetThreadPriority(GetCurrentThread(), prio) != 0 };
-                        let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")
-                            .is_some_and(|address| {
-                                type SetCharacteristics =
-                                    unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
-                                // SAFETY: resolved System32 export with matching Win32 MMCSS signature;
-                                // the class name is NUL-terminated and lasts for this thread's lifetime.
-                                unsafe {
-                                    let set: SetCharacteristics = std::mem::transmute(address);
-                                    let mut index = 0u32;
-                                    !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
-                                }
-                            });
-                        tracing::info!(raised, mmcss, prio, "XMA decoder thread priority");
+                        let member = super::realtime::join_pro_audio("XMA decoder");
+                        tracing::info!(
+                            raised,
+                            mmcss = member.is_some(),
+                            prio,
+                            "XMA decoder thread priority"
+                        );
+                        member
+                    } else {
+                        None
                     }
-                }
+                };
                 let mut busy = Vec::new();
                 let mut last_health = Instant::now();
                 loop {

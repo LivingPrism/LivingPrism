@@ -30,14 +30,16 @@
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
-    D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH,
+    D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH,
     D3D12_RESIDENCY_PRIORITY_LOW, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device1,
     ID3D12Device3, ID3D12Fence, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::Interface;
 
 /// Midpoint between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
@@ -260,13 +262,49 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Set when a paging wait times out so new allocations fall back to synchronous
+/// resident creation until all pending paging fences drain.
+static PAGING_BACKOFF: AtomicBool = AtomicBool::new(false);
+
+const SETTLE_WAIT: Duration = Duration::from_millis(200);
+const GATE_WAIT: Duration = Duration::from_millis(2_000);
+const PAGING_POLL: Duration = Duration::from_millis(1);
+
+struct PagingEvent(Option<HANDLE>);
+
+impl Drop for PagingEvent {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: auto-reset event created by `CreateEventW` on this thread.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PAGING_EVENT: PagingEvent = PagingEvent(
+        // SAFETY: standard auto-reset unnamed event.
+        unsafe { CreateEventW(None, false, false, None) }.ok()
+    );
+}
+
+fn admits_async_paging() -> bool {
+    !PAGING_BACKOFF.load(Ordering::Acquire)
+        && crate::cardmem::figures().is_none_or(|f| f.used < f.budget)
+}
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A resource created with `CREATE_NOT_RESIDENT` must be enqueued before
-/// publication. Older drivers keep the resident creation path.
+/// publication. Older drivers or over-budget VRAM keep the resident creation path.
 pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
+    if !admits_async_paging() {
+        return D3D12_HEAP_FLAG_NONE;
+    }
     let paging = DEVICE.get_or_init(|| {
         if !crate::perf_flags::async_resident() {
             return None;
@@ -286,9 +324,13 @@ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
 }
 
 /// Hands `resource`, created not resident ([`texture_heap_flag`]), to the
-/// paging queue. `false` where that was refused: the caller lets it go and
-/// creates it resident, as before.
+/// paging queue with `D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET`. `false` where that
+/// was refused: the caller lets it go and creates it resident, as before.
 pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    if !admits_async_paging() {
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
         return false;
     };
@@ -312,7 +354,16 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let value = f.value + 1;
     // SAFETY: a live pageable of the device and a fence of ours, used by
     // this enqueue alone; the paging queue signals `value` once it is resident.
-    let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
+    // `DENY_OVERBUDGET` refuses cleanly when VRAM is exhausted instead of
+    // stalling WDDM's paging queue indefinitely.
+    let asked = unsafe {
+        paging_device.EnqueueMakeResident(
+            D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
+            &[Some(pageable)],
+            &f.fence,
+            value,
+        )
+    };
     let mut p = paging();
     if let Err(e) = asked {
         p.free.push(f);
@@ -341,16 +392,22 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
+        if completed >= p.pending[i].value {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
+            if completed != u64::MAX {
+                p.free.push(PagingFence {
+                    fence: done.fence,
+                    value: done.value,
+                });
+            }
         } else {
             i += 1;
         }
+    }
+    if p.pending.is_empty() {
+        PAGING_BACKOFF.store(false, Ordering::Release);
     }
     PENDING.store(p.pending.len() as u64, Ordering::Release);
 }
@@ -405,7 +462,7 @@ fn gate(queue: &ID3D12CommandQueue) {
         crate::cardzones::behind(q, crate::cardzones::WAIT_RESIDENCY);
     }
     for (fence, value) in fallback {
-        wait_for(&fence, value);
+        wait_for(&fence, value, GATE_WAIT);
     }
 }
 
@@ -429,21 +486,49 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if let Some((fence, value)) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
-        wait_for(&fence, value);
+        wait_for(&fence, value, SETTLE_WAIT);
     }
 }
 
-fn wait_for(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a null event waits synchronously. On failure, poll until
-    // completion or device removal (GetCompletedValue returns u64::MAX).
+fn wait_for(fence: &ID3D12Fence, value: u64, timeout: Duration) {
+    // SAFETY: plain fence queries and bounded wait on a thread-local event.
+    // On timeout, activate `PAGING_BACKOFF` so new allocations stop enqueueing
+    // async paging until the pending queue drains instead of deadlocking.
     unsafe {
-        if fence
-            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-            .is_err()
-        {
-            while fence.GetCompletedValue() < value {
-                std::thread::yield_now();
+        let mut done = fence.GetCompletedValue();
+        if done >= value {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut event = PAGING_EVENT.with(|e| e.0).filter(|&ev| {
+            let _ = ResetEvent(ev);
+            fence.SetEventOnCompletion(value, ev).is_ok()
+        });
+        let mut spins = 32u32;
+        while done < value {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
             }
+            if let Some(ev) = event {
+                let rem_ms = left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                if WaitForSingleObject(ev, rem_ms) == WAIT_FAILED {
+                    event = None;
+                }
+            } else if spins > 0 {
+                spins -= 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(left.min(PAGING_POLL));
+            }
+            done = fence.GetCompletedValue();
+        }
+        if done < value && !PAGING_BACKOFF.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                value,
+                timeout_ms = timeout.as_millis() as u64,
+                "residency: paging fence wait timed out; pausing async paging until queue drains"
+            );
         }
     }
 }

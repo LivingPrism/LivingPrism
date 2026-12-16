@@ -111,40 +111,67 @@ impl Queue {
         });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(
+    /// Stamps newly eligible entries (from `self.stamped` in O(1) when
+    /// `use_cursor` is enabled, else scanning from 0) and drains all entries
+    /// whose wait is over (or that exceed `LIMIT`, when `allow_early` is true;
+    /// see [`early_allowed`]).
+    fn take_ready_with_cursor(
         &mut self,
         frame: u64,
         started: u64,
         finished: u64,
         ahead_pushed: u64,
         ahead_done: u64,
+        allow_early: bool,
+        use_cursor: bool,
     ) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
         }
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
-        while let Some(w) = self.entries.get_mut(self.stamped) {
-            if frame < w.frame.saturating_add(FRAMES) {
-                break;
+        if use_cursor {
+            while let Some(w) = self.entries.get_mut(self.stamped) {
+                if frame < w.frame.saturating_add(FRAMES) {
+                    break;
+                }
+                if w.ahead_target == 0 && ahead_done < ahead_pushed {
+                    w.ahead_target = ahead_pushed;
+                }
+                if w.ahead_target > ahead_done {
+                    break;
+                }
+                w.ahead_target = 0;
+                w.stamp = stamp_value;
+                self.stamped += 1;
             }
-            if w.ahead_target == 0 && ahead_done < ahead_pushed {
-                w.ahead_target = ahead_pushed;
+        } else {
+            let mut stamped = 0usize;
+            for w in &mut self.entries {
+                if w.stamp != 0 {
+                    stamped += 1;
+                    continue;
+                }
+                if frame < w.frame.saturating_add(FRAMES) {
+                    break;
+                }
+                if w.ahead_target == 0 && ahead_done < ahead_pushed {
+                    w.ahead_target = ahead_pushed;
+                }
+                if w.ahead_target > ahead_done {
+                    break;
+                }
+                w.ahead_target = 0;
+                w.stamp = stamp_value;
+                stamped += 1;
             }
-            if w.ahead_target > ahead_done {
-                break;
-            }
-            w.ahead_target = 0;
-            w.stamp = stamp_value;
-            self.stamped += 1;
+            self.stamped = stamped;
         }
         let mut ready = Vec::new();
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
+            let over = allow_early && self.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
@@ -154,14 +181,94 @@ impl Queue {
             ready.push(w.slot);
             self.entries.pop_front();
             if was_stamped {
-                self.stamped -= 1;
+                self.stamped = self.stamped.saturating_sub(1);
             }
         }
         (ready, early, waited_frames)
     }
+
+    /// Stamps newly eligible entries starting at `self.stamped` (when
+    /// `LARP_SLOTFREE_CURSOR` is on, default) and drains all entries whose wait
+    /// is over (or that exceed `LIMIT`, when `allow_early` is true).
+    fn take_ready_with(
+        &mut self,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        ahead_pushed: u64,
+        ahead_done: u64,
+        allow_early: bool,
+    ) -> (Vec<u64>, u64, u64) {
+        self.take_ready_with_cursor(
+            frame,
+            started,
+            finished,
+            ahead_pushed,
+            ahead_done,
+            allow_early,
+            cursor_enabled(),
+        )
+    }
+
+    #[cfg(test)]
+    fn take_ready(
+        &mut self,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        ahead_pushed: u64,
+        ahead_done: u64,
+    ) -> (Vec<u64>, u64, u64) {
+        self.take_ready_with(frame, started, finished, ahead_pushed, ahead_done, true)
+    }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+fn parse_cursor_env(val: Option<&str>) -> bool {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+/// Whether `slotfree` uses the O(1) stamped-prefix cursor (`LARP_SLOTFREE_CURSOR`,
+/// default ON; `=0` falls back to full-prefix scanning for A/B testing).
+fn cursor_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_cursor_env(std::env::var("LARP_SLOTFREE_CURSOR").ok().as_deref());
+        if !on {
+            tracing::info!("slotfree: O(1) stamped cursor disabled (LARP_SLOTFREE_CURSOR=0)");
+        }
+        on
+    })
+}
+
+/// Whether freed view slots past [`LIMIT`] waiting go back to the title's pool
+/// before their lists have finished. Disabled by default on AMD (`jaxe`
+/// `v2026.12.15.2` / `sousanamain/larp` `194e071`): returning a slot early
+/// while Radeon compute/mesh passes still read it causes `0x887A0006` GPU hangs.
+/// `LARP_SLOT_EARLY=1` forces early return on any card, `=0` disables everywhere.
+fn early_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_SLOT_EARLY").ok();
+        let on = match asked.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+            Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
+            Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+            _ => !larp_shader::emit::host_is_amd(),
+        };
+        tracing::info!(
+            on,
+            "freed view slots: returned before their lists finish past {LIMIT} waiting (LARP_SLOT_EARLY)"
+        );
+        on
+    })
+}
 /// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
 /// `QUEUE` when idle.
 static HAS_WAITING: AtomicBool = AtomicBool::new(false);
@@ -277,7 +384,7 @@ pub fn defer(slot: u64) {
         let out = if push != 0 {
             let (ahead_pushed, ahead_done) = ahead_progress();
             let (started, finished) = submissions();
-            q.take_ready(frame, started, finished, ahead_pushed, ahead_done)
+            q.take_ready_with(frame, started, finished, ahead_pushed, ahead_done, early_allowed())
         } else {
             (Vec::new(), 0, 0)
         };
@@ -307,7 +414,7 @@ pub(crate) fn send() {
         let frame = frame_now();
         let (ahead_pushed, ahead_done) = ahead_progress();
         let (started, finished) = submissions();
-        let out = q.take_ready(frame, started, finished, ahead_pushed, ahead_done);
+        let out = q.take_ready_with(frame, started, finished, ahead_pushed, ahead_done, early_allowed());
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -976,5 +1083,35 @@ mod tests {
         assert!(!HAS_WAITING.load(SeqCst));
         assert_eq!(FRAME[EARLY].load(SeqCst), early_before, "none pushed early for the limit");
         assert!(frames > FRAMES, "frames went by ({frames})");
+    }
+
+    #[test]
+    fn slotfree_cursor_env_defaults_on_and_matches_full_scan() {
+        assert!(parse_cursor_env(None));
+        assert!(parse_cursor_env(Some("")));
+        assert!(parse_cursor_env(Some("1")));
+        assert!(!parse_cursor_env(Some("0")));
+        assert!(!parse_cursor_env(Some("off")));
+        assert!(!parse_cursor_env(Some("false")));
+        assert!(!parse_cursor_env(Some("no")));
+
+        let mut fast = Queue::new();
+        let mut scan = Queue::new();
+        for f in 1..=6u64 {
+            for s in 0..5u64 {
+                let slot = f * 100 + s;
+                fast.push(slot, f);
+                scan.push(slot, f);
+            }
+            let r_fast = fast.take_ready_with_cursor(f, f * 10, (f * 10).saturating_sub(15), f, f.saturating_sub(1), false, true);
+            let r_scan = scan.take_ready_with_cursor(f, f * 10, (f * 10).saturating_sub(15), f, f.saturating_sub(1), false, false);
+            assert_eq!(r_fast, r_scan);
+            assert_eq!(fast.stamped, scan.stamped);
+        }
+        let r_fast = fast.take_ready_with_cursor(20, 200, 200, 10, 10, false, true);
+        let r_scan = scan.take_ready_with_cursor(20, 200, 200, 10, 10, false, false);
+        assert_eq!(r_fast, r_scan);
+        assert!(fast.entries.is_empty());
+        assert_eq!(fast.stamped, 0);
     }
 }

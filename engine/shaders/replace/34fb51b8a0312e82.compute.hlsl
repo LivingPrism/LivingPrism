@@ -95,6 +95,11 @@ uint pack_rgb9e5(float3 rgb)
     return ((e << 4u) + 268435456u) | (b << 18u) | (g << 9u) | r;
 }
 
+float3 sanitize_hdr(float3 c)
+{
+    return select(isfinite(c), max(c, 0.0f), 0.0f);
+}
+
 float3 tonemap_fwd(float3 c, float s)
 {
     return c / mad(s, dot(c, LUMA_WEIGHTS), 1.0f);
@@ -175,11 +180,35 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
 
         float clearDepth = asfloat(camBuf.Load(raw_off(camBase, 56u)));
-        uint3 uavGbuf = t_tables.Load3(t1Base + 64u); // tab1 + 512, 544, 576
+        uint4 uavGbuf = t_tables.Load4(t1Base + 64u); // tab1 + 512, 544, 576, 608
+        uint3 uavSpec = t_tables.Load3(t1Base + 96u); // tab1 + 768, 800, 832
         RWTexture2D<float4> outLinearDepth = ResourceDescriptorHeap[min(uavGbuf.x, NULL_VIEW_SLOT)];
+        RWTexture2D<float4> outMeta        = ResourceDescriptorHeap[min(uavGbuf.y, NULL_VIEW_SLOT)];
         RWTexture2D<float4> outNormalOct   = ResourceDescriptorHeap[min(uavGbuf.z, NULL_VIEW_SLOT)];
         outLinearDepth[pix] = clearDepth.xxxx;
+        outMeta[pix]        = 0.0f;
         outNormalOct[pix]   = 0.0f;
+
+        uint cbTonemapBase;
+        ByteAddressBuffer cbTonemap = open_cbv_word(table_word_at(t0Base, 3840u), cbTonemapBase);
+        uint packSpecFlag = cbTonemap.Load(min(cbTonemapBase + 672u, RAW_MAX_OFFSET));
+        if (packSpecFlag != 0u)
+        {
+            RWTexture2D<float4> outSpec2P = ResourceDescriptorHeap[min(uavGbuf.w, NULL_VIEW_SLOT)];
+            outSpec2P[pix] = 0.0f;
+        }
+        else
+        {
+            RWTexture2D<float4> outSpec2U = ResourceDescriptorHeap[min(uavSpec.y, NULL_VIEW_SLOT)];
+            outSpec2U[pix] = 0.0f;
+        }
+        RWTexture2D<float4> outSpecAlways = ResourceDescriptorHeap[min(uavSpec.x, NULL_VIEW_SLOT)];
+        outSpecAlways[pix] = 0.0f;
+        if (((pix.x | pix.y) & 1u) == 0u)
+        {
+            RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(uavSpec.z, NULL_VIEW_SLOT)];
+            outHalfTex[pix >> 1u] = 0.0f;
+        }
         return;
     }
 
@@ -254,6 +283,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 5. Temporal reprojection and diffuse GI accumulation.
     float4 reprojW = 0.0f;
+    float4 gPrevDepthRaw = 0.0f;
     float3 diffOut = curDiff;
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
@@ -271,7 +301,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
-        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        gPrevDepthRaw = prevDepthTex.GatherRed(s0, gatherUV);
+        float4 gPrevDepth = abs(gPrevDepthRaw);
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
@@ -483,39 +514,49 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 7. Specular GI temporal accumulation.
+    float3 specFinal = 0.0f;
     if (hasSpec)
     {
         Texture2D<float4> curSpecTex = ResourceDescriptorHeap[min(tab1_256.w, NULL_VIEW_SLOT)];
-        float3 curSpec = curSpecTex.Load(int3(pix, 0)).xyz * expCur.x;
+        float3 curSpec = sanitize_hdr(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x);
         float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
 
         if (blendFactor > 0.0f)
         {
+            // Previous-frame `outLinearDepth` encodes `hasSpec` in its sign bit (`-linearZ`);
+            // mask out `+linearZ` (`!hasSpec`) taps so aliased `R9G9B9E5` history bytes from
+            // non-specular pixels never bleed into specular accumulation, and renormalize.
             Texture2D<float4> prevSpecTex = ResourceDescriptorHeap[min(tab1_128.y, NULL_VIEW_SLOT)];
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
-            float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
-            tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            bool4 finiteS = isfinite(gSpecR) & isfinite(gSpecG) & isfinite(gSpecB);
+            float4 sw = select((gPrevDepthRaw < 0.0f) & finiteS, reprojW, 0.0f);
+            float swSum = sw.x + sw.y + sw.z + sw.w;
+            if (swSum > 0.0f)
+            {
+                float3 prevSpec = (weighted_gather_rgb(sw, gSpecR, gSpecG, gSpecB) / swSum) * prevExp;
+                float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
+                tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            }
         }
 
-        float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;
-
-        if (packSpecFlag != 0u)
-        {
-            RWTexture2D<float4> outSpec2P = ResourceDescriptorHeap[min(tab1_512.w, NULL_VIEW_SLOT)];
-            outSpec2P[pix] = asfloat(pack_rgb9e5(specFinal)).xxxx;
-        }
-        else
-        {
-            RWTexture2D<float4> outSpec2U = ResourceDescriptorHeap[min(tab1_768.y, NULL_VIEW_SLOT)];
-            outSpec2U[pix] = float4(specFinal, 0.0f);
-        }
-
-        RWTexture2D<float4> outSpecAlways = ResourceDescriptorHeap[min(tab1_768.x, NULL_VIEW_SLOT)];
-        outSpecAlways[pix] = float4(specFinal, 0.0f);
+        specFinal = sanitize_hdr(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
     }
+
+    if (packSpecFlag != 0u)
+    {
+        RWTexture2D<float4> outSpec2P = ResourceDescriptorHeap[min(tab1_512.w, NULL_VIEW_SLOT)];
+        outSpec2P[pix] = select(hasSpec, asfloat(pack_rgb9e5(specFinal)).xxxx, 0.0f);
+    }
+    else
+    {
+        RWTexture2D<float4> outSpec2U = ResourceDescriptorHeap[min(tab1_768.y, NULL_VIEW_SLOT)];
+        outSpec2U[pix] = float4(specFinal, 0.0f);
+    }
+
+    RWTexture2D<float4> outSpecAlways = ResourceDescriptorHeap[min(tab1_768.x, NULL_VIEW_SLOT)];
+    outSpecAlways[pix] = float4(specFinal, 0.0f);
 
     // 8. Secondary specular / translucent GI temporal accumulation.
     float3 transFinal = 0.0f;

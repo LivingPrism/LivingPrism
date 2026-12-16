@@ -29,10 +29,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena.
-const ARENA: u64 = 16 << 20;
-/// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Bytes of an upload arena (32 MiB, was 16: upstream #6738).
+const ARENA: u64 = 32 << 20;
+/// An upload of more than this gets a buffer of its own (16 MiB, was 4:
+/// upstream #6738). A buffer of its own is a creation on the host, which
+/// took 30-190 ms on AMD; uploads of 4-16 MiB are cut from the arenas,
+/// which are kept and reused, instead.
+const ARENA_PIECE_MOST: u64 = 16 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
 /// Default idle retention window for spare upload arenas (5 s, keeping `GPU_UPLOAD`

@@ -62,6 +62,8 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+mod flow;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 
@@ -111,6 +113,12 @@ pub const WIDE: u32 = 4096;
 /// Reuse read-only SRV buffer/texture loads across blocks dominated by the
 /// original load, while every path preserves the corresponding memory domain.
 pub const DOM_LOADS: u32 = 8192;
+/// Pure-ALU small diamond/triangle if-conversion (`<= 6` ops & `<= 6` phis -> branchless `select`).
+pub const FLAT: u32 = 1 << 14;
+/// Identical-target branch folding (`CondBr(c, t, t)`) and single-predecessor pure block chaining.
+pub const CHAIN: u32 = 1 << 15;
+/// CFG diamond flattening & block chaining (`LARP_CFG_FLOW_OPT`, default ON).
+pub const FLOW: u32 = FLAT | CHAIN;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
@@ -1126,8 +1134,176 @@ impl BarrierState {
 }
 
 impl Module {
+    /// Native Windows AMD (`skip_heap_umin_clamp_enabled`, upstream `larpcity/larp#5509`):
+    /// bounded descriptor-heap buffer views (`createHandleFromHeap`) enforce hardware V#
+    /// `num_records`, so the software `umin(..., 0x7fff_ffc0 / 0x07ff_ffff)` offset clamp
+    /// emitted by `Shader::op_inner` is redundant on heap handles. Unbounded root
+    /// descriptors (`createHandleFromBinding`) and `cbufferLoadLegacy` always keep their
+    /// clamp. Peeling one clamp level before optimisation also lets `WIDE` / `LOADS`
+    /// coalesce adjacent heap reads/stores cleanly, while `DEAD` drops the unused `umin`.
+    fn strip_heap_umin_clamps(&mut self) {
+        let mut rewrites: Vec<(usize, usize, V)> = Vec::new();
+        for (idx, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                continue;
+            }
+            let Some((32, opcode)) = args.first().and_then(|&v| self.int_k(v)) else {
+                continue;
+            };
+            let (at, limit) = match opcode {
+                139 | 140 | 79 => (2usize, 0x7fff_ffc0u64),
+                68 | 69 => (2usize, 0x07ff_ffffu64),
+                78 => (3usize, 0x7fff_ffc0u64),
+                _ => continue,
+            };
+            let Some(&handle) = args.get(1) else {
+                continue;
+            };
+            if !self.is_heap_handle(handle) {
+                continue;
+            }
+            let Some(&coord) = args.get(at) else {
+                continue;
+            };
+            if let Some(op) = self.op_of(coord)
+                && let Some((inner, k)) = self.umin_limit(op)
+                && k == limit
+            {
+                rewrites.push((idx, at, inner));
+            }
+        }
+        for (idx, at, inner) in rewrites {
+            if let Op::Call(_, args) = &mut self.insts[idx].op {
+                args[at] = inner;
+            }
+        }
+    }
+
+    /// A repeated count test after a search for a record: `count == 0`
+    /// skips the search with "not found" (-1), the join asks whether the
+    /// record is -1, and the side that found one tests `count == 0` again.
+    /// A record other than -1 proves the search ran, so that second test is
+    /// known; folded, as AMD's RDNA 3 compiler took the wrong way at it and
+    /// the skinning program dd24ff46af3ae6ee stored nothing (`Shader::finish`,
+    /// which names it). Only that branch changes: the skip's edge into the
+    /// join stays. Whether a branch was folded.
+    pub(crate) fn fold_repeated_count_test(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let dominates = |a: usize, mut b: usize| loop {
+            if b == a {
+                return true;
+            }
+            if b == 0 || b == usize::MAX {
+                return false;
+            }
+            b = tree.idom[b];
+        };
+        let common = |a: usize, b: usize| {
+            let mut x = a;
+            loop {
+                if dominates(x, b) {
+                    return x;
+                }
+                if x == 0 || x == usize::MAX {
+                    return 0;
+                }
+                x = tree.idom[x];
+            }
+        };
+        // `(other, is_equal)` where `test` compares `other` with `k` (32 bits).
+        let compare = |m: &Self, test: V, k: u32| {
+            let V::Inst(i) = test else { return None };
+            let Op::Cmp(p, a, b) = m.insts[i as usize].op else {
+                return None;
+            };
+            if !matches!(p, pred::EQ | pred::NE) {
+                return None;
+            }
+            let k = Some((32, u64::from(k)));
+            if m.int_k(a) == k {
+                Some((b, p == pred::EQ))
+            } else if m.int_k(b) == k {
+                Some((a, p == pred::EQ))
+            } else {
+                None
+            }
+        };
+        let missing = |m: &Self, v: V| m.int_k(v) == Some((32, u64::from(u32::MAX)));
+        for &join in &tree.order {
+            let Some(Term::CondBr(test, yes, no)) = self.blocks[join].term else {
+                continue;
+            };
+            let Some((V::Inst(phi), equal)) = compare(self, test, u32::MAX) else {
+                continue;
+            };
+            let found = if equal { no } else { yes };
+            if yes == no
+                || found == 0
+                || tree.preds[found][..] != [join]
+                || !self.blocks[join].phis.contains(&phi)
+            {
+                continue;
+            }
+            let Op::Phi(incoming) = &self.insts[phi as usize].op else {
+                continue;
+            };
+            let preds = &tree.preds[join];
+            if !incoming.iter().any(|&(v, _)| missing(self, v))
+                || incoming.len() != preds.len()
+                || incoming.iter().any(|&(_, from)| !preds.contains(&from))
+                || preds
+                    .iter()
+                    .any(|p| !incoming.iter().any(|(_, from)| from == p))
+            {
+                continue;
+            }
+            // Every incoming edge that may give a record lies on the side of
+            // one count test that searched: found among its dominators.
+            let Some(mut arm) = incoming
+                .iter()
+                .filter_map(|&(v, from)| (!missing(self, v)).then_some(from))
+                .reduce(|a, b| common(a, b))
+            else {
+                continue;
+            };
+            while arm != 0 && arm != usize::MAX {
+                if let [first] = tree.preds[arm][..]
+                    && dominates(first, join)
+                    && !dominates(arm, join)
+                    && let Some(Term::CondBr(c, t, f)) = self.blocks[first].term
+                    && t != f
+                    && let Some((V::Inst(_), empty)) = compare(self, c, 0)
+                    && arm == (if empty { f } else { t })
+                    && let Some((again, t2, f2)) = tree.order.iter().find_map(|&b| match self.blocks[b].term {
+                        Some(Term::CondBr(test, t2, f2))
+                            if test == c && t2 != f2 && dominates(found, b) =>
+                        {
+                            Some((b, t2, f2))
+                        }
+                        _ => None,
+                    })
+                {
+                    let known = self.bool(!empty);
+                    self.blocks[again].term = Some(Term::CondBr(known, t2, f2));
+                    return true;
+                }
+                arm = tree.idom[arm];
+            }
+        }
+        false
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & (FOLD | INT_RANGE) != 0 && crate::emit::skip_heap_umin_clamp_enabled() {
+            self.strip_heap_umin_clamps();
+        }
         let module_passes = MODULE | W34_BARRIERS;
         let mut merge_cache =
             (passes & (module_passes & !DEAD & !WIDE | GUARDS | REUSE | FIXED) != 0)
@@ -1195,6 +1371,33 @@ impl Module {
             self.retype_float_joins();
             if !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
+            }
+        }
+        if passes & FLOW != 0 && !self.blocks.is_empty() && self.flow(passes) {
+            if let Some(cache) = merge_cache.as_mut() {
+                for _ in 0..4 {
+                    let mut changed = self.merge(passes, cache);
+                    if passes & FOLD != 0 {
+                        changed |= self.factor_select_i1();
+                        changed |= self.simplify_select_trees();
+                        changed |= self.narrow_guarded_selects();
+                        changed |= self.prune();
+                        changed |= self.branch_on_plain_conditions();
+                        let reached = if passes & DEAD != 0 {
+                            let effects = self.effects();
+                            Some(self.drop_dead_insts(&effects))
+                        } else {
+                            None
+                        };
+                        changed |= self.simplify_cfg(reached);
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
+                self.retype_float_joins();
             }
         }
         if self.fast_fp
@@ -2348,6 +2551,7 @@ impl Module {
         }
         let v = V::Inst(i);
         if fast_fp
+            && !self.preserve_half_exports.contains(&i)
             && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131)
         {
             return self.widened_half_source(bits);
@@ -2841,7 +3045,7 @@ impl Module {
     /// Each case is exact for every input whether the compare and multiply flush denormals:
     /// - A tested factor that is provably non-zero finite normal: its test is false.
     /// - Both factors provably non-negative and finite (no -0 or denormals): +0 × y is +0.
-    fn legacy_mul_guard(&self, c: V, x: V, y: V) -> LegacyGuard {
+    fn legacy_mul_guard(&self, c: V, x: V, y: V, fast_fp: bool) -> LegacyGuard {
         let tested = |v: V| {
             let V::Inst(ci) = v else { return None };
             let Op::Cmp(pred::OEQ, p, q) = self.insts[ci as usize].op else {
@@ -2850,11 +3054,15 @@ impl Module {
             self.zero_tested(p, q)
         };
         let normal = |v: V| self.is_provably_nonzero_finite_f32(v);
-        let nonneg = |v: V| self.is_provably_nonneg_f32(v) && self.is_provably_finite_f32(v);
+        let safe_pair = |a: V, b: V| {
+            self.is_provably_finite_f32(a)
+                && self.is_provably_finite_f32(b)
+                && (fast_fp || (self.is_provably_nonneg_f32(a) && self.is_provably_nonneg_f32(b)))
+        };
         if let Some(z) = tested(c)
             && (z == x || z == y)
         {
-            if normal(z) || (nonneg(x) && nonneg(y)) {
+            if normal(z) || safe_pair(x, y) {
                 return LegacyGuard::Product;
             }
             return LegacyGuard::Keep;
@@ -2865,7 +3073,7 @@ impl Module {
             && ((z1 == x && z2 == y) || (z1 == y && z2 == x))
         {
             let (n1, n2) = (normal(z1), normal(z2));
-            return if (n1 && n2) || (nonneg(x) && nonneg(y)) {
+            return if (n1 && n2) || safe_pair(x, y) {
                 LegacyGuard::Product
             } else if n1 {
                 LegacyGuard::Only(c2)
@@ -3499,7 +3707,7 @@ impl Module {
                     && self.insts[m_id as usize].ty == ty
                     && let Op::Bin(Bin::Mul, ma, mb) = self.insts[m_id as usize].op
                 {
-                    match self.legacy_mul_guard(c, ma, mb) {
+                    match self.legacy_mul_guard(c, ma, mb, fast_fp) {
                         LegacyGuard::Product => return Some(f),
                         LegacyGuard::Only(z) => {
                             c = z;
@@ -5208,7 +5416,6 @@ impl Module {
                     if pending.first().is_some_and(|first| {
                         first.func != read.func
                             || first.handle != read.handle
-                            || first.align != read.align
                             || first.terms != read.terms
                             || first.offset.checked_add(4 * width) != Some(read.offset)
                             || read.width + width > 4
@@ -5259,6 +5466,9 @@ impl Module {
         if let [first, later @ ..] = pending.as_slice()
             && !later.is_empty()
         {
+            let first_align = self
+                .int_k(first.align)
+                .map_or(4u32, |(_, k)| k as u32);
             let mut width = first.width;
             for read in later {
                 lanes[read.inst as usize] = Some((first.inst, width));
@@ -5266,14 +5476,17 @@ impl Module {
             }
             let mask = self.i8((1 << width) - 1);
             // Strictly clamp 3-dword (`mask=7`, 12B `float3`) loads to `align=4`
-            // so RDNA 4 `buffer_load_dwordx3` 16B-align quirks can never trigger.
-            let align4 = (width == 3).then(|| self.i32(4));
+            // so RDNA 4 `buffer_load_dwordx3` 16B-align quirks can never trigger;
+            // otherwise preserve `first`'s proven base alignment (e.g. 16B at
+            // offset 0 when merging offset 0/4/8/12) to unlock 128-bit SMEM/VMEM.
+            let new_align = if width == 3 { 4 } else { first_align };
+            let align_v = (new_align != first_align).then(|| self.i32(new_align));
             let Op::Call(_, args) = &mut self.insts[first.inst as usize].op else {
                 unreachable!()
             };
             args[4] = mask;
-            if let Some(a4) = align4 {
-                args[5] = a4;
+            if let Some(av) = align_v {
+                args[5] = av;
             }
         }
         pending.clear();
@@ -8660,7 +8873,8 @@ impl Module {
                 uses[u as usize] += 1;
             }
         }
-        let mut fmad_decl: Option<(u32, V)> = None;
+        let mut fmad_decl_f32: Option<(u32, V)> = None;
+        let mut fmad_decl_f16: Option<(u32, V)> = None;
         let f32t = self.float();
         let num_blocks = self.blocks.len();
         for b in 0..num_blocks {
@@ -8670,15 +8884,31 @@ impl Module {
             let body_len = self.blocks[b].body.len();
             for pos in 0..body_len {
                 let i = self.blocks[b].body[pos];
-                if strict_fp[i as usize]
-                    || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
-                {
+                if strict_fp[i as usize] {
                     continue;
                 }
-                let bad_sub_const = |m: &Self, v: V| {
-                    m.undef_value(v) || m.f32_value(v).is_some_and(|x| !x.is_finite())
+                let is_half = match self.types[self.insts[i as usize].ty.0 as usize] {
+                    TypeDef::Float => false,
+                    TypeDef::Half => true,
+                    _ => continue,
                 };
-                let is_nan_const = |m: &Self, v: V| m.f32_value(v).is_some_and(f32::is_nan);
+                let f16_is_finite = |bits: u16| (bits & 0x7c00) != 0x7c00;
+                let f16_is_nan = |bits: u16| (bits & 0x7c00) == 0x7c00 && (bits & 0x03ff) != 0;
+                let bad_sub_const = |m: &Self, v: V| {
+                    m.undef_value(v)
+                        || if is_half {
+                            m.f16_bits_value(v).is_some_and(|bits| !f16_is_finite(bits))
+                        } else {
+                            m.f32_value(v).is_some_and(|x| !x.is_finite())
+                        }
+                };
+                let is_nan_const = |m: &Self, v: V| {
+                    if is_half {
+                        m.f16_bits_value(v).is_some_and(f16_is_nan)
+                    } else {
+                        m.f32_value(v).is_some_and(f32::is_nan)
+                    }
+                };
                 let single_mul = |m: &Self, v: V| -> Option<(V, V)> {
                     let V::Inst(mi) = v else { return None };
                     if (mi as usize) >= uses.len()
@@ -8716,23 +8946,32 @@ impl Module {
                         // (beta.7 behavior): non-constant `fsub(a, fmul(x, y))` /
                         // `fsub(fmul(x, y), b)` in compute skinning shaders (where
                         // `strict_outputs` is empty) must keep exact IEEE rounding.
+                        let neg_finite = |m: &mut Self, v: V| -> Option<V> {
+                            if is_half {
+                                m.f16_bits_value(v)
+                                    .filter(|&bits| f16_is_finite(bits))
+                                    .map(|bits| m.f16(bits ^ 0x8000))
+                            } else {
+                                m.f32_value(v)
+                                    .filter(|x| x.is_finite())
+                                    .map(|x| m.f32((-x).to_bits()))
+                            }
+                        };
                         if let Some((x, y)) = single_mul(self, a)
                             && !bad_sub_const(self, x)
                             && !bad_sub_const(self, y)
-                            && let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite())
+                            && let Some(neg_b) = neg_finite(self, b_op)
                         {
-                            Some((x, y, self.f32((-kb).to_bits())))
+                            Some((x, y, neg_b))
                         } else if let Some((x, y)) = single_mul(self, b_op)
                             && !bad_sub_const(self, a)
                             && !bad_sub_const(self, x)
                             && !bad_sub_const(self, y)
                         {
-                            if let Some(kx) = self.f32_value(x).filter(|v| v.is_finite()) {
-                                Some((self.f32((-kx).to_bits()), y, a))
+                            if let Some(neg_x) = neg_finite(self, x) {
+                                Some((neg_x, y, a))
                             } else {
-                                self.f32_value(y)
-                                    .filter(|v| v.is_finite())
-                                    .map(|ky| (x, self.f32((-ky).to_bits()), a))
+                                neg_finite(self, y).map(|neg_y| (x, neg_y, a))
                             }
                         } else {
                             None
@@ -8741,16 +8980,30 @@ impl Module {
                     _ => None,
                 };
                 if let Some((x, y, z)) = fmad_operands {
-                    let (fmad_fn, k46) = *fmad_decl.get_or_insert_with(|| {
-                        let i32t = self.int(32);
-                        let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
-                        let V::Func(f) =
-                            self.function("dx.op.tertiary.f32", sig, Some(Attr::ReadNone), false)
-                        else {
-                            unreachable!()
-                        };
-                        (f, self.i32(46))
-                    });
+                    let (fmad_fn, k46) = if is_half {
+                        *fmad_decl_f16.get_or_insert_with(|| {
+                            let i32t = self.int(32);
+                            let f16t = self.half();
+                            let sig = self.func_ty(f16t, vec![i32t, f16t, f16t, f16t]);
+                            let V::Func(f) =
+                                self.function("dx.op.tertiary.f16", sig, Some(Attr::ReadNone), false)
+                            else {
+                                unreachable!()
+                            };
+                            (f, self.i32(46))
+                        })
+                    } else {
+                        *fmad_decl_f32.get_or_insert_with(|| {
+                            let i32t = self.int(32);
+                            let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+                            let V::Func(f) =
+                                self.function("dx.op.tertiary.f32", sig, Some(Attr::ReadNone), false)
+                            else {
+                                unreachable!()
+                            };
+                            (f, self.i32(46))
+                        })
+                    };
                     self.insts[i as usize].op = Op::Call(fmad_fn, vec![k46, x, y, z]);
                 }
             }
@@ -9208,9 +9461,29 @@ impl Module {
                             count_v(c);
                         }
                     }
-                    let mut live_ins_count = ext_use_count
+                    // Mesa/ACO separate register-file budgets: wave-uniform values live in
+                    // SGPRs (106/wave on RDNA 2/3/4, cap 48) and never compete with the
+                    // VGPR occupancy budget (24 on Wave64, 32 on RDNA 4 Wave32).
+                    const MAX_LOOP_SGPR_LIVE_INS: usize = 48;
+                    let max_vgpr_live_ins = if self.wave_size == Some(32)
+                        && crate::emit::lower::host_is_amd_rdna4()
+                    {
+                        32
+                    } else {
+                        MAX_LOOP_LIVE_INS
+                    };
+                    let is_sgpr_val = |d: u32| -> bool {
+                        wave_uni
+                            .as_deref()
+                            .is_some_and(|u| (d as usize) < u.len() && u[d as usize])
+                    };
+                    let mut vgpr_live_ins = ext_use_count
                         .keys()
-                        .filter(|&&d| !self.is_free_for_vgpr_budget(&call_kinds, d))
+                        .filter(|&&d| !self.is_free_for_vgpr_budget(&call_kinds, d) && !is_sgpr_val(d))
+                        .count();
+                    let mut sgpr_live_ins = ext_use_count
+                        .keys()
+                        .filter(|&&d| !self.is_free_for_vgpr_budget(&call_kinds, d) && is_sgpr_val(d))
                         .count();
 
                     let mut hoisted = Vec::new();
@@ -9259,16 +9532,29 @@ impl Module {
                                 continue;
                             }
                             let free_id = self.is_free_for_vgpr_budget(&call_kinds, id);
+                            let id_sgpr = is_sgpr_val(id);
                             let rem_in_loop = in_loop_uses.get(&id).copied().unwrap_or(0);
-                            let added = usize::from(!free_id && rem_in_loop > 0);
-                            let freed = op_counts
+                            let added_vgpr = usize::from(!free_id && !id_sgpr && rem_in_loop > 0);
+                            let added_sgpr = usize::from(!free_id && id_sgpr && rem_in_loop > 0);
+                            let freed_vgpr = op_counts
                                 .iter()
                                 .filter(|&&(d, occ)| {
                                     !self.is_free_for_vgpr_budget(&call_kinds, d)
+                                        && !is_sgpr_val(d)
                                         && ext_use_count.get(&d).copied().unwrap_or(0) == occ
                                 })
                                 .count();
-                            if added > freed && live_ins_count + added - freed > MAX_LOOP_LIVE_INS {
+                            let freed_sgpr = op_counts
+                                .iter()
+                                .filter(|&&(d, occ)| {
+                                    !self.is_free_for_vgpr_budget(&call_kinds, d)
+                                        && is_sgpr_val(d)
+                                        && ext_use_count.get(&d).copied().unwrap_or(0) == occ
+                                })
+                                .count();
+                            if (added_vgpr > freed_vgpr && vgpr_live_ins + added_vgpr - freed_vgpr > max_vgpr_live_ins)
+                                || (added_sgpr > freed_sgpr && sgpr_live_ins + added_sgpr - freed_sgpr > MAX_LOOP_SGPR_LIVE_INS)
+                            {
                                 keep.push(id);
                                 continue;
                             }
@@ -9278,7 +9564,11 @@ impl Module {
                                     if *cnt == 0 {
                                         ext_use_count.remove(&d);
                                         if !self.is_free_for_vgpr_budget(&call_kinds, d) {
-                                            live_ins_count = live_ins_count.saturating_sub(1);
+                                            if is_sgpr_val(d) {
+                                                sgpr_live_ins = sgpr_live_ins.saturating_sub(1);
+                                            } else {
+                                                vgpr_live_ins = vgpr_live_ins.saturating_sub(1);
+                                            }
                                         }
                                     }
                                 }
@@ -9287,7 +9577,11 @@ impl Module {
                             if rem_in_loop > 0 {
                                 ext_use_count.insert(id, rem_in_loop);
                                 if !free_id {
-                                    live_ins_count += 1;
+                                    if id_sgpr {
+                                        sgpr_live_ins += 1;
+                                    } else {
+                                        vgpr_live_ins += 1;
+                                    }
                                 }
                             }
                             def_block[id as usize] = preheader;
@@ -10849,6 +11143,7 @@ impl Module {
             return false;
         }
         let uni = self.wave_uniform_set();
+        let effects = self.effects();
         let is_u = |v: V| match v {
             V::Const(_) | V::Global(_) | V::Func(_) => true,
             V::Inst(i) => uni[i as usize],
@@ -10926,6 +11221,7 @@ impl Module {
             count: V,
             cap: Option<u32>,
             tid: V,
+            clamped: bool,
         }
 
         let mut matches = Vec::new();
@@ -10955,7 +11251,11 @@ impl Module {
             if back != hdr || miss_blk >= n || tree.preds[miss_blk] != [latch_blk] {
                 continue;
             }
-            if !self.blocks[found_blk].body.is_empty() || !self.blocks[miss_blk].body.is_empty() {
+            if !self.blocks[found_blk].body.is_empty()
+                || !self.blocks[miss_blk].body.is_empty()
+                || !self.blocks[found_blk].phis.is_empty()
+                || !self.blocks[miss_blk].phis.is_empty()
+            {
                 continue;
             }
             let (Some(Term::Br(j1)), Some(Term::Br(j2))) =
@@ -10972,6 +11272,14 @@ impl Module {
             }
             let join_blk = j1;
             if self.blocks[join_blk].phis.len() != 1 {
+                continue;
+            }
+            if [hdr, latch_blk].iter().any(|&b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&i| self.class(&effects, i).is_write())
+            }) {
                 continue;
             }
             let res_phi = self.blocks[join_blk].phis[0];
@@ -11131,7 +11439,25 @@ impl Module {
                 continue;
             }
             let handle = raw_args[1];
-            let byte_off = raw_args[2];
+            let (byte_off, clamped) = match raw_args[2] {
+                V::Inst(cid) => match &self.insts[cid as usize].op {
+                    Op::Call(cf, cargs)
+                        if self.funcs[*cf as usize].name == "dx.op.binary.i32"
+                            && cargs.len() == 3
+                            && self.int_k(cargs[0]) == Some((32, 40)) =>
+                    {
+                        if self.int_k(cargs[2]) == Some((32, 0x7fff_ffc0)) {
+                            (cargs[1], true)
+                        } else if self.int_k(cargs[1]) == Some((32, 0x7fff_ffc0)) {
+                            (cargs[2], true)
+                        } else {
+                            (raw_args[2], false)
+                        }
+                    }
+                    _ => (raw_args[2], false),
+                },
+                _ => (raw_args[2], false),
+            };
             let V::Inst(off_add) = byte_off else {
                 continue;
             };
@@ -11268,6 +11594,7 @@ impl Module {
                 count,
                 cap,
                 tid,
+                clamped,
             });
         }
 
@@ -11340,6 +11667,12 @@ impl Module {
             let safe_idx = self.bin(coop_hdr, Bin::Add, safe_i, m.base);
             let scaled = self.bin(coop_hdr, Bin::Mul, safe_idx, k176);
             let addr = self.bin(coop_hdr, Bin::Add, scaled, k64);
+            let addr = if m.clamped {
+                let limit = self.i32(0x7fff_ffc0);
+                self.emit_dx_op(coop_hdr, "binary.i32", Attr::ReadNone, i32t, 40, &[addr, limit])
+            } else {
+                addr
+            };
             let raw = self.emit_dx_op(
                 coop_hdr,
                 "rawBufferLoad.f32",
@@ -22413,5 +22746,137 @@ mod beta8_compiler_tests {
         assert_eq!(trunc_zext_count, 0, "zero Trunc/ZExt pack/unpack overhead remaining");
         let mut dxil_rt = s_rt.finish();
         validate_dxil(&mut dxil_rt, "wave2a_sm62_native_f16_roundtrip_collapsed");
+    }
+
+    #[test]
+    fn amd_native_strips_redundant_heap_umin_clamp_but_preserves_root_and_non_amd() {
+        let run = |skip_heap_clamp: bool| {
+            struct Guard(Option<bool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    crate::emit::TEST_SKIP_HEAP_UMIN_CLAMP.set(self.0);
+                }
+            }
+            let _g = Guard(crate::emit::TEST_SKIP_HEAP_UMIN_CLAMP.replace(Some(skip_heap_clamp)));
+
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let f_false = s.m.bool(false);
+            let i32t = s.t.i32;
+            let voidt = s.t.void;
+
+            let off = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let heap_raw = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[k0, f_false, f_false]);
+            let heap_srv = s.annotate(b, heap_raw, 11, 0);
+            let heap_uav_raw = s.op(b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[k1, f_false, f_false]);
+            let heap_uav = s.annotate(b, heap_uav_raw, 11 | 0x1000, 0);
+            let root_srv = s.root_srv_handle(0);
+            let root_uav = s.root_uav_handle_with(1, false);
+
+            assert!(s.m.is_heap_handle(heap_srv));
+            assert!(s.m.is_heap_handle(heap_uav));
+            assert!(!s.m.is_heap_handle(root_srv));
+            assert!(!s.m.is_heap_handle(root_uav));
+
+            let h_ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 139, &[heap_srv, off, undef, m1, k4]);
+            let h_val = s.m.extract(b, h_ld, 0);
+            let r_ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 139, &[root_srv, off, undef, m1, k4]);
+            let r_val = s.m.extract(b, r_ld, 0);
+            let sum = s.m.bin(b, Bin::Add, h_val, r_val);
+            let h_atom = s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[heap_uav, k0, off, undef, undef, sum]);
+            let h_buf = s.op(b, "bufferLoad.i32", Attr::ReadOnly, s.t.res_ret_i32, 68, &[heap_srv, off, undef]);
+            let h_bval = s.m.extract(b, h_buf, 0);
+            let out_val = s.m.bin(b, Bin::Xor, h_atom, h_bval);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[heap_uav, off, undef, out_val, undef, undef, undef, m1, k4]);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[root_uav, off, undef, out_val, undef, undef, undef, m1, k4]);
+            s.m.terminate(b, Term::Ret);
+
+            s.m.optimise(DEAD | FOLD | INT_RANGE);
+
+            let umin_count = s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| s.m.umin_limit(&s.m.insts[id as usize].op).is_some())
+                .count();
+            let heap_ld_off = s.m.call_args(h_ld, "dx.op.rawBufferLoad.i32").unwrap()[2];
+            let root_ld_off = s.m.call_args(r_ld, "dx.op.rawBufferLoad.i32").unwrap()[2];
+            let heap_atom_off = s.m.call_args(h_atom, "dx.op.atomicBinOp.i32").unwrap()[3];
+            let heap_buf_off = s.m.call_args(h_buf, "dx.op.bufferLoad.i32").unwrap()[2];
+            (
+                umin_count,
+                heap_ld_off == off,
+                root_ld_off == off,
+                heap_atom_off == off,
+                heap_buf_off == off,
+            )
+        };
+
+        // Native Windows AMD: heap ops drop redundant umin, root descriptors keep it.
+        let (amd_umins, amd_heap_raw, amd_root_raw, amd_heap_atom, amd_heap_buf) = run(true);
+        assert!(amd_heap_raw, "native AMD must strip heap rawBufferLoad umin");
+        assert!(amd_heap_atom, "native AMD must strip heap atomicBinOp umin");
+        assert!(amd_heap_buf, "native AMD must strip heap bufferLoad umin");
+        assert!(!amd_root_raw, "root descriptors must ALWAYS keep umin clamp");
+        assert_eq!(amd_umins, 2, "only the 2 root descriptor ops keep umin");
+
+        // NVIDIA / Wine: all ops keep umin clamp.
+        let (nv_umins, nv_heap_raw, nv_root_raw, nv_heap_atom, nv_heap_buf) = run(false);
+        assert!(!nv_heap_raw, "non-AMD / Wine must keep heap rawBufferLoad umin");
+        assert!(!nv_heap_atom, "non-AMD / Wine must keep heap atomicBinOp umin");
+        assert!(!nv_heap_buf, "non-AMD / Wine must keep heap bufferLoad umin");
+        assert!(!nv_root_raw, "non-AMD / Wine must keep root descriptor umin");
+        assert_eq!(nv_umins, 6, "all 6 buffer ops keep umin on non-AMD / Wine");
+    }
+}
+
+#[cfg(test)]
+mod repeated_count_test_tests {
+    use super::*;
+
+    /// The record searches' shape: `count == 0` skips the first search with
+    /// -1, the join asks whether the record is -1, and the side that found
+    /// one tests `count == 0` again (`same`) or another value.
+    fn searches(same: bool) -> (Module, usize) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let [entry, skip, search, join, body, skip2, work, exit] = [(); 8].map(|_| m.new_block());
+        let (op, zero, one, seven, none) = (m.i32(93), m.i32(0), m.i32(1), m.i32(7), m.i32(u32::MAX));
+        let count = m.call(entry, tid, vec![op, zero]);
+        let empty = m.cmp(entry, pred::EQ, count, zero);
+        m.terminate(entry, Term::CondBr(empty, skip, search));
+        m.terminate(skip, Term::Br(join));
+        let found = m.bin(search, Bin::Add, count, one);
+        m.terminate(search, Term::Br(join));
+        let record = m.phi(join, i32t);
+        m.set_phi(record, vec![(none, skip), (found, search)]);
+        let some = m.cmp(join, pred::NE, none, record);
+        m.terminate(join, Term::CondBr(some, body, exit));
+        let again = if same { empty } else { m.cmp(body, pred::EQ, count, seven) };
+        m.terminate(body, Term::CondBr(again, skip2, work));
+        m.terminate(skip2, Term::Br(exit));
+        m.terminate(work, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        (m, body)
+    }
+
+    #[test]
+    fn a_count_test_repeated_after_a_found_record_is_known() {
+        let (mut m, body) = searches(true);
+        assert!(m.fold_repeated_count_test());
+        // Found a record: the count was not 0, so the second test is false.
+        let Some(Term::CondBr(c, ..)) = m.blocks[body].term else { panic!("a branch") };
+        assert_eq!(m.int_k(c), Some((1, 0)));
+        assert!(!m.fold_repeated_count_test());
+        // Another test there is left as it is.
+        let (mut m, _) = searches(false);
+        assert!(!m.fold_repeated_count_test());
     }
 }

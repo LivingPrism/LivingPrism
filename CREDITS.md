@@ -40,8 +40,11 @@
   - `7a4397f7`: Sun-shadow rounding accuracy fix eliminating distant shadow speckling.
 - **`Native-Runtime-AMD` (`BosequiousBohai/Native-Runtime-AMD@2cdb36a6`) & `ScaryMerge` (`sheazywi/ScaryMerge@762cd27c`)** (`GPL-3.0-or-later`):
   - `LARP_DISABLE_BG_WORK` pacing option and `LARP_DPI_AWARE` high-DPI windowing support.
-- **`sousanamain/larp` (`c973e548`) & `PengVIn` (`7ae3cb1`)** (`GPL-3.0-or-later`):
+- **`sousanamain/larp` (`c973e548`, `v1.3.2-rc.6`) & `PengVIn` (`7ae3cb1`)** (`GPL-3.0-or-later`):
   - Bounded 8,192-entry `Arc<texture::Texture>` console texture layout cache (`resource.rs`).
+  - `v1.0.2`: Official AMD FidelityFX FSR 3.1/4.0 driver-assisted SwapChain Proxy (`LARP_FSR_FG_PROXY`, `LARP_FSR_FG_SWAPCHAIN_VERSION`, `LARP_FSR_FG_UI`, `LARP_ANTILAG2_FG`), `LARP_MESH_WAVE32`, `LARP_D16_BIAS`, `LARP_CMP_SAMPLER_FIX`, `#5515`/`#5516`/`#5519`/`#3908`/`#5509` shader compiler wins, PR `#25` CPU hotpath (`InlineWords`, `RwLock` heap picks/loose, TLS-batched `heapfeed`, lock-free `titleviews::shown`, 32 MiB staging arenas), `#6604` clearable alias-pool UAVs, and `#6855`/`#6856`/`#6858`/`#6885`/`#6324` stability fixes.
+- **`larp-more-better` (`larp-more-better/larp-more-better`, `v0.6.0`)** (`GPL-3.0-or-later`, integrated in `v1.0.2`):
+  - Bounded async residency (`D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET` + `PAGING_BACKOFF` + bounded waits in `residency.rs`), directional sun-shadow `any_live` HLSL fix (`eae3498e6553afa8`/`b8f3f7979d6bbc50`), GI-Ultra water reflection flicker fix (`9a33a94e28209a2f`), Aftermath OOB LDS TDR fixes (`34992f2b65a789a5`/`67353810417f6c19`), `LARP_CARD_CLOCK=0` default, audio/DSP priority-inversion fix, Intel hybrid CPU placement guard, pure-AMD Streamline guard, and HDR10 swapchain metadata (`IDXGISwapChain4::SetHDRMetaData`).
 - **`larp-RT` (`zeldapkmn/larp-RT`)** (`GPL-3.0-or-later`):
   - `c40787ca` (`#3845`): GFX10 addrlib slab-major thick-3D volume mip-chain layout (`larp-formats/src/texture.rs`).
 - **`larp-amd` (`iceboerg00/larp-amd`, `amd-4.7`) & `SousaTrashBin/larp`** (`GPL-3.0-or-later`, integrated in `v1.0.0-beta.8`):
@@ -52,6 +55,11 @@
   - `b493b51d`: Frame-pacing / scheduling refinements adapted for LivingPrism.
 - **`VictoryX`** (`GPL-3.0-or-later`, integrated in `v1.0.0-beta.8`):
   - `#132`, `#151`, `#152`, `#154`: GPU barrier, scheduling, and runtime stability fixes adapted for LivingPrism.
+- **`Kelvaroq` contributors (`0.3.1-test.46`)** (`GPL-3.0-or-later`):
+  - Shader compiler & GPU pipeline wins: Mesh Early Outputs, CFG Diamond Flattening, Mesh Output Pruning, Root Constant Priority, FP16 Export Clamping, `sousa_rdna_float` / `larprtx_helper_wave` / `clancy_dd24ff46` / `vilocity_lds_pairs` shader passes, `ScatterQueue` GPU compute scatter, `poolheap` left-edge + shaker compaction & `OwnPolicy::History`, parallel RT BVH build overlap & trace preference, Reflex sleep deadlock breaker, `LARP_POOL_ROOM` worker pool cap, `WaitOnAddress` fence waits, and `sun_leaf_alpha` alpha-tested RT sun shadows (`20x RTShadowTrace32` compute shaders) + `victory_34fb_bloom` GI rainbow-bloom fix + RT specular lattice fix.
+  - Runtime, memory, scheduler & launcher hardening: Low-4GiB Reservation, Watchdog Guards, Off-Submit Retirement & Lock-Free Prep, EcoQoS/Pro-Audio Hygiene, PDH GPU Load telemetry, Launcher NVIDIA `DXCache` Safe Rotation Guard, `26 GiB + VRAM` virtual-memory preflight advisory, and Kelvaroq/XSEmu save auto-discovery.
+- **`XEL` (`Prime1997-xel`)** (`GPL-3.0-or-later`):
+  - NVIDIA `DISABLE_BACKGROUND_WORK` deadlock fix and `OwnPolicy::History` / `LARP_ASYNC_COMPUTE` vendor tuning cross-reference.
 
 ## External Tooling & Optional Third-Party Runtimes (Not Bundled)
 None of the following proprietary binaries are committed to this repository or bundled in release archives:

@@ -41,7 +41,8 @@ pub enum ShaderError {
 /// hashing them into every shader's global key (`emit/rayquery.rs` and
 /// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
 /// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
-/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs` and one-wave LDS
+/// counter programs (`LARP_LDS_PAIRS`), `emit/intersect.rs`
 /// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
 /// `v_movrel*`, `emit/counted.rs` for shaders with backward branches, and
 /// `emit/uniform_rfl.rs` for compute shaders (Wave32 and Wave64) with
@@ -75,17 +76,23 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/gates.rs"),
+        include_str!("emit/bitcode/lds_cas.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/flow.rs"),
+        include_str!("emit/bitcode/sig_ids.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/early_outputs.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/mesh_prune.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/out_rows.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/shader/nonuniform.rs"),
@@ -143,7 +150,9 @@ pub const SWITCHES: &[&str] = &[
     "LARP_AMD_FAST_FP",
     "LARP_AMD_WAVE32",
     "LARP_BVH_FENCES",
+    "LARP_CFG_FLOW_OPT",
     "LARP_CLASSIFIER_UINT",
+    "LARP_CMP_SAMPLER_FIX",
     "LARP_COALESCE_STORES",
     "LARP_COHERENT_VIEWS",
     "LARP_COHERENT_WRITTEN_TOO",
@@ -157,16 +166,23 @@ pub const SWITCHES: &[&str] = &[
     "LARP_HOST_FLOAT",
     "LARP_HOST_WAVE",
     "LARP_INTERP_HIGH_HALF",
+    "LARP_INTERP_ROWS",
     "LARP_JOIN_EDGES",
+    "LARP_LDS_NEGATED_ADD_CAS",
+    "LARP_LDS_PAIRS",
     "LARP_LICM_SRV_LOADS",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
+    "LARP_MESH_EARLY_OUTPUTS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
+    "LARP_MESH_OUTPUT_PRUNE",
+    "LARP_MESH_WAVE32",
     "LARP_NVIDIA_STRICT_FP",
     "LARP_OPT_SPLIT_EFFECTS",
     "LARP_PLAIN_INTS",
     "LARP_PROMOTE_RAW_ALIGN",
+    "LARP_RDNA_FLOAT",
     "LARP_ROBDD_COFACTOR",
     "LARP_SELECTIVE_FAST_FP",
     "LARP_SHADER_LOOP_LIMIT",

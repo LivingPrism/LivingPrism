@@ -58,6 +58,7 @@ pub(super) fn frame(presents: u64, expected_mode: Size) {
     if mode == Size::Off || mode != expected_mode {
         return;
     }
+    super::perf::sync_gpu_load(mode);
     let cur_session = super::perf::session();
     if held.as_ref().is_some_and(|r| r.session != cur_session) {
         *held = None;
@@ -101,6 +102,7 @@ pub(super) fn frame(presents: u64, expected_mode: Size) {
 
 /// Synchronizes the recorder and painter thread whenever the user switches HUD mode.
 pub(super) fn sized(size: Size) {
+    super::perf::sync_gpu_load(size);
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if size == Size::Off {
         *held = None;

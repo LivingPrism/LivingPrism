@@ -814,17 +814,18 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
     if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
         && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+        && (rule_of(h) == Some(Rule::LanePairs)
+            || (program.is_none_or(super::one_console_wave) && features.lds_counter_pairs))
     {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
@@ -1131,7 +1132,7 @@ mod tests {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
 
-        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        // Tag 14: Rule::LanePairs OR one-wave wave64 CS with >=2 returning LDS counter atomics on wave32 host.
         let h_pairs = WHOLE
             .iter()
             .find(|(_, r)| *r == Rule::LanePairs)
@@ -1144,6 +1145,26 @@ mod tests {
         tags.clear();
         let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), false, Some(&mut tags));
         assert!(!tags.contains(&14), "wave64 host must not emit tag 14: {tags:?}");
+
+        let mut p_lds_pairs = cs_program(true, [64, 1, 1]);
+        p_lds_pairs.code = to_bytes(&[
+            0xD800_0000 | (0x20 << 18),
+            0,
+            0xD800_0000 | (0x21 << 18),
+            0,
+            0xBF81_0000,
+        ]);
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_lds_pairs), Rules::default(), true, Some(&mut tags));
+        assert!(tags.contains(&14), "one-wave wave64 CS with >=2 ds_*_rtn_u32 on wave32 must emit tag 14: {tags:?}");
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_lds_pairs), Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&14), "wave64 host must not emit tag 14 for LDS counter CS: {tags:?}");
+        let mut p_lds_two_waves = cs_program(true, [128, 1, 1]);
+        p_lds_two_waves.code = p_lds_pairs.code.clone();
+        tags.clear();
+        let _ = rules_digest(UNLISTED, Some(&p_lds_two_waves), Rules::default(), true, Some(&mut tags));
+        assert!(!tags.contains(&14), "two-wave CS must not emit tag 14 for LDS counter pairs: {tags:?}");
 
         // Tag 15: BVH opcode (`image_bvh64_intersect_ray`: MIMG op 0xE7 => bit 7 in bit 0).
         let mut p_bvh = cs_program(false, [64, 1, 1]);

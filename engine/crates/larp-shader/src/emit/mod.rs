@@ -112,7 +112,9 @@ pub mod host;
 mod interphigh;
 mod lower;
 mod made;
+mod mesh_prune;
 mod meshexact;
+mod out_rows;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -129,6 +131,50 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use user_zero_verify::{UserZeroReport, verify_nvidia_user_zero_dxil};
 pub use sampler::StaticSampler;
+
+/// `LARP_CMP_SAMPLER_FIX` (on by default on an AMD host; `1` on any host,
+/// `0` off): an immediate sampler a program compares with gets the
+/// comparison reduction in place of its own (`(filter & !0x180) | 0x80`).
+/// Off, the comparison bit is ORed in, which turns a minimum-reduction
+/// (0x100) sampler into a maximum one (0x180). From VIctory Bogdy (ByBogdy/
+/// victory-bogdy engine V2.1, on AMD since; GPL-3.0).
+fn cmp_sampler_fix() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        parse_cmp_sampler_fix(std::env::var("LARP_CMP_SAMPLER_FIX").ok().as_deref())
+    });
+    asked.unwrap_or_else(lower::host_is_amd)
+}
+
+fn parse_cmp_sampler_fix(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+/// A static sampler's filter with the comparison reduction (`fixed`: the
+/// reduction it had cleared first).
+fn comparison_filter(filter: u32, fixed: bool) -> u32 {
+    if fixed { (filter & !0x180) | 0x80 } else { filter | 0x80 }
+}
+
+#[test]
+fn comparison_filter_replaces_the_reduction_only_when_fixed() {
+    assert!(crate::SWITCHES.contains(&"LARP_CMP_SAMPLER_FIX"));
+    // Minimum reduction (0x100) of a linear filter (0x15).
+    assert_eq!(comparison_filter(0x115, true), 0x95);
+    assert_eq!(comparison_filter(0x115, false), 0x195);
+    assert_eq!(comparison_filter(0x15, true), 0x95);
+    assert_eq!(comparison_filter(0x15, false), 0x95);
+    // Maximum (0x180) becomes comparison too.
+    assert_eq!(comparison_filter(0x195, true), 0x95);
+    assert_eq!(parse_cmp_sampler_fix(None), None);
+    assert_eq!(parse_cmp_sampler_fix(Some(" 0 ")), Some(false));
+    assert_eq!(parse_cmp_sampler_fix(Some("on")), Some(true));
+}
+
 pub use lower::{
     AmdWave32Mode, CoherentViewsMode, FMA_SPLIT_TARGET_HASH, FmaSplit, amd_wave32_cache_tag,
     amd_wave32_mode, bvh_fences_enabled, coherent_views_cache_tag, coherent_views_enabled,
@@ -136,10 +182,104 @@ pub use lower::{
     fma_split_cache_tag, fma_split_enabled, fma_split_for_hash, fma_split_mode,
     heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_amd_rdna2, host_is_amd_rdna4,
     host_is_rdna2, host_is_rdna4, host_max_wave, host_native_16bit, host_nvidia, host_uses_wave32,
-    plain_ints_enabled, set_host_amd, set_host_amd_rdna2, set_host_amd_rdna4, set_host_max_wave,
-    set_host_min_wave, set_host_native_16bit, set_host_nvidia, set_host_rdna2, set_host_rdna4,
-    uav_fences_enabled,
+    mesh_wave32_enabled, plain_ints_enabled, set_host_amd, set_host_amd_rdna2, set_host_amd_rdna4,
+    set_host_max_wave, set_host_min_wave, set_host_native_16bit, set_host_nvidia, set_host_rdna2,
+    set_host_rdna4, uav_fences_enabled, with_fp16_exports,
 };
+pub use mesh_prune::{
+    MESH_OUTPUT_PRUNE, OutputPrune, inputs_unlinked, mesh_output_limit, mesh_output_prune,
+    mesh_output_size, rows_differ, unread_outputs, with_pruned_outputs,
+};
+pub use out_rows::interp_rows;
+pub use shader::{lds_negated_add_cas, pinned_wave, with_wave_unpinned};
+
+/// Parses an explicit `LARP_RDNA_FLOAT` value (decimal or `0x`/`0X` hex), masked to known
+/// [`rdna`] bits; returns `None` when unset or unparseable.
+fn parse_rdna_float_override(value: Option<&str>) -> Option<u32> {
+    value
+        .and_then(|v| {
+            let v = v.trim();
+            match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            }
+        })
+        .map(|n| n & (rdna::ALL | rdna::LEGACY_PLAIN | rdna::LEGACY_LIKELY_FINITE))
+}
+
+/// Parses `LARP_RDNA_FLOAT` (decimal or `0x`/`0X` hex), masked to known [`rdna`] bits;
+/// defaults to [`rdna::EXACT`] when unset or unparseable.
+#[cfg(test)]
+fn parse_rdna_float(value: Option<&str>) -> u32 {
+    parse_rdna_float_override(value).unwrap_or(rdna::EXACT)
+}
+
+/// Explicit `LARP_RDNA_FLOAT` bitmask when set and parseable; `None` when unset or unparseable.
+pub(crate) fn rdna_float_override() -> Option<u32> {
+    static MASK: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        parse_rdna_float_override(std::env::var("LARP_RDNA_FLOAT").ok().as_deref())
+    })
+}
+
+/// Which RDNA float forms are active on AMD hosts (`LARP_RDNA_FLOAT`, decimal or `0x` hex;
+/// defaults to [`rdna::EXACT`]). Kept in the shader cache and warm manifest keys.
+pub fn rdna_float() -> u32 {
+    rdna_float_override().unwrap_or(rdna::EXACT)
+}
+
+/// Bitmask constants for `LARP_RDNA_FLOAT` ([`rdna_float`]).
+pub mod rdna {
+    /// Hardware `v_max_f32` / `v_min_f32` signed-zero ordering matches the console.
+    pub const MAX_MIN: u32 = 1;
+    /// Legacy product (`0 × anything = 0`) single-factor zero compare.
+    pub const LEGACY_MUL: u32 = 2;
+    /// `v_med3_f32` two-constant clamp fast path.
+    pub const MED3: u32 = 4;
+    /// Hardware `v_fract_f32` already stays strictly below `1.0`.
+    pub const FRACT: u32 = 8;
+    /// Default exact forms (`MAX_MIN | MED3 | FRACT`).
+    pub const EXACT: u32 = MAX_MIN | MED3 | FRACT;
+    /// Every standard form.
+    pub const ALL: u32 = 15;
+    /// Experimental, outside [`ALL`] (`LARP_RDNA_FLOAT=0x1f`): every legacy
+    /// product (`0 × anything = 0`) is the plain one, with no test for a zero
+    /// factor. Not exact: where a factor is 0 and the other infinite or NaN the
+    /// product is NaN where the console's is 0, and -0 where it is +0. For
+    /// measuring what the zero tests cost; a picture check decides the rest.
+    pub const LEGACY_PLAIN: u32 = 16;
+    /// Outside [`ALL`] (`LARP_RDNA_FLOAT=0x2d`, with [`EXACT`]): a legacy product is the
+    /// plain one where neither factor may be an infinity or NaN by where it comes from
+    /// (not a divide, `exp2`, `log2` or `rsqrt`, through negations, `fabs`, selects, phis
+    /// and bitcasts, three steps deep: `bitcode::Module::may_be_non_finite`), and the
+    /// program tests no float's class (`v_cmp_class`). As VIctory Bogdy's
+    /// `FAST_MUL_LEGACY`, on by default there on RX 9000 cards. Not exact where a value the
+    /// analysis takes as finite is an infinity or NaN (a read, an interpolant): the
+    /// product is then NaN where the console's is 0, and -0 where it is +0.
+    pub const LEGACY_LIKELY_FINITE: u32 = 32;
+}
+
+/// Whether `native` is a console wave64 compute program whose group is one console wave
+/// (ported from VODKA 0.7.5, 926b76c).
+pub(crate) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(
+            native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64
+        )
+}
+
+/// Whether one-wave compute programs with two or more returning LDS counter atomics run as lane
+/// pairs on a 32-lane host (default ON; `LARP_LDS_PAIRS=0`/`off`/`false`/`no` disables).
+/// The value is part of the translation, so the shader cache and warm manifest key on it.
+pub fn lds_pairs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_PAIRS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bool_switch_default_on(std::env::var_os("LARP_LDS_PAIRS").as_deref()))
+}
 
 /// Whether CFG-disjoint ray-query sites with identical static flags may reuse
 /// a single entry-block `allocateRayQuery` handle.
@@ -237,6 +377,66 @@ thread_local! {
     /// For tests on this thread: overrides `LARP_UNIFORM_LOADS`.
     pub(crate) static TEST_UNIFORM_LOADS: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides [`skip_heap_umin_clamp_enabled`].
+    pub(crate) static TEST_SKIP_HEAP_UMIN_CLAMP: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_CFG_FLOW_OPT`.
+    pub(crate) static TEST_CFG_FLOW_OPT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_MESH_EARLY_OUTPUTS`.
+    pub(crate) static TEST_MESH_EARLY_OUTPUTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// For tests on this thread: overrides `LARP_LDS_PAIRS`.
+    pub(crate) static TEST_LDS_PAIRS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static EARLY_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_CFG_FLOW_OPT`: enables pure-ALU CFG diamond/triangle flattening and
+/// single-predecessor pure block chaining (`bitcode::opt::FLOW`, default ON;
+/// `0`/`off`/`false`/`no` disables).
+pub fn cfg_flow_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CFG_FLOW_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bool_switch_default_on(std::env::var_os("LARP_CFG_FLOW_OPT").as_deref()))
+}
+
+/// `LARP_MESH_EARLY_OUTPUTS`: stores mesh vertex/primitive output channels
+/// where their values are produced instead of keeping them live until the late
+/// console export block (default ON; `0`/`off`/`false`/`no` disables).
+pub fn mesh_early_outputs() -> bool {
+    if EARLY_OFF.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_EARLY_OUTPUTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bool_switch_default_on(std::env::var_os("LARP_MESH_EARLY_OUTPUTS").as_deref())
+    })
+}
+
+pub fn without_mesh_early_outputs<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EARLY_OFF.set(self.0);
+        }
+    }
+    let _restore = Restore(EARLY_OFF.replace(true));
+    f()
+}
+
+pub fn take_mesh_early_tally() -> Option<[u32; 2]> {
+    lower::take_early_tally()
 }
 
 /// Parses a boolean toggle that defaults to ON (`true`);
@@ -412,6 +612,19 @@ fn on_wine() -> bool {
             false
         }
     })
+}
+
+/// Whether the NVIDIA/vkd3d-proton buffer-offset `umin` clamp can be skipped on
+/// bounded descriptor-heap views (`createHandleFromHeap`), while strictly keeping
+/// it on unbounded root descriptors (`createHandleFromBinding`) and `cbufferLoadLegacy`.
+/// Active only on native Windows AMD (`host_is_amd() && !on_wine()`; upstream
+/// `larpcity/larp#5509`).
+pub fn skip_heap_umin_clamp_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_HEAP_UMIN_CLAMP.get() {
+        return on;
+    }
+    host_is_amd() && !on_wine()
 }
 
 /// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
@@ -866,6 +1079,18 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
+/// Translates `container` for a compute PSO wave-pin retry (`LARP_WAVE_PIN_RETRY`):
+/// when `unpinned` is true, drops the redundant `[WaveSize(N)]` declaration on a
+/// host whose waves are strictly size `N`; when `unpinned` is false, re-translates
+/// using exact 32-lane wave forms on a host supporting 32-lane waves.
+pub fn translate_wave_retry(container: &[u8], unpinned: bool) -> Result<HostShader, ShaderError> {
+    if unpinned {
+        shader::with_wave_unpinned(|| translate(container))
+    } else {
+        lower::with_forced_wave32(|| translate_for_host(container))
+    }
+}
+
 /// [`translate`] of a mesh program's container for a depth-only pipeline with
 /// no pixel shader: keeps only rasterizer-consumed system outputs (`SV_Position`,
 /// `SV_ClipDistance`, `SV_CullDistance`, `SV_RenderTargetArrayIndex`,
@@ -1252,6 +1477,32 @@ fn emit_forms(
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
+        }
+    }
+    // Ported from VODKA 0.7.5 (926b76c, `split_lds_atomics`): a console wave64 compute program
+    // whose group is one console wave and which does two or more returning LDS counter atomics
+    // (`ds_add_rtn_u32`, `ds_sub_rtn_u32`). Split into two 32-lane host waves, the halves race
+    // at each atomic on their own, so the counters can be handed out in different orders than
+    // on the console (CS_Visibility 369cbe906ea72764 assigns emitter sort-key prefixes and
+    // sorted-buffer base offsets that way: particles drawn with another emitter's texture, and
+    // blinking). Run the console wave whole instead, two console lanes to a host thread. Unlike
+    // VODKA, a program the pairing refuses keeps its other forms (as before this change).
+    // `LARP_LDS_PAIRS=0` turns it off ([`lds_pairs`]).
+    if native.stage == HwStage::Cs
+        && host_uses_wave32()
+        && lds_pairs()
+        && one_console_wave(native)
+        && p.blocks
+            .iter()
+            .flat_map(|blk| &blk.insts)
+            .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+            .count()
+            >= 2
+    {
+        let paired = lane_pairs(c, native, p);
+        let ok = matches!(&paired, Ok((_, wave)) if *wave != Some(64));
+        if ok {
+            return paired.map(|(shader, _)| shader);
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -1747,6 +1998,9 @@ fn emit_program(
     for e in &mut prims {
         e.interp = 1;
     }
+    if !pixel && out_rows::interp_rows() {
+        out_rows::one_mode_per_row(&mut outputs);
+    }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0
     // from runtime info version 2 on.
@@ -1789,7 +2043,9 @@ fn emit_program(
             .map(|(n, &w)| {
                 let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    // Comparison replaces the reduction: a minimum (0x100)
+                    // sampler must not become a maximum one (0x180).
+                    s.filter = comparison_filter(s.filter, cmp_sampler_fix());
                 }
                 s
             })
@@ -2490,5 +2746,292 @@ mod no_live_quads_tests {
         super::TEST_UNIFORM_LOADS.set(Some(false));
         assert!(!super::uniform_loads_enabled());
         super::TEST_UNIFORM_LOADS.set(prev);
+    }
+
+    #[test]
+    fn mesh_early_outputs_moves_channels_and_falls_back_cleanly() {
+        let input = synthetic_mesh_container();
+        let (early_res, early_ops) = super::shader::recording(|| super::translate(&input));
+        let mut early = early_res.expect("mesh translation with early outputs should succeed");
+        let early_tally = super::take_mesh_early_tally();
+        assert!(
+            early_tally.is_some_and(|[moved, exported]| moved > 0 && exported >= moved),
+            "expected early outputs to move at least one channel, got {early_tally:?}"
+        );
+
+        let (off_res, off_ops) =
+            super::shader::recording(|| super::without_mesh_early_outputs(|| super::translate(&input)));
+        let mut off = off_res.expect("mesh translation without early outputs should succeed");
+        assert!(super::take_mesh_early_tally().is_none());
+
+        let count_op = |ops: &[String], needle: &str| {
+            ops.iter().filter(|op| op.as_str() == needle).count()
+        };
+        assert_eq!(count_op(&early_ops, "storeVertexOutput.f32"), 9);
+        assert_eq!(count_op(&early_ops, "storePrimitiveOutput.f32"), 4);
+        assert_eq!(count_op(&off_ops, "storeVertexOutput.f32"), 9);
+        assert_eq!(count_op(&off_ops, "storePrimitiveOutput.f32"), 4);
+
+        // Forced early-output error must trigger Fallback and still produce valid DXIL.
+        struct ResetForce(bool);
+        impl Drop for ResetForce {
+            fn drop(&mut self) {
+                super::lower::TEST_FORCE_EARLY_FAIL.set(self.0);
+            }
+        }
+        let _reset = ResetForce(super::lower::TEST_FORCE_EARLY_FAIL.replace(true));
+        let mut fallback = super::translate(&input)
+            .expect("mesh translation must fall back cleanly when early outputs fail");
+        let fb_tally = super::take_mesh_early_tally();
+        assert!(
+            fb_tally.is_some_and(|[moved, exported]| moved == 0 && exported > 0),
+            "fallback tally should report 0 moved, got {fb_tally:?}"
+        );
+        assert_eq!(fallback.dxil, off.dxil, "fallback DXIL should match early-outputs-off DXIL");
+
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut early.dxil)
+                .expect("early-outputs mesh DXIL must pass dxil.dll validation");
+            v.validate(&mut off.dxil)
+                .expect("late-outputs mesh DXIL must pass dxil.dll validation");
+            v.validate(&mut fallback.dxil)
+                .expect("fallback mesh DXIL must pass dxil.dll validation");
+        }
+    }
+
+    #[test]
+    fn mesh_output_prune_end_to_end_strips_unread_and_validates() {
+        let input = synthetic_mesh_container();
+        let mut normal = super::translate(&input).expect("normal mesh translation should succeed");
+        let prune = std::sync::Arc::new(super::OutputPrune::of([
+            ("TEXCOORD".to_owned(), 0),
+            ("TEXCOORD".to_owned(), 1),
+        ]));
+        let mut pruned = super::with_pruned_outputs(prune, || super::translate(&input))
+            .expect("pruned mesh translation should succeed");
+
+        let sig_kinds = |dxil: &[u8], fourcc: crate::FourCC| -> Vec<u8> {
+            let parsed = crate::Container::parse(dxil).expect("emitted DXBC container");
+            parsed
+                .part(fourcc)
+                .map(|p| {
+                    super::signature(p.data)
+                        .expect("valid signature part")
+                        .into_iter()
+                        .map(|e| e.kind)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(sig_kinds(&normal.dxil, crate::FourCC::OSG1), vec![3, 0, 6]);
+        assert_eq!(sig_kinds(&normal.dxil, crate::FourCC::PSG1), vec![0]);
+        assert_eq!(sig_kinds(&pruned.dxil, crate::FourCC::OSG1), vec![3, 6]);
+        assert!(sig_kinds(&pruned.dxil, crate::FourCC::PSG1).is_empty());
+
+        let before = super::mesh_output_size(&normal.dxil).expect("normal mesh size");
+        let after = super::mesh_output_size(&pruned.dxil).expect("pruned mesh size");
+        assert!(
+            after < before,
+            "pruned mesh output size ({after}) must be smaller than unpruned ({before})"
+        );
+
+        // `dxil.dll` strictly verifies that pruned storeVertexOutput/storePrimitiveOutput
+        // calls were removed and remaining signature IDs (SV_ClipDistance: 2 -> 1) match.
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut normal.dxil)
+                .expect("normal mesh DXIL must validate");
+            v.validate(&mut pruned.dxil)
+                .expect("pruned mesh DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn fp16_export_clamp_preserved_through_fast_fp_opt() {
+        let mut s = super::shader::Shader::new(true);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let zero8 = s.m.i8(0);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(
+            b,
+            "loadInput.f32",
+            super::bitcode::Attr::ReadNone,
+            s.t.f32,
+            4,
+            &[zero, zero, zero8, undef],
+        );
+
+        // Marked FP16 export round-trip must survive fast_fp optimisation.
+        let h_keep = s.op(
+            b,
+            "legacyF32ToF16",
+            super::bitcode::Attr::ReadNone,
+            s.t.i32,
+            130,
+            &[x],
+        );
+        let f_keep = s.op(
+            b,
+            "legacyF16ToF32",
+            super::bitcode::Attr::ReadNone,
+            s.t.f32,
+            131,
+            &[h_keep],
+        );
+        s.m.mark_preserve_half_export(f_keep);
+
+        // Unmarked round-trip folds back to `x` under fast_fp.
+        let h_fold = s.op(
+            b,
+            "legacyF32ToF16",
+            super::bitcode::Attr::ReadNone,
+            s.t.i32,
+            130,
+            &[x],
+        );
+        let f_fold = s.op(
+            b,
+            "legacyF16ToF32",
+            super::bitcode::Attr::ReadNone,
+            s.t.f32,
+            131,
+            &[h_fold],
+        );
+
+        s.op(
+            b,
+            "storeOutput.f32",
+            super::bitcode::Attr::NoUnwind,
+            s.t.void,
+            5,
+            &[zero, zero, zero8, f_keep],
+        );
+        s.op(
+            b,
+            "storeOutput.f32",
+            super::bitcode::Attr::NoUnwind,
+            s.t.void,
+            5,
+            &[one, zero, zero8, f_fold],
+        );
+        s.m.terminate(b, super::bitcode::Term::Ret);
+        s.m.set_fast_fp(true);
+        s.m.optimise(super::bitcode::opt::MODULE | super::bitcode::opt::FLOW);
+
+        assert_eq!(
+            s.m.call_count("dx.op.legacyF32ToF16"),
+            1,
+            "marked FP16 export clamp must survive fast_fp while unmarked folds"
+        );
+        assert_eq!(
+            s.m.call_count("dx.op.legacyF16ToF32"),
+            1,
+            "marked FP16 export clamp must survive fast_fp while unmarked folds"
+        );
+    }
+
+    #[test]
+    fn wave_unpinned_strips_wavesize_and_pinned_wave_reads_it() {
+        let build = || {
+            let mut s = super::shader::Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.wave_size = Some(64);
+            let b = s.entry;
+            s.m.terminate(b, super::bitcode::Term::Ret);
+            s.finish()
+        };
+        let pinned = build();
+        assert_eq!(super::pinned_wave(&pinned), Some(64));
+
+        let unpinned = super::with_wave_unpinned(build);
+        assert_eq!(super::pinned_wave(&unpinned), None);
+    }
+
+    #[test]
+    fn interp_rows_harmonizes_unread_inputs_without_touching_read() {
+        let mut s = super::shader::Shader::new(true);
+        s.inputs = vec![
+            super::container::SigElement {
+                name: "TEXCOORD".to_owned(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2, // linear
+                row: Some(0),
+                col: 0,
+                cols: 2,
+                usage: 0x3, // read
+                half: false,
+            },
+            super::container::SigElement {
+                name: "TEXCOORD".to_owned(),
+                index: 1,
+                kind: 0,
+                comp: 9,
+                interp: 4, // linear noperspective (unread)
+                row: Some(0),
+                col: 2,
+                cols: 2,
+                usage: 0, // unread
+                half: false,
+            },
+        ];
+        s.one_mode_per_row();
+        assert_eq!(s.inputs[0].interp, 2);
+        assert_eq!(s.inputs[1].interp, 2);
+    }
+
+    #[test]
+    fn kelvaroq_ported_switches_registered_and_default_on() {
+        for sw in [
+            "LARP_CFG_FLOW_OPT",
+            "LARP_INTERP_ROWS",
+            "LARP_LDS_NEGATED_ADD_CAS",
+            "LARP_MESH_EARLY_OUTPUTS",
+            "LARP_MESH_OUTPUT_PRUNE",
+        ] {
+            assert!(
+                crate::SWITCHES.contains(&sw),
+                "missing switch {sw} from larp_shader::SWITCHES"
+            );
+        }
+        assert!(super::bool_switch_default_on(None));
+        assert!(super::bool_switch_default_on(Some(std::ffi::OsStr::new(""))));
+        assert!(super::bool_switch_default_on(Some(std::ffi::OsStr::new("1"))));
+        assert!(super::bool_switch_default_on(Some(std::ffi::OsStr::new("on"))));
+        assert!(!super::bool_switch_default_on(Some(std::ffi::OsStr::new("0"))));
+        assert!(!super::bool_switch_default_on(Some(std::ffi::OsStr::new("off"))));
+        assert!(!super::bool_switch_default_on(Some(std::ffi::OsStr::new("FALSE"))));
+        assert!(!super::bool_switch_default_on(Some(std::ffi::OsStr::new("no"))));
+    }
+
+    #[test]
+    fn rdna_float_and_lds_pairs_switches_parse_and_register() {
+        assert!(crate::SWITCHES.contains(&"LARP_RDNA_FLOAT"));
+        assert!(crate::SWITCHES.contains(&"LARP_LDS_PAIRS"));
+        assert_eq!(super::parse_rdna_float(None), super::rdna::EXACT);
+        assert_eq!(super::parse_rdna_float(Some("invalid")), super::rdna::EXACT);
+        assert_eq!(
+            super::parse_rdna_float(Some("0x2d")),
+            super::rdna::EXACT | super::rdna::LEGACY_LIKELY_FINITE
+        );
+        assert_eq!(super::parse_rdna_float(Some("0X2D")), 0x2d);
+        assert_eq!(
+            super::parse_rdna_float(Some("0x1f")),
+            super::rdna::ALL | super::rdna::LEGACY_PLAIN
+        );
+        assert_eq!(super::parse_rdna_float(Some("45")), 0x2d);
+        assert_eq!(super::parse_rdna_float(Some("0")), 0);
+        // Unknown high bits above LEGACY_LIKELY_FINITE are masked off.
+        assert_eq!(super::parse_rdna_float(Some("0xff")), 0x3f);
+        assert_eq!(super::parse_rdna_float_override(None), None);
+        assert_eq!(super::parse_rdna_float_override(Some("invalid")), None);
+        assert_eq!(super::parse_rdna_float_override(Some("0")), Some(0));
+        assert_eq!(super::parse_rdna_float_override(Some("0x2d")), Some(0x2d));
     }
 }

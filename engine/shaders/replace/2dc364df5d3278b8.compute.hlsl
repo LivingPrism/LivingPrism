@@ -209,6 +209,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
+    uint4 tab1_320 = t_tables.Load4(t1Base + 40u); // +320 gbufSpecNorm, +352 outMeta, +384 outSpec1, +416 outSpec2
     uint4 tab1_448 = t_tables.Load4(t1Base + 56u); // +448 outDiffU, +480 outDiffP, +512 outHalf, +544 cbCam
     if (doClear)
     {
@@ -222,13 +223,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             RWTexture2D<float4> outDiffU = ResourceDescriptorHeap[min(tab1_448.x, NULL_VIEW_SLOT)];
             outDiffU[pix] = 0.0f;
         }
+        RWTexture2D<float4> outMetaTex  = ResourceDescriptorHeap[min(tab1_320.y, NULL_VIEW_SLOT)];
+        RWTexture2D<float4> outSpec1Tex = ResourceDescriptorHeap[min(tab1_320.z, NULL_VIEW_SLOT)];
+        RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_VIEW_SLOT)];
+        outMetaTex[pix]  = 0.0f;
+        outSpec1Tex[pix] = 0.0f;
+        outSpec2Tex[pix] = 0.0f;
+        if (((pixX | pixY) & 1u) == 0u)
+        {
+            RWTexture2D<float4> outHalfTex = ResourceDescriptorHeap[min(tab1_448.z, NULL_VIEW_SLOT)];
+            outHalfTex[pix >> 1u] = 0.0f;
+        }
         return;
     }
 
     ByteAddressBuffer cbTile = open_cbv_word(cbTileWord, cbTileBase);
 
     // 3. Load G-buffer, camera basis, blue noise, and heightfield tint.
-    uint4 tab1_320 = t_tables.Load4(t1Base + 40u); // +320 gbufSpecNorm, +352 outMeta, +384 outSpec1, +416 outSpec2
     const float2 uv = saturate((float2(pix) + 0.5f) * screenParams.zw);
 
     uint camBase;
@@ -629,6 +640,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         outSpec1Tex[pix] = 0.0f;
     }
+    RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_VIEW_SLOT)];
+    if (!doSpec2)
+    {
+        outSpec2Tex[pix] = 0.0f;
+    }
 
     uint3 selProbeRaw = 0u;
     if (doSpec1 | doSpec2 | isEvenPix)
@@ -719,7 +735,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             else
             {
-                RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_VIEW_SLOT)];
                 outSpec2Tex[pix] = float4(specRGB, 0.0f);
             }
         }

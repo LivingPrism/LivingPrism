@@ -235,7 +235,10 @@ fn maybe_prewarm_standby(host: &crate::host::Host, allocator: &'static Allocator
 /// even with ample room at startup. Overridable via `LARP_TEX_BLOCK_MB` (`8..=256`).
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
-const BLOCK_STREAMING: u64 = 128 << 20;
+/// Cap streaming blocks at D3D12MA's recommended 64 MiB default (`128 MiB` blocks
+/// doubled all 5 size-segregated pools + standby prewarm for ~256–450 MiB wasted VRAM
+/// on 16 GB GPUs with zero throughput benefit).
+const BLOCK_STREAMING: u64 = 64 << 20;
 /// The block on a UMA host, where the card's heaps are system memory the PC
 /// also needs.
 const BLOCK_UMA: u64 = 16 << 20;
@@ -721,7 +724,10 @@ mod tests {
         let block = select_block_size(None, Some(launch), false);
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+        // The old 128 MiB streaming block left 375 MiB below the slack gate,
+        // whereas D3D12MA-capped 64 MiB `BLOCK_STREAMING` allows compaction cleanly.
+        assert!(!compaction_wanted(1408 << 20, 1033 << 20, 128 << 20, true));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
     }
 
     #[test]
@@ -730,7 +736,8 @@ mod tests {
         let roomy = Some(Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy, false), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small, false), 256 << 20);
-        assert_eq!(select_block_size(Some("128"), None, false), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("128"), None, false), 128 << 20);
+        assert_eq!(select_block_size(Some("64"), None, false), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None, false), BLOCK);
         assert_eq!(select_block_size(Some("7"), small, false), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy, false), BLOCK_STREAMING);

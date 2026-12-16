@@ -408,6 +408,16 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    if wanted.count_ones() < CONSOLE_PROCESSORS as u32 {
+        tracing::info!(
+            fast = listed(wanted),
+            processors = listed(allowed as u64),
+            count = wanted.count_ones(),
+            needed = CONSOLE_PROCESSORS,
+            "thread placement: fewer than {CONSOLE_PROCESSORS} fast logical processors; leaving threads unbound to avoid hybrid/P-core starvation"
+        );
+        return None;
+    }
     let spare = spare_cores(allowed as u64, fast);
     BACKGROUND_MASK.store(spare, Relaxed);
     let bg = (background_ecores_enabled() && spare.count_ones() >= 4).then(|| listed(spare));

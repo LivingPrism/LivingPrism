@@ -294,6 +294,29 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
 }
 
+fn make_scratch(size: u64) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        Pool::Streamed,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .or_else(|| host.uav_buffer(Pool::Streamed, size))
+}
+
+/// Pre-compiles the internal detile PSO and warms 1 scratch arena after `HOST`
+/// initialization (`skuza-oss/vodka` `3f1f5ef` W2c). Dropping the full-size
+/// reservation leaves the arena immediately idle for the first streaming burst.
+pub(crate) fn prewarm() {
+    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
+        return;
+    }
+    drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
+}
+
 /// The source upload and scratch output must live until the mip send finishes.
 #[derive(Clone)]
 pub(crate) struct Prepared {
@@ -301,6 +324,7 @@ pub(crate) struct Prepared {
     pub raw_at: u64,
     pub output: ID3D12Resource,
     output_at: u64,
+    output_end: u64,
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     params: [u32; 24],
@@ -325,7 +349,6 @@ pub(crate) fn prepare(
     if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
         return None;
     }
-    let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
     // The last row may omit trailing pitch padding. Check the shader's
     // actual stores against the same footprint we reserve and later copy.
@@ -335,17 +358,7 @@ pub(crate) fn prepare(
     if row > pitch || last.checked_add(row)? > output_bytes {
         return None;
     }
-    let (output, output_at, scratch) = output_buffer(output_bytes, |size| {
-        crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Streamed,
-            size,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Streamed, size))
-    })?;
+    let (output, output_at, scratch) = output_buffer(output_bytes, make_scratch)?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
@@ -355,6 +368,7 @@ pub(crate) fn prepare(
         raw_at,
         output,
         output_at,
+        output_end: output_at.saturating_add(output_bytes),
         _scratch: scratch,
         footprint,
         params,
@@ -390,6 +404,164 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
+fn batch_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|s| v.trim().eq_ignore_ascii_case(s))
+    })
+}
+
+fn batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| batch_setting(std::env::var("LARP_BATCH_DETILE").ok().as_deref()))
+}
+
+enum WaveCommand<'s, 'a, O, D> {
+    Transition(&'s [&'a D], D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+    BindPass,
+    Dispatch(&'a D),
+    Copy(&'a O),
+}
+
+/// Schedules a wave of mip uploads (`skuza-oss/vodka` `3f1f5ef` W2c): when all
+/// GPU-detile scratch reservations are disjoint and batching is enabled, emits
+/// 1× `COMMON -> UAV`, 1× `BindPass`, all `Dispatch`es, 1× `UAV -> COPY_SOURCE`,
+/// all `Copy` ops, and 1× `COPY_SOURCE -> COMMON`. If any scratch sub-range is
+/// reused within the wave (or `LARP_BATCH_DETILE=0`), falls back to per-op
+/// barriers while still hoisting `BindPass` once per wave.
+fn schedule_wave<'a, O, D: 'a>(
+    ops: &'a [O],
+    batch: bool,
+    detile: impl Fn(&'a O) -> Option<&'a D>,
+    region: impl Fn(&'a D) -> (usize, u64, u64),
+    mut emit: impl for<'s> FnMut(WaveCommand<'s, 'a, O, D>),
+) {
+    use WaveCommand::*;
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+    if batch {
+        let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
+        let mut arenas: Vec<&'a D> = Vec::new();
+        for d in ops.iter().filter_map(&detile) {
+            let (id, start, end) = region(d);
+            ranges.push((id, start, end));
+            if !arenas.iter().any(|&a| region(a).0 == id) {
+                arenas.push(d);
+            }
+        }
+        if !arenas.is_empty() {
+            ranges.sort_unstable();
+            let disjoint = ranges
+                .windows(2)
+                .all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1);
+            if disjoint {
+                emit(Transition(&arenas, common, uav));
+                emit(BindPass);
+                for d in ops.iter().filter_map(&detile) {
+                    emit(Dispatch(d));
+                }
+                emit(Transition(&arenas, uav, source));
+                for op in ops {
+                    emit(Copy(op));
+                }
+                emit(Transition(&arenas, source, common));
+                return;
+            }
+        }
+    }
+
+    // Fallback: sequential barriers for overlapping reservations or non-batched mode,
+    // still keeping the compute root signature + PSO bound across the wave.
+    let mut bound_pass = false;
+    for op in ops {
+        if let Some(d) = detile(op) {
+            emit(Transition(&[d], common, uav));
+            if !bound_pass {
+                emit(BindPass);
+                bound_pass = true;
+            }
+            emit(Dispatch(d));
+            emit(Transition(&[d], uav, source));
+            emit(Copy(op));
+            emit(Transition(&[d], source, common));
+        } else {
+            emit(Copy(op));
+        }
+    }
+}
+
+/// Records an entire mip upload wave with batched scratch barriers and a single
+/// hoisted root-signature + PSO bind (`skuza-oss/vodka` `3f1f5ef` W2c).
+///
+/// # Safety
+///
+/// The caller must supply an open graphics command list and keep every
+/// referenced upload/scratch/destination resource alive through submission.
+pub(crate) unsafe fn record_wave<'a, O>(
+    list: &ID3D12GraphicsCommandList,
+    ops: &'a [O],
+    detile: impl Fn(&'a O) -> Option<&'a Prepared>,
+    mut copy: impl FnMut(&'a O),
+) {
+    use windows::core::Interface;
+    let pass = ops.iter().any(|op| detile(op).is_some()).then(|| pass()).flatten();
+    let mut barriers = Vec::new();
+    schedule_wave(
+        ops,
+        batch_enabled(),
+        detile,
+        |d| (d.output.as_raw() as usize, d.output_at, d.output_end),
+        |cmd| match cmd {
+            WaveCommand::Transition(arenas, before, after) => {
+                barriers.clear();
+                barriers.extend(
+                    arenas
+                        .iter()
+                        .map(|d| crate::host::transition(&d.output, before, after)),
+                );
+                // SAFETY: open list; caller retains each scratch arena through submission.
+                unsafe { list.ResourceBarrier(&barriers) };
+            }
+            WaveCommand::BindPass => {
+                if let Some(pass) = pass {
+                    // SAFETY: `pass` belongs to the open list's device.
+                    unsafe {
+                        list.SetComputeRootSignature(&pass.root);
+                        list.SetPipelineState(&pass.pipeline);
+                    }
+                }
+            }
+            WaveCommand::Dispatch(d) => {
+                if pass.is_some() {
+                    // SAFETY: wave already bound `pass` and reserved this UAV range.
+                    unsafe { dispatch_only(list, d) };
+                }
+            }
+            WaveCommand::Copy(op) => copy(op),
+        },
+    );
+}
+
+// SAFETY: caller supplies an open list with `pass` bound and keeps prepared resources alive.
+unsafe fn dispatch_only(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    // SAFETY: open list; resources live through submission; prepare verified bounds.
+    unsafe {
+        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(
+            1,
+            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+        );
+        list.SetComputeRootUnorderedAccessView(
+            2,
+            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
+        );
+        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+    }
+}
+
 /// Records one dispatch and leaves its output ready for CopyTextureRegion.
 /// prepare() established the pipeline and valid resource sizes first.
 ///
@@ -398,6 +570,8 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 /// The caller must provide an open graphics command list and keep `prepared`'s
 /// resources alive until the GPU finishes executing the submission.
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     let Some(pass) = pass() else { return };
     // SAFETY: the caller owns an open list and live resources.
@@ -405,6 +579,7 @@ pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepare
 }
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+#[cfg(test)]
 unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
@@ -416,16 +591,7 @@ unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &
         )]);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pipeline);
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(
-            1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
-        );
-        list.SetComputeRootUnorderedAccessView(
-            2,
-            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
-        );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        dispatch_only(list, prepared);
         list.ResourceBarrier(&[crate::host::transition(
             &prepared.output,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -865,6 +1031,7 @@ mod tests {
                     raw_at: 0,
                     output,
                     output_at,
+                    output_end: output_at + output_bytes as u64,
                     _scratch: scratch,
                     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: output_at,

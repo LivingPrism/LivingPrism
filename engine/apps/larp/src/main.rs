@@ -21,12 +21,16 @@ mod native_graphics;
 mod nvprofile;
 mod pack_binding;
 mod pieces;
+mod pool_walk;
+mod pools;
 mod recommend;
+mod reflections;
 mod run;
 mod shader;
 mod startup_report;
 mod subrender;
 mod translate;
+mod view_entry;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -298,11 +302,21 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     let dpi = dpi_aware();
     larp_core::logging::init();
+    struct LogFlushGuard;
+    impl Drop for LogFlushGuard {
+        fn drop(&mut self) {
+            larp_core::logging::flush();
+        }
+    }
+    let _log_flush = LogFlushGuard;
     #[cfg(windows)]
     tracing::debug!(?dpi, "start: Per-Monitor V2 DPI awareness (None: LARP_DPI_AWARE=0; false: already set or refused)");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        larp_core::logging::flush();
+        error.exit()
+    });
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -347,6 +361,15 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            if execute {
+                // Opt out of Windows 11 EcoQoS execution-speed and timer-resolution
+                // throttling at engine startup (`LARP_EXECUTION_SPEED`, default ON).
+                larp_hle::runtime::use_console_timers();
+                // Reserve a 185–512 MiB low-4 GiB placeholder BEFORE driver DLLs
+                // (`nvapi64.dll`, `amdxc64.dll`), overlays, or mods load so they
+                // cannot fragment the title's 32-bit VA space (`LARP_LOW_HOLD`).
+                larp_hle::hold_low_memory_before_device();
+            }
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.

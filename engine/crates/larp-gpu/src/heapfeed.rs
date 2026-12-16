@@ -790,14 +790,51 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
 /// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+const COUNT_SLOTS: usize = 2 * EVENTS + 6;
+static COUNTS: [AtomicU64; COUNT_SLOTS] = [const { AtomicU64::new(0) }; COUNT_SLOTS];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+struct LocalCounts {
+    counts: [std::cell::Cell<u64>; COUNT_SLOTS],
+    adds: std::cell::Cell<u32>,
+}
+
+thread_local! {
+    static LOCAL_COUNTS: LocalCounts = const {
+        LocalCounts {
+            counts: [const { std::cell::Cell::new(0) }; COUNT_SLOTS],
+            adds: std::cell::Cell::new(0),
+        }
+    };
+}
+
+const COUNTS_BATCH: u32 = 256;
+
+#[inline]
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    if at >= REFUSED {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    LOCAL_COUNTS.with(|l| {
+        let c = &l.counts[at];
+        c.set(c.get() + n);
+        let adds = l.adds.get() + 1;
+        if adds >= COUNTS_BATCH {
+            l.adds.set(0);
+            for (global, local) in COUNTS[..REFUSED].iter().zip(&l.counts[..REFUSED]) {
+                let v = local.replace(0);
+                if v != 0 {
+                    global.fetch_add(v, Ordering::Relaxed);
+                }
+            }
+        } else {
+            l.adds.set(adds);
+        }
+    });
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of

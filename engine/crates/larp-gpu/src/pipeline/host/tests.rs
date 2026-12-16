@@ -275,3 +275,94 @@ fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
         assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
     }
 }
+
+#[test]
+fn a_16_bit_depth_bias_is_scaled_for_its_24_bit_stand_in() {
+    assert_eq!(super::scale_depth_bias(10, true), 2560);
+    assert_eq!(super::scale_depth_bias(-3, true), -768);
+    assert_eq!(super::scale_depth_bias(10, false), 10);
+    assert_eq!(super::scale_depth_bias(i32::MAX, true), i32::MAX);
+    let mut g = GraphicsState::default();
+    g.rasterizer.DepthBias = 4;
+    g.rasterizer.SlopeScaledDepthBias = 1.5;
+    assert_eq!(g.host_rasterizer().DepthBias, 4);
+    g.dsv_was_d16 = true;
+    let r = g.host_rasterizer();
+    assert_eq!((r.DepthBias, r.SlopeScaledDepthBias), (1024, 1.5));
+    // The description keeps the title's value.
+    assert!(g.describe().contains("DepthBias: 4,"));
+}
+
+#[test]
+fn denied_stages_for_covers_compute_mesh_and_geometry_stage_access() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let always = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    let vs = D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS;
+    let ms = D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+    let ps = D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+    let gs = D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+
+    // Compute denies every graphics stage (VS/HS/DS/GS/PS/AS/MS).
+    assert_eq!(super::denied_stages_for(true, false, false, false), always | vs | ms | ps | gs);
+    // Mesh + PS denies VS/HS/DS/GS/AS; keeps MS and PS.
+    assert_eq!(super::denied_stages_for(false, true, true, false), always | vs | gs);
+    // Mesh depth-only (no PS) denies VS/HS/DS/GS/AS/PS; keeps MS only.
+    assert_eq!(super::denied_stages_for(false, true, false, false), always | vs | ps | gs);
+    // Standard VS + PS (non-rectangle, or zero-GS rect) denies GS as well as MS/HS/DS/AS.
+    assert_eq!(super::denied_stages_for(false, false, true, false), always | ms | gs);
+    // Rectangle pipeline that may attach `rect_list_gs` preserves GS access.
+    assert_eq!(super::denied_stages_for(false, false, true, true), always | ms);
+    // Depth-only VS (non-rectangle) denies GS/MS/PS/HS/DS/AS.
+    assert_eq!(super::denied_stages_for(false, false, false, false), always | ms | ps | gs);
+}
+
+#[test]
+fn fp16_exports_half_targets_identifies_all_five_half_and_packed_float_formats() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RT_FORMAT_ARRAY;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+    targets.NumRenderTargets = 7;
+    targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    targets.RTFormats[2] = DXGI_FORMAT_R16G16_FLOAT;
+    targets.RTFormats[3] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    targets.RTFormats[4] = DXGI_FORMAT_R16_FLOAT;
+    targets.RTFormats[5] = DXGI_FORMAT_R11G11B10_FLOAT;
+    targets.RTFormats[6] = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    // Past NumRenderTargets must be ignored even if format is FP16.
+    targets.RTFormats[7] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    assert_eq!(
+        super::fp16_exports::half_targets(&targets),
+        (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6)
+    );
+    targets.NumRenderTargets = 0;
+    assert_eq!(super::fp16_exports::half_targets(&targets), 0);
+}
+
+#[test]
+fn wave_pin_retry_plan_selects_unpinned_lanes32_or_refusal() {
+    use super::wave_pin::{Retry, retry_plan};
+
+    assert_eq!(retry_plan(32, Some((32, 32))), Retry::Unpinned);
+    assert_eq!(retry_plan(64, Some((64, 64))), Retry::Unpinned);
+    assert_eq!(retry_plan(64, Some((32, 64))), Retry::Lanes32);
+    assert_eq!(retry_plan(64, Some((32, 32))), Retry::Lanes32);
+    assert!(matches!(retry_plan(32, Some((32, 64))), Retry::Nothing(_)));
+    assert!(matches!(retry_plan(16, Some((32, 64))), Retry::Nothing(_)));
+    assert!(matches!(retry_plan(32, None), Retry::Nothing(_)));
+}
+
+#[test]
+fn parse_bool_default_on_handles_disable_words_and_defaults_on() {
+    for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("YES"), Some("  1 ")] {
+        assert!(super::parse_bool_default_on(on), "{on:?}");
+    }
+    for off in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("False"), Some("no"), Some("NO")] {
+        assert!(!super::parse_bool_default_on(off), "{off:?}");
+    }
+}

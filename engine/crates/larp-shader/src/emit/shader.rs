@@ -8,6 +8,57 @@ use super::container::{self, Binding, Psv, SigElement};
 mod nonuniform;
 pub use nonuniform::cache_key as heap_nonuniform_cache_key;
 
+/// `LARP_LDS_NEGATED_ADD_CAS`: rewrites TGSM (`addrspace(3)`) `atomicrmw sub`
+/// and dynamically-negated `atomicrmw add` into a portable `cmpxchg` loop
+/// (default ON; `0`/`off`/`false`/`no` disables).
+pub fn lds_negated_add_cas() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_NEGATED_ADD_CAS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        super::bool_switch_default_on(std::env::var_os("LARP_LDS_NEGATED_ADD_CAS").as_deref())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LDS_NEGATED_ADD_CAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static LDS_CAS_LAST: std::cell::Cell<(u32, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+thread_local! {
+    /// Suppresses emitting `[WaveSize(N)]` metadata on the current thread
+    /// (`with_wave_unpinned`) for compute PSO wave-pin fallback retries when
+    /// the host hardware exclusively runs waves of that exact size.
+    static UNPINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn with_wave_unpinned<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNPINNED.set(self.0);
+        }
+    }
+    let _restore = Restore(UNPINNED.replace(true));
+    f()
+}
+
+/// Returns the required wave size (`min == max != 0`) declared in a DXIL
+/// container's `PSV0` part, or `None` if unpinned.
+pub fn pinned_wave(dxil: &[u8]) -> Option<u32> {
+    let c = crate::dxbc::Container::parse(dxil).ok()?;
+    let psv = c.part(crate::dxbc::FourCC::PSV0)?.data;
+    let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?));
+    if word(0)? < 24 {
+        return None;
+    }
+    let (min, max) = (word(4 + 16)?, word(4 + 20)?);
+    (min == max && min != 0).then_some(min)
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -453,6 +504,8 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    /// Immediate sampler handles emitted once in the entry block, by `(slot, is_cmp)`.
+    sampler_handles: Vec<(u32, bool, V)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -564,6 +617,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            sampler_handles: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -586,12 +640,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes. (Ported from VODKA 0.7.5, 926b76c.)
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -866,8 +927,14 @@ impl Shader {
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
-    pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+    /// bit in `cmp_samplers` is set). Emitted once in `self.entry` and cached
+    /// per `(n, is_cmp)` (Darner `d776246a7` / LarperZ3n).
+    pub fn sampler_handle(&mut self, _block: usize, n: u32) -> V {
+        let is_cmp = n < u64::BITS && self.cmp_samplers >> n & 1 != 0;
+        if let Some(&(_, _, h)) = self.sampler_handles.iter().find(|&&(s, c, _)| s == n && c == is_cmp) {
+            return h;
+        }
+        let block = self.entry;
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -884,12 +951,10 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if is_cmp { 0x8000 } else { 0 };
+        let h = self.annotate(block, h, 14 | cmp, 0);
+        self.sampler_handles.push((n, is_cmp, h));
+        h
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1093,6 +1158,44 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// Harmonizes unread pixel-input elements sharing a packed register row so
+    /// every row in `ISG1` carries a single DXIL interpolation mode
+    /// (`LARP_INTERP_ROWS`). Never alters a read element's interpolation mode.
+    pub fn one_mode_per_row(&mut self) {
+        let rows: std::collections::BTreeSet<u32> = self
+            .inputs
+            .iter()
+            .filter(|e| super::out_rows::packs(e.kind))
+            .filter_map(|e| e.row)
+            .collect();
+        for r in rows {
+            let of_row = |e: &SigElement| super::out_rows::packs(e.kind) && e.row == Some(r);
+            let read: Vec<u8> = self
+                .inputs
+                .iter()
+                .filter(|e| of_row(e) && e.usage != 0)
+                .map(|e| e.interp)
+                .collect();
+            let mode = match read.split_first() {
+                Some((&m, rest)) if rest.iter().all(|&x| x == m) => m,
+                Some(_) => continue,
+                None => {
+                    let mut all = self.inputs.iter().filter(|e| of_row(e)).map(|e| e.interp);
+                    let first = all.next();
+                    if all.all(|x| Some(x) == first) {
+                        continue;
+                    }
+                    1
+                }
+            };
+            for e in self.inputs.iter_mut().filter(|e| of_row(e) && e.usage == 0) {
+                if (mode == 1 || e.comp == 9) && e.interp != mode {
+                    e.interp = mode;
+                }
+            }
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1118,15 +1221,16 @@ impl Shader {
         );
         let fast_fp = super::selective_fast_fp_enabled();
         self.m.set_fast_fp(fast_fp);
-        // Protect geometry/depth/clip/cull/barycentrics outputs from fast-math contraction
-        // and `0x1f` flags so Z-invariance and triangle edges remain 100% bit-exact:
-        // 3=SV_Position, 6=SV_ClipDistance, 7=SV_CullDistance,
+        // Protect geometry/depth/clip/cull/barycentrics/RT-array/viewport outputs from fast-math
+        // contraction and `0x1f` flags so Z-invariance and triangle edges remain 100% bit-exact:
+        // 3=SV_Position, 4=SV_RenderTargetArrayIndex, 5=SV_ViewportArrayIndex,
+        // 6=SV_ClipDistance, 7=SV_CullDistance,
         // 17=SV_Depth, 18=SV_DepthLessEqual, 19=SV_DepthGreaterEqual, 28=SV_Barycentrics.
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
             .enumerate()
-            .filter(|(_, el)| matches!(el.kind, 3 | 6 | 7 | 17 | 18 | 19 | 28))
+            .filter(|(_, el)| matches!(el.kind, 3..=7 | 17..=19 | 28))
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
@@ -1157,7 +1261,18 @@ impl Shader {
                 if super::w32_barrier_opt_for(self.wave_size) {
                     passes |= super::bitcode::opt::W34_BARRIERS;
                 }
+                if super::cfg_flow_opt_enabled() {
+                    passes |= super::bitcode::opt::FLOW;
+                }
                 self.m.optimise(passes);
+                // On AMD's RDNA 3 the skinning program dd24ff46af3ae6ee took the wrong way at a
+                // count test repeated after its record search, and stored nothing.
+                if super::lower::host_is_amd()
+                    && super::by_hash::current_hash() == 0xdd24_ff46_af3a_e6ee
+                    && self.m.fold_repeated_count_test()
+                {
+                    self.m.optimise(passes);
+                }
             }
             if run_gates {
                 self.m.gate();
@@ -1165,6 +1280,14 @@ impl Shader {
             if run_uniform_loads {
                 self.m.scalarize_uniform_loads();
             }
+            let cas = if lds_negated_add_cas() {
+                super::bitcode::lds_cas::run(&mut self.m)
+            } else {
+                0
+            };
+            #[cfg(test)]
+            LDS_CAS_LAST.set((cas, super::bitcode::lds_cas::refused(&self.m)));
+            let _ = cas;
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1184,6 +1307,14 @@ impl Shader {
             }
             used
         } else {
+            let cas = if lds_negated_add_cas() {
+                super::bitcode::lds_cas::run(&mut self.m)
+            } else {
+                0
+            };
+            #[cfg(test)]
+            LDS_CAS_LAST.set((cas, super::bitcode::lds_cas::refused(&self.m)));
+            let _ = cas;
             self.m.usage()
         };
         if used.native_16bit {
@@ -1482,7 +1613,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.wave_size.filter(|_| !UNPINNED.get()) {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1595,7 +1726,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.wave_size.filter(|_| !UNPINNED.get()),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

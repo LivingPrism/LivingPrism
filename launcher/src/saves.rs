@@ -430,9 +430,12 @@ pub fn resolve_saves_dir(picked: &Path, _game_dir: Option<&Path>) -> Option<Path
     }
 
     // 1. Direct standard nested candidates under `picked`.
-    let nested_candidates: [&[&str]; 3] = [
+    let nested_candidates: [&[&str]; 6] = [
         &["data", SAVE_TITLE_ID, "saves"],
         &[SAVE_TITLE_ID, "saves"],
+        &["runtime", "data", SAVE_TITLE_ID, "saves"],
+        &["user", "data", SAVE_TITLE_ID, "saves"],
+        &["userdata", SAVE_TITLE_ID, "saves"],
         &["saves"],
     ];
     for rels in nested_candidates {
@@ -599,8 +602,15 @@ fn resolve_auto_discovered_saves_dir(cand: &Path, game_dir: Option<&Path>) -> Op
         return None;
     }
 
-    // Title-ID verified paths: `<cand>\data\7952987A\saves` or `<cand>\7952987A\saves`.
-    for rels in [&["data", SAVE_TITLE_ID, "saves"][..], &[SAVE_TITLE_ID, "saves"][..]] {
+    // Title-ID verified paths: `<cand>\data\7952987A\saves`, `<cand>\7952987A\saves`,
+    // plus nested runner layouts (`runtime\data\...`, `user\data\...`, `userdata\...`).
+    for rels in [
+        &["data", SAVE_TITLE_ID, "saves"][..],
+        &[SAVE_TITLE_ID, "saves"][..],
+        &["runtime", "data", SAVE_TITLE_ID, "saves"][..],
+        &["user", "data", SAVE_TITLE_ID, "saves"][..],
+        &["userdata", SAVE_TITLE_ID, "saves"][..],
+    ] {
         if let Some(sdir) = check_chain_no_reparse(cand, rels)
             && !overlaps_game_dir(&sdir, game_dir)
             && inspect_saves_dir(&sdir).is_some()
@@ -637,12 +647,14 @@ fn matches_known_appdata_launcher(name: &str) -> bool {
         || low.starts_with("vodka")
         || low.starts_with("legend")
         || low.starts_with("victory")
+        || low.starts_with("kelvaroq")
+        || low.starts_with("xsemu")
         || low.starts_with("livingprism")
 }
 
-/// Produce a clean human-friendly source name (`Larp`, `VODKA`, `Legend`, `VIctory`, or folder name).
+/// Produce a clean human-friendly source name (`Larp`, `VODKA`, `Legend`, `VIctory`, `Kelvaroq`, `XSEmu`, or folder name).
 pub fn infer_source_label(picked_or_root: &Path, resolved_saves: &Path) -> String {
-    // Walk upward from `resolved_saves` skipping `saves`, `7952987A`, and `data`.
+    // Walk upward from `resolved_saves` skipping `saves`, `7952987A`, `data`, and runner subdirs.
     let mut cur = Some(resolved_saves);
     let mut best_name: Option<String> = None;
     while let Some(p) = cur {
@@ -651,6 +663,9 @@ pub fn infer_source_label(picked_or_root: &Path, resolved_saves: &Path) -> Strin
             if low != "saves"
                 && low != "7952987a"
                 && low != "data"
+                && low != "runtime"
+                && low != "user"
+                && low != "userdata"
                 && low != SAVE_PROFILE_DIR
                 && low != SAVE_CONTAINER_GUID
             {
@@ -690,6 +705,20 @@ pub fn infer_source_label(picked_or_root: &Path, resolved_saves: &Path) -> Strin
     } else if low.starts_with("victory") {
         if low == "victory" {
             "VIctory".to_string()
+        } else {
+            raw
+        }
+    } else if low.starts_with("kelvaroq") {
+        if low == "kelvaroq" {
+            "Kelvaroq".to_string()
+        } else {
+            raw
+        }
+    } else if low.starts_with("xsemu") {
+        if low == "xsemu" {
+            "XSEmu".to_string()
+        } else if low == "xsemulauncher" {
+            "XSEmuLauncher".to_string()
         } else {
             raw
         }
@@ -1871,5 +1900,102 @@ mod tests {
             Some(PathBuf::from(r"Z:\saves")),
             "shallow path with actual `saves` ancestor must promote to `saves`"
         );
+    }
+
+    #[test]
+    fn discovers_and_imports_kelvaroq_and_xsemu_saves_and_rejects_junctions() {
+        let base = std::env::temp_dir().join(format!(
+            "livingprism_saves_kelvaroq_xsemu_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let portable_parent = base.join("Runners");
+        let appdata = base.join("FakeLocalAppData");
+        let lp_root = portable_parent.join("LivingPrism");
+        fs::create_dir_all(lp_root.join("runtime")).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+
+        let write_slot = |saves_dir: &Path, name: &str, data: &[u8]| {
+            let slot_dir = saves_dir
+                .join(SAVE_PROFILE_DIR)
+                .join(SAVE_CONTAINER_GUID);
+            fs::create_dir_all(&slot_dir).unwrap();
+            fs::write(slot_dir.join(name), data).unwrap();
+        };
+
+        // 1. Sibling `<root>\..\Kelvaroq` (`data\7952987A\saves`) & `<root>\..\XSEmu` (`userdata\7952987A\saves`)
+        write_slot(
+            &portable_parent.join("Kelvaroq").join("data").join(SAVE_TITLE_ID).join("saves"),
+            "SARC0001~kelv_sib",
+            b"KELVAROQ_SIBLING_SAVE",
+        );
+        write_slot(
+            &portable_parent.join("XSEmu").join("userdata").join(SAVE_TITLE_ID).join("saves"),
+            "SARC0002~xsemu_sib",
+            b"XSEMU_SIBLING_SAVE",
+        );
+
+        // 2. AppData `%LOCALAPPDATA%\Kelvaroq-App`, `%LOCALAPPDATA%\XSEmu`, `%LOCALAPPDATA%\XSEmuLauncher`
+        write_slot(
+            &appdata.join("kelvaroq-app").join("data").join(SAVE_TITLE_ID).join("saves"),
+            "SARC0003~kelv_ad",
+            b"KELVAROQ_APPDATA_SAVE",
+        );
+        write_slot(
+            &appdata.join("XSEmuLauncher").join("runtime").join("data").join(SAVE_TITLE_ID).join("saves"),
+            "SARC0004~xsemu_launcher",
+            b"XSEMU_LAUNCHER_SAVE",
+        );
+
+        // 3. Malicious NTFS junction disguised as `%LOCALAPPDATA%\Kelvaroq-Evil` MUST be skipped!
+        let outside = base.join("OutsideTarget");
+        write_slot(
+            &outside.join("data").join(SAVE_TITLE_ID).join("saves"),
+            "SARC9999~junction",
+            b"JUNCTION_TRAP",
+        );
+        let junc = appdata.join("Kelvaroq-Evil");
+        let junc_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+
+        let ws = WorkspacePaths::from_root(&lp_root);
+        let found = discover_external_saves_with_roots(&ws, None, std::slice::from_ref(&appdata));
+        let labels: Vec<&str> = found.iter().map(|d| d.source_label.as_str()).collect();
+
+        assert!(labels.contains(&"Kelvaroq"), "expected sibling Kelvaroq in {labels:?}");
+        assert!(labels.contains(&"XSEmu"), "expected sibling XSEmu in {labels:?}");
+        assert!(labels.contains(&"kelvaroq-app"), "expected AppData kelvaroq-app in {labels:?}");
+        assert!(
+            labels.contains(&"XSEmuLauncher"),
+            "expected AppData XSEmuLauncher in {labels:?}"
+        );
+        if junc_ok {
+            assert!(
+                !labels.iter().any(|l| l.eq_ignore_ascii_case("Kelvaroq-Evil")),
+                "junctioned Kelvaroq-Evil must NEVER be discovered: {labels:?}"
+            );
+            let _ = fs::remove_dir(&junc);
+        }
+
+        // 4. Import directly from XSEmuLauncher root and verify label & save file landing.
+        let rep = import_saves_from(&ws, &appdata.join("XSEmuLauncher"), None)
+            .expect("import from XSEmuLauncher");
+        assert_eq!(rep.source_label, "XSEmuLauncher");
+        assert_eq!(rep.files_copied, 1);
+        let imported = workspace_saves_dir(&ws)
+            .join(SAVE_PROFILE_DIR)
+            .join(SAVE_CONTAINER_GUID)
+            .join("SARC0004~xsemu_launcher");
+        assert_eq!(fs::read(&imported).unwrap(), b"XSEMU_LAUNCHER_SAVE");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

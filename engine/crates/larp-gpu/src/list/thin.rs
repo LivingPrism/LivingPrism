@@ -61,15 +61,17 @@ fn chunk() -> usize {
 const MOST_THREADS: usize = 32;
 
 /// Parses `LARP_DEFER_LISTS` into `(enabled, auto)`.
-/// Default ON (`(true, false)`); opt out via `0`/`off`/`false`/`no`;
+/// Default OFF (`(false, false)`): direct translation on title workers avoids
+/// cross-thread handoff latency (`-0.8 to -1.0 ms` prep, `+5 to +14 FPS`) and
+/// world-entry deferred-list race hazards; opt in via `1`/`on`/`true`/`yes`, or
 /// adaptive A/B via `auto`.
 fn parse_defer_lists(raw: Option<&str>) -> (bool, bool) {
     let trimmed = raw.map(|v| v.trim().to_ascii_lowercase());
     match trimmed.as_deref() {
-        Some("0" | "off" | "false" | "no") => (false, false),
+        Some("1" | "on" | "true" | "yes") => (true, false),
         Some("auto") => (true, true),
-        Some("1" | "on" | "true" | "yes") | None => (true, false),
-        _ => (true, false),
+        Some("0" | "off" | "false" | "no") | None => (false, false),
+        _ => (false, false),
     }
 }
 
@@ -492,12 +494,10 @@ impl ReadyQueue {
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
-// Ordinary hand-offs stay FIFO. With `LARP_THIN_YIELD_TO_DUE` (default ON,
-// matching `v1.0.0-beta.7`'s glass-smooth 1% lows; set `0`/`off` to disable),
-// a worker draining a non-required background list yields every 4 chunks
-// (`WORKER_QUANTUM = 4`) whenever a blocking submission has a `required` list
-// waiting in `READY`, balancing preemption responsiveness against per-chunk
-// lock/requeue churn.
+// Ordinary hand-offs stay FIFO (`WORKER_QUANTUM = 4`). With `LARP_THIN_YIELD_TO_DUE`
+// (default ON), a worker draining a non-required background list checks for due work
+// after every chunk (`1` chunk) whenever a blocking submission has a `required` list
+// waiting in `READY`, eliminating multi-chunk tail stalls on the title submit thread.
 const WORKER_QUANTUM: usize = 4;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Count of background recordings yielded between chunks for a due submission.
@@ -1417,9 +1417,10 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if prio_mode != PriorityMode::Normal {
-                crate::host::disable_thread_power_throttling();
-            }
+            // Always opt `larp-thin-*` translators out of Windows 11 EcoQoS power
+            // throttling regardless of `PriorityMode` so due command lists never
+            // stall behind throttled efficiency scheduling.
+            crate::host::disable_thread_power_throttling();
             match prio_mode {
                 PriorityMode::AboveNormal => {
                     let _ = set_thread_priority_os(0, true, true);
@@ -2692,8 +2693,8 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn parse_defer_lists_supports_off_on_auto_and_defaults_on() {
-        assert_eq!(parse_defer_lists(None), (true, false));
+    fn parse_defer_lists_supports_off_on_auto_and_defaults_off() {
+        assert_eq!(parse_defer_lists(None), (false, false));
         for on in ["1", "on", "true", "yes", " TRUE "] {
             assert_eq!(parse_defer_lists(Some(on)), (true, false), "{on}");
         }
@@ -2707,7 +2708,8 @@ mod scheduler_tests {
     #[test]
     fn translator_priority_defaults_normal_and_preserves_opt_in_overrides() {
         assert_eq!(WORKER_QUANTUM, 4);
-        // Default is Normal across all CPU thread counts.
+        // Default is Normal across all CPU thread counts so translator workers
+        // never preempt the title's own NORMAL-priority recording threads.
         for threads in [4usize, 6, 8, 9, 12, 16, 32] {
             for asked in [None, Some(""), Some("unknown")] {
                 assert_eq!(priority_for(asked, threads), 0, "{asked:?} @ {threads}T");

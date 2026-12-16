@@ -27,6 +27,7 @@ static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
 groupshared uint counts[25];
+groupshared uint any_live;
 
 uint list_word(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
@@ -41,6 +42,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     if (t < 25u)
         counts[t] = 0u;
+    if (t == 0u)
+        any_live = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     // Table 1 +0x60, constants: .x flags, .y the tile count, .z tiles in a row.
@@ -61,6 +64,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     uint gid = (group << 10u) + t;
     bool live = edge_x > float((gid % width) << 4u) && edge_y > float((gid / width) << 4u) && gid < count;
+    if (WaveActiveAnyTrue(live) && WaveIsFirstLane())
+        InterlockedOr(any_live, 1u);
 
     uint word = live ? words[min((count << 1u) + gid, MAX_ELEMENT)] : 0u;
 
@@ -98,9 +103,10 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint gid0 = group << 10u;
-    bool live0 = edge_x > float((gid0 % width) << 4u) && edge_y > float((gid0 / width) << 4u) && gid0 < count;
-    if (live0 && t < 25u)
+    // Padded tile-row pitches (DLSS/FSR/dyn-res) can place thread 0 in right-margin
+    // padding while hundreds of later threads wrap onto live rows; write whenever
+    // ANY thread in the group is live, skipping completely dead trailing groups.
+    if (any_live != 0u && t < 25u)
     {
         uint be = list_word(table1, 64u);
         uint bs = view_shift(be);

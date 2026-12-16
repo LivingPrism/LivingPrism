@@ -453,6 +453,58 @@ impl QualityTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnisotropyChoice {
+    Auto,
+    X4,
+    X8,
+    #[default]
+    X16,
+}
+
+impl AnisotropyChoice {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::X4, Self::X8, Self::X16];
+
+    pub fn from_env(raw: &str) -> Self {
+        let low = raw.trim().to_ascii_lowercase();
+        let norm = low.strip_suffix('x').unwrap_or(&low);
+        match norm {
+            "auto" | "0" | "off" => Self::Auto,
+            "4" => Self::X4,
+            "8" => Self::X8,
+            "16" => Self::X16,
+            _ => Self::X16,
+        }
+    }
+
+    /// Returns `Some("auto" | "4" | "8")` when overriding the engine's `16x` default,
+    /// or `None` when `X16` so `user.ps1` stays clean at the recommended default.
+    pub fn as_env(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some("auto"),
+            Self::X4 => Some("4"),
+            Self::X8 => Some("8"),
+            Self::X16 => None,
+        }
+    }
+
+    pub fn label(self, is_ar: bool) -> &'static str {
+        match self {
+            Self::Auto => if is_ar { "تلقائي" } else { "Auto" },
+            Self::X4 => "4x",
+            Self::X8 => "8x",
+            Self::X16 => "16x",
+        }
+    }
+}
+
+fn parse_env_switch_on(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsSettingId {
     // Section 1 — Display & Performance (8)
@@ -477,6 +529,10 @@ pub enum GraphicsSettingId {
     HairAndFur,
     SubsurfaceScattering,
     FilmGrain,
+    // Section 3 — Visual Enhancements (Above Console) (3)
+    AnisotropicFiltering,
+    RtSunLeafShadows,
+    RtSpecularFullRes,
 }
 
 impl GraphicsSettingId {
@@ -491,7 +547,39 @@ impl GraphicsSettingId {
         Self::RayReconstruction,
     ];
 
+    pub const ENHANCEMENTS: [Self; 3] = [
+        Self::AnisotropicFiltering,
+        Self::RtSunLeafShadows,
+        Self::RtSpecularFullRes,
+    ];
+
     pub const VISUAL_QUALITY: [Self; 12] = [
+        Self::TextureQuality,
+        Self::GlobalIllumination,
+        Self::LightingQuality,
+        Self::Reflections,
+        Self::Shadows,
+        Self::RayTracingDetail,
+        Self::Volumetrics,
+        Self::WaterQuality,
+        Self::Particles,
+        Self::HairAndFur,
+        Self::SubsurfaceScattering,
+        Self::FilmGrain,
+    ];
+
+    pub const ALL: [Self; 23] = [
+        Self::WindowMode,
+        Self::Resolution,
+        Self::FrameRateLimit,
+        Self::Upscaler,
+        Self::UpscalerQuality,
+        Self::FrameGeneration,
+        Self::LowLatency,
+        Self::RayReconstruction,
+        Self::AnisotropicFiltering,
+        Self::RtSunLeafShadows,
+        Self::RtSpecularFullRes,
         Self::TextureQuality,
         Self::GlobalIllumination,
         Self::LightingQuality,
@@ -528,6 +616,9 @@ impl GraphicsSettingId {
             (Self::HairAndFur, false) => "Hair & Fur",
             (Self::SubsurfaceScattering, false) => "Subsurface Scattering",
             (Self::FilmGrain, false) => "Film Grain",
+            (Self::AnisotropicFiltering, false) => "Anisotropic Filtering",
+            (Self::RtSunLeafShadows, false) => "RT Sun Leaf Shadows",
+            (Self::RtSpecularFullRes, false) => "RT Specular Full-Res",
 
             (Self::WindowMode, true) => "وضع الشاشة",
             (Self::Resolution, true) => "الدقة",
@@ -549,6 +640,9 @@ impl GraphicsSettingId {
             (Self::HairAndFur, true) => "الشعر والفراء",
             (Self::SubsurfaceScattering, true) => "تشتت السطح",
             (Self::FilmGrain, true) => "تحبّب الفيلم",
+            (Self::AnisotropicFiltering, true) => "تصفية الخامات (AF)",
+            (Self::RtSunLeafShadows, true) => "ظلال أوراق الشجر RT",
+            (Self::RtSpecularFullRes, true) => "انعكاسات RT كاملة",
         }
     }
 }
@@ -576,6 +670,11 @@ pub struct GraphicsSettings {
     pub hair_fur: QualityTier,
     pub subsurface_scattering: QualityTier,
     pub film_grain: bool,
+
+    // Above-console visual enhancements backed by `user.ps1` env vars
+    pub anisotropy: AnisotropyChoice,
+    pub sun_leaf_alpha: bool,
+    pub rt_specular_full: bool,
 }
 
 impl GraphicsSettings {
@@ -673,6 +772,15 @@ impl GraphicsSettings {
         let film_grain = read_ini_value(&settings_text, "picture", "film_grain")
             .is_some_and(|v| v.eq_ignore_ascii_case("on") || v == "1");
 
+        let anisotropy = read_ps1_env_value(&ps1_text, "LARP_ANISOTROPY")
+            .map(|v| AnisotropyChoice::from_env(&v))
+            .unwrap_or(AnisotropyChoice::X16);
+        let sun_leaf_alpha = read_ps1_env_value(&ps1_text, "LARP_SUN_LEAF_ALPHA")
+            .map(|v| parse_env_switch_on(&v))
+            .unwrap_or(true);
+        let rt_specular_full = read_ps1_env_value(&ps1_text, "LARP_RT_SPECULAR_FULL")
+            .is_some_and(|v| parse_env_switch_on(&v));
+
         Self {
             window_mode,
             resolution,
@@ -694,6 +802,9 @@ impl GraphicsSettings {
             hair_fur: q("fur_display_quality", QualityTier::Medium),
             subsurface_scattering: q("subsurface_scatter_quality", QualityTier::Medium),
             film_grain,
+            anisotropy,
+            sun_leaf_alpha,
+            rt_specular_full,
         }
     }
 
@@ -796,6 +907,9 @@ impl GraphicsSettings {
             hair_fur: q_or("fur_display_quality", def_hair),
             subsurface_scattering: q_or("subsurface_scatter_quality", def_sss),
             film_grain: false,
+            anisotropy: AnisotropyChoice::X16,
+            sun_leaf_alpha: true,
+            rt_specular_full: false,
         }
     }
 
@@ -847,6 +961,19 @@ impl GraphicsSettings {
                 (true, false) => "On",
                 (false, true) => "إيقاف",
                 (true, true) => "مفعّل",
+            },
+            GraphicsSettingId::AnisotropicFiltering => self.anisotropy.label(is_ar),
+            GraphicsSettingId::RtSunLeafShadows => match (self.sun_leaf_alpha, is_ar) {
+                (false, false) => "Off",
+                (true, false) => "On",
+                (false, true) => "إيقاف",
+                (true, true) => "مفعّل",
+            },
+            GraphicsSettingId::RtSpecularFullRes => match (self.rt_specular_full, is_ar) {
+                (false, false) => "Auto",
+                (true, false) => "Full",
+                (false, true) => "تلقائي",
+                (true, true) => "كاملة",
             },
         }
     }
@@ -992,8 +1119,88 @@ impl GraphicsSettings {
             GraphicsSettingId::FilmGrain => {
                 self.film_grain = !self.film_grain;
             }
+            GraphicsSettingId::AnisotropicFiltering => {
+                self.anisotropy = cycle_slice(&AnisotropyChoice::ALL, self.anisotropy, dir);
+            }
+            GraphicsSettingId::RtSunLeafShadows => {
+                self.sun_leaf_alpha = !self.sun_leaf_alpha;
+            }
+            GraphicsSettingId::RtSpecularFullRes => {
+                self.rt_specular_full = !self.rt_specular_full;
+            }
         }
         true
+    }
+
+    /// Canonical hardware-recommended baseline profile (`Preset::Balanced`) for diffing
+    /// user customizations against LivingPrism's detected-GPU recommendation.
+    pub fn recommended_baseline(specs: &SystemSpecs, amdnr: &AmdnrStatus) -> Self {
+        Self::from_preset(specs, Preset::Balanced, amdnr)
+    }
+
+    /// Returns `true` when the single graphics setting `id` differs from `baseline`.
+    pub fn is_setting_modified_from(&self, id: GraphicsSettingId, baseline: &Self) -> bool {
+        match id {
+            GraphicsSettingId::WindowMode => self.window_mode != baseline.window_mode,
+            GraphicsSettingId::Resolution => self.resolution != baseline.resolution,
+            GraphicsSettingId::FrameRateLimit => self.frame_rate != baseline.frame_rate,
+            GraphicsSettingId::Upscaler => self.upscaler != baseline.upscaler,
+            GraphicsSettingId::UpscalerQuality => self.upscaler_quality != baseline.upscaler_quality,
+            GraphicsSettingId::FrameGeneration => self.frame_generation != baseline.frame_generation,
+            GraphicsSettingId::LowLatency => self.low_latency != baseline.low_latency,
+            GraphicsSettingId::RayReconstruction => {
+                self.ray_reconstruction != baseline.ray_reconstruction
+            }
+            GraphicsSettingId::TextureQuality => self.texture_quality != baseline.texture_quality,
+            GraphicsSettingId::GlobalIllumination => {
+                self.global_illumination != baseline.global_illumination
+            }
+            GraphicsSettingId::LightingQuality => self.lighting != baseline.lighting,
+            GraphicsSettingId::Reflections => self.reflections != baseline.reflections,
+            GraphicsSettingId::Shadows => self.shadows != baseline.shadows,
+            GraphicsSettingId::RayTracingDetail => {
+                self.ray_tracing_detail != baseline.ray_tracing_detail
+            }
+            GraphicsSettingId::Volumetrics => self.volumetrics != baseline.volumetrics,
+            GraphicsSettingId::WaterQuality => self.water != baseline.water,
+            GraphicsSettingId::Particles => self.particles != baseline.particles,
+            GraphicsSettingId::HairAndFur => self.hair_fur != baseline.hair_fur,
+            GraphicsSettingId::SubsurfaceScattering => {
+                self.subsurface_scattering != baseline.subsurface_scattering
+            }
+            GraphicsSettingId::FilmGrain => self.film_grain != baseline.film_grain,
+            GraphicsSettingId::AnisotropicFiltering => self.anisotropy != baseline.anisotropy,
+            GraphicsSettingId::RtSunLeafShadows => self.sun_leaf_alpha != baseline.sun_leaf_alpha,
+            GraphicsSettingId::RtSpecularFullRes => {
+                self.rt_specular_full != baseline.rt_specular_full
+            }
+        }
+    }
+
+    /// Return all enabled settings in `GraphicsSettingId::ALL` that currently differ from `baseline`.
+    pub fn diff_from_baseline(
+        &self,
+        baseline: &Self,
+        specs: &SystemSpecs,
+        amdnr: &AmdnrStatus,
+    ) -> Vec<GraphicsSettingId> {
+        GraphicsSettingId::ALL
+            .iter()
+            .copied()
+            .filter(|&id| {
+                Self::is_enabled(id, specs, amdnr) && self.is_setting_modified_from(id, baseline)
+            })
+            .collect()
+    }
+
+    /// Return all enabled settings that currently differ from LivingPrism's hardware-recommended profile.
+    pub fn diff_from_recommended(
+        &self,
+        specs: &SystemSpecs,
+        amdnr: &AmdnrStatus,
+    ) -> Vec<GraphicsSettingId> {
+        let rec = Self::recommended_baseline(specs, amdnr);
+        self.diff_from_baseline(&rec, specs, amdnr)
     }
 }
 
@@ -1150,6 +1357,18 @@ pub fn apply_graphics_settings(
             gfx.window_mode.as_env().to_string(),
         ));
     }
+    // Above-console visual enhancement env overrides: emit ONLY when non-default so defaults
+    // remain completely unset (letting engine defaults & `LARP_SPEC_LATTICE_FIX` run cleanly),
+    // and any previously managed override returned to default is cleanly stripped by `patch_user_ps1`.
+    if let Some(af_val) = gfx.anisotropy.as_env() {
+        ps1_vars.push(("LARP_ANISOTROPY".to_string(), af_val.to_string()));
+    }
+    if !gfx.sun_leaf_alpha {
+        ps1_vars.push(("LARP_SUN_LEAF_ALPHA".to_string(), "0".to_string()));
+    }
+    if gfx.rt_specular_full {
+        ps1_vars.push(("LARP_RT_SPECULAR_FULL".to_string(), "1".to_string()));
+    }
     let ps1_refs: Vec<(&str, &str)> = ps1_vars
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1175,4 +1394,184 @@ pub fn apply_graphics_settings(
         backup_dir,
         updated_files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::{CpuInfo, DiskInfo, DisplayInfo, GpuInfo, VENDOR_AMD};
+
+    fn sample_rx9070_specs() -> SystemSpecs {
+        SystemSpecs {
+            gpu: GpuInfo {
+                name: "AMD Radeon RX 9070 XT".to_string(),
+                vendor_id: VENDOR_AMD,
+                device_id: 0x7550,
+                vendor: GpuVendor::Amd,
+                arch: GpuArch::Rdna4,
+                vram_mb: 16_384,
+                shared_mb: 32_768,
+                driver_version: "32.0.23001.1".to_string(),
+            },
+            cpu: CpuInfo {
+                brand: "AMD Ryzen 7 9800X3D".to_string(),
+                logical_cores: 16,
+                is_x3d: true,
+            },
+            ram_total_mb: 65_536,
+            display: DisplayInfo {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 360,
+            },
+            disk: DiskInfo {
+                free_mb: 250_000,
+                total_mb: 1_000_000,
+                low_space_warning: false,
+            },
+        }
+    }
+
+    #[test]
+    fn diff_from_recommended_tracks_exact_modified_settings_and_ignores_disabled() {
+        let specs = sample_rx9070_specs();
+        let amdnr = AmdnrStatus {
+            has_d3d12_proxy: false,
+            has_optiscaler_ini: false,
+            has_fsr_rr: false,
+            has_mochi_nr: false,
+            has_mochi_dll_only: false,
+            has_dani_rr: false,
+            has_dani_partial: false,
+            dxgi_spoofing_safe: true,
+            current_mode: AmdnrMode::StandardFsrMochi,
+        };
+        let mut gfx = GraphicsSettings::recommended_baseline(&specs, &amdnr);
+        assert!(
+            gfx.diff_from_recommended(&specs, &amdnr).is_empty(),
+            "Recommended baseline must report 0 diffs"
+        );
+
+        // Mutate a disabled control (RayReconstruction without AMDNR): must NOT count as modified.
+        gfx.ray_reconstruction = RayReconChoice::FsrRr121;
+        assert!(
+            gfx.diff_from_recommended(&specs, &amdnr).is_empty(),
+            "Disabled controls must not produce phantom diffs"
+        );
+
+        // Mutate 3 enabled settings and verify exact diff list & per-row predicate.
+        gfx.shadows = QualityTier::Low;
+        gfx.film_grain = true;
+        gfx.upscaler_quality = UpscalerQuality::Performance;
+        let diff = gfx.diff_from_recommended(&specs, &amdnr);
+        assert_eq!(diff.len(), 3);
+        assert!(diff.contains(&GraphicsSettingId::Shadows));
+        assert!(diff.contains(&GraphicsSettingId::FilmGrain));
+        assert!(diff.contains(&GraphicsSettingId::UpscalerQuality));
+
+        let baseline = GraphicsSettings::recommended_baseline(&specs, &amdnr);
+        assert!(gfx.is_setting_modified_from(GraphicsSettingId::Shadows, &baseline));
+        assert!(!gfx.is_setting_modified_from(GraphicsSettingId::WaterQuality, &baseline));
+    }
+
+    #[test]
+    fn visual_enhancements_round_trip_user_ps1_launch_env_and_diff_counter() {
+        let specs = sample_rx9070_specs();
+        let amdnr = AmdnrStatus {
+            has_d3d12_proxy: false,
+            has_optiscaler_ini: false,
+            has_fsr_rr: false,
+            has_mochi_nr: false,
+            has_mochi_dll_only: false,
+            has_dani_rr: false,
+            has_dani_partial: false,
+            dxgi_spoofing_safe: true,
+            current_mode: AmdnrMode::StandardFsrMochi,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "livingprism_gfx_enhancements_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let game_dir = root.join("MockGame");
+        std::fs::create_dir_all(root.join("runtime")).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(root.join("runtime").join("LivingPrismEngine.exe"), b"MZ").unwrap();
+        std::fs::write(game_dir.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        crate::config::write_game_dir(&root, &game_dir).unwrap();
+
+        // 1. Default recommended baseline has above-console 16x AF & RT Sun Leaf Shadows ON with 0 diffs.
+        let mut gfx = GraphicsSettings::recommended_baseline(&specs, &amdnr);
+        assert_eq!(gfx.anisotropy, AnisotropyChoice::X16);
+        assert!(gfx.sun_leaf_alpha);
+        assert!(!gfx.rt_specular_full);
+        assert!(gfx.diff_from_recommended(&specs, &amdnr).is_empty());
+
+        apply_graphics_settings(&root, &gfx, &specs, &amdnr).unwrap();
+        let plan_default = crate::runner::build_direct_larp_launch_plan(
+            &root,
+            crate::recommender::ConsoleProfile::SeriesX,
+        )
+        .unwrap();
+        for key in ["LARP_ANISOTROPY", "LARP_SUN_LEAF_ALPHA", "LARP_RT_SPECULAR_FULL"] {
+            assert!(
+                !plan_default.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                "default graphics must not emit {key}"
+            );
+        }
+
+        // 2. Step all 3 enhancements to non-default values (Auto, Off, Full) -> 3 diffs.
+        assert!(gfx.step(GraphicsSettingId::AnisotropicFiltering, 1, &specs, &amdnr));
+        assert_eq!(gfx.anisotropy, AnisotropyChoice::Auto);
+        assert!(gfx.step(GraphicsSettingId::RtSunLeafShadows, 1, &specs, &amdnr));
+        assert!(!gfx.sun_leaf_alpha);
+        assert!(gfx.step(GraphicsSettingId::RtSpecularFullRes, 1, &specs, &amdnr));
+        assert!(gfx.rt_specular_full);
+
+        let diff = gfx.diff_from_recommended(&specs, &amdnr);
+        assert_eq!(diff.len(), 3);
+        assert!(diff.contains(&GraphicsSettingId::AnisotropicFiltering));
+        assert!(diff.contains(&GraphicsSettingId::RtSunLeafShadows));
+        assert!(diff.contains(&GraphicsSettingId::RtSpecularFullRes));
+
+        // 3. Apply & verify user.ps1 + DirectLaunchPlan env + read-only reload round-trip.
+        apply_graphics_settings(&root, &gfx, &specs, &amdnr).unwrap();
+        let plan_on = crate::runner::build_direct_larp_launch_plan(
+            &root,
+            crate::recommender::ConsoleProfile::SeriesX,
+        )
+        .unwrap();
+        let find_env = |name: &str| {
+            plan_on
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find_env("LARP_ANISOTROPY"), Some("auto"));
+        assert_eq!(find_env("LARP_SUN_LEAF_ALPHA"), Some("0"));
+        assert_eq!(find_env("LARP_RT_SPECULAR_FULL"), Some("1"));
+
+        let reloaded = GraphicsSettings::load_read_only(&root, &specs, &amdnr);
+        assert_eq!(reloaded.anisotropy, AnisotropyChoice::Auto);
+        assert!(!reloaded.sun_leaf_alpha);
+        assert!(reloaded.rt_specular_full);
+
+        // 4. Resetting back to defaults strips all 3 keys cleanly from user.ps1 managed block.
+        let reset = GraphicsSettings::recommended_baseline(&specs, &amdnr);
+        apply_graphics_settings(&root, &reset, &specs, &amdnr).unwrap();
+        let plan_reset = crate::runner::build_direct_larp_launch_plan(
+            &root,
+            crate::recommender::ConsoleProfile::SeriesX,
+        )
+        .unwrap();
+        for key in ["LARP_ANISOTROPY", "LARP_SUN_LEAF_ALPHA", "LARP_RT_SPECULAR_FULL"] {
+            assert!(
+                !plan_reset.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                "resetting to default must strip {key}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -268,6 +268,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         float2 vpWH = asfloat(camBuf.Load2(raw_off(camBase, 68u)));
         uint2 clampedPix = uint2(min(float2(pix), vpWH - 1.0f));
         outMatClass[pix] = 1.0f;
+        RWTexture2D<float4> outSpecNR = ResourceDescriptorHeap[min(tab1_0.w, NULL_VIEW_SLOT)];
+        RWTexture2D<float4> outDiffNR = ResourceDescriptorHeap[min(tab1_1.y, NULL_VIEW_SLOT)];
+        outSpecNR[pix] = float4(0.5f, 0.5f, 1.0f, 1.0f);
+        outDiffNR[pix] = float4(0.5f, 0.5f, 1.0f, 0.0f);
         RWTexture2D<float4> outClr224 = ResourceDescriptorHeap[min(tab1_1.w, NULL_VIEW_SLOT)];
         RWTexture2D<float4> outClr128 = ResourceDescriptorHeap[min(tab1_1.x, NULL_VIEW_SLOT)];
         outClr224[clampedPix] = 0.0f;

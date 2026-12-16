@@ -72,9 +72,17 @@ struct HostEmitFlags {
     amd_strict_fp: bool,
     classifier_uint: bool,
     compute_wave32: bool,
+    mesh_wave32: bool,
     w32_barrier_opt: bool,
     plain_ints: bool,
     share_rayquery: bool,
+    mesh_early_outputs: bool,
+    cfg_flow_opt: bool,
+    mesh_output_prune: bool,
+    interp_rows: bool,
+    lds_negated_add_cas: bool,
+    lds_pairs: bool,
+    rdna_float: u32,
 }
 
 impl HostEmitFlags {
@@ -85,9 +93,17 @@ impl HostEmitFlags {
             amd_strict_fp: larp_shader::emit::amd_strict_fp(),
             classifier_uint: larp_shader::emit::classifier_uint_enabled(),
             compute_wave32: larp_shader::emit::compute_wave32_enabled(),
+            mesh_wave32: larp_shader::emit::mesh_wave32_enabled(),
             w32_barrier_opt: larp_shader::emit::w32_barrier_opt(),
             plain_ints: larp_shader::emit::plain_ints_enabled(),
             share_rayquery: larp_shader::emit::share_rayquery_enabled(),
+            mesh_early_outputs: larp_shader::emit::mesh_early_outputs(),
+            cfg_flow_opt: larp_shader::emit::cfg_flow_opt_enabled(),
+            mesh_output_prune: larp_shader::emit::mesh_output_prune(),
+            interp_rows: larp_shader::emit::interp_rows(),
+            lds_negated_add_cas: larp_shader::emit::lds_negated_add_cas(),
+            lds_pairs: larp_shader::emit::lds_pairs(),
+            rdna_float: larp_shader::emit::rdna_float(),
         }
     }
 
@@ -98,10 +114,18 @@ impl HostEmitFlags {
             u8::from(self.amd_strict_fp),
             u8::from(self.classifier_uint),
             u8::from(self.compute_wave32),
+            u8::from(self.mesh_wave32),
             u8::from(self.w32_barrier_opt),
             u8::from(self.plain_ints),
             u8::from(self.share_rayquery),
+            u8::from(self.mesh_early_outputs),
+            u8::from(self.cfg_flow_opt),
+            u8::from(self.mesh_output_prune),
+            u8::from(self.interp_rows),
+            u8::from(self.lds_negated_add_cas),
+            u8::from(self.lds_pairs),
         ]);
+        hash.update(&self.rdna_float.to_le_bytes());
     }
 }
 
@@ -151,6 +175,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::f16_native_live()),
             u8::from(larp_shader::emit::f16_math_enabled()),
             u8::from(larp_shader::emit::uniform_loads_enabled()),
+            u8::from(larp_shader::emit::skip_heap_umin_clamp_enabled()),
         ]);
         HostEmitFlags::current().feed(&mut hash);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
@@ -221,22 +246,123 @@ pub(crate) fn host_shader_mesh_depth_only(container: &[u8]) -> Result<(HostShade
     translation(container, "shader-mesh-depth.dxil", translate)
 }
 
+/// Pruned mesh/pixel variant (`LARP_MESH_OUTPUT_PRUNE`), keyed by the pruned
+/// semantic set beside normal/quad translations on disk.
+pub(crate) fn host_shader_pruned(
+    container: &[u8],
+    quad_masked: bool,
+    prune: &Arc<larp_shader::emit::OutputPrune>,
+) -> Result<(HostShader, bool), String> {
+    let key = prune.key();
+    let prune = Arc::clone(prune);
+    let id = if quad_masked {
+        "shader-quad-mask-pruned.dxil"
+    } else {
+        "shader-pruned.dxil"
+    };
+    translation_keyed(container, id, Some(&key), move |c| {
+        larp_shader::emit::with_pruned_outputs(Arc::clone(&prune), || {
+            if quad_masked {
+                larp_shader::emit::translate_quad_masked(c)
+            } else {
+                larp_shader::emit::translate(c)
+            }
+        })
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// FP16-export-clamped pixel variant (`LARP_FP16_EXPORT_CLAMP`), optionally
+/// combined with an active mesh output prune set, keyed on disk by `fp16` mask
+/// (and prune key when present).
+pub(crate) fn host_shader_fp16(
+    container: &[u8],
+    quad_masked: bool,
+    prune: Option<&Arc<larp_shader::emit::OutputPrune>>,
+    fp16: u8,
+) -> Result<(HostShader, bool), String> {
+    let mut key = Vec::with_capacity(24);
+    key.extend_from_slice(b"fp16 exports");
+    key.push(fp16);
+    if let Some(p) = prune {
+        key.extend_from_slice(&p.key());
+    }
+    let prune = prune.cloned();
+    let id = match (quad_masked, prune.is_some()) {
+        (false, false) => "shader-fp16.dxil",
+        (true, false) => "shader-quad-mask-fp16.dxil",
+        (false, true) => "shader-pruned-fp16.dxil",
+        (true, true) => "shader-quad-mask-pruned-fp16.dxil",
+    };
+    translation_keyed(container, id, Some(&key), move |c| {
+        let run = || {
+            larp_shader::emit::with_fp16_exports(fp16, || {
+                if quad_masked {
+                    larp_shader::emit::translate_quad_masked(c)
+                } else {
+                    larp_shader::emit::translate(c)
+                }
+            })
+        };
+        match &prune {
+            Some(p) => larp_shader::emit::with_pruned_outputs(Arc::clone(p), run),
+            None => run(),
+        }
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// Wave-pin compute retry variant (`LARP_WAVE_PIN_RETRY`): either without the
+/// redundant `[WaveSize(N)]` pin (`unpinned == true`) or in exact 32-lane wave
+/// forms (`unpinned == false`), isolated under its own converter id.
+pub(crate) fn host_shader_wave_retry(
+    container: &[u8],
+    unpinned: bool,
+) -> Result<(HostShader, bool), String> {
+    let id = if unpinned {
+        "shader-unpinned.dxil"
+    } else {
+        "shader-host-wave32.dxil"
+    };
+    translation(container, id, move |c| {
+        larp_shader::emit::translate_wave_retry(c, unpinned).map_err(|e| e.to_string())
+    })
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<(HostShader, bool), String> {
+    translation_keyed(container, id, None, translate)
+}
+
+fn translation_keyed(
+    container: &[u8],
+    id: &'static str,
+    more: Option<&[u8]>,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<(HostShader, bool), String> {
     match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
-            container,
-            translate,
-        ),
+        Some(cache) => {
+            let mut rules = larp_shader::emit::rules_for(container);
+            if let Some(more) = more {
+                let mut h = blake3::Hasher::new();
+                h.update(&rules);
+                h.update(more);
+                rules = *h.finalize().as_bytes();
+            }
+            cached(
+                cache,
+                id,
+                build(),
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &rules,
+                container,
+                translate,
+            )
+        }
         None => translate(container).map(|shader| (shader, false)),
     }
 }
@@ -915,20 +1041,36 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
         amd_strict_fp: false,
         classifier_uint: false,
         compute_wave32: false,
+        mesh_wave32: false,
         w32_barrier_opt: false,
         plain_ints: false,
         share_rayquery: false,
+        mesh_early_outputs: false,
+        cfg_flow_opt: false,
+        mesh_output_prune: false,
+        interp_rows: false,
+        lds_negated_add_cas: false,
+        lds_pairs: false,
+        rdna_float: 0,
     };
     let base_d = digest(base);
-    let flips: [(&str, fn(&mut HostEmitFlags)); 8] = [
+    let flips: [(&str, fn(&mut HostEmitFlags)); 16] = [
         ("host_is_amd", |f| f.host_is_amd = true),
         ("host_is_amd_rdna4", |f| f.host_is_amd_rdna4 = true),
         ("amd_strict_fp", |f| f.amd_strict_fp = true),
         ("classifier_uint", |f| f.classifier_uint = true),
         ("compute_wave32", |f| f.compute_wave32 = true),
+        ("mesh_wave32", |f| f.mesh_wave32 = true),
         ("w32_barrier_opt", |f| f.w32_barrier_opt = true),
         ("plain_ints", |f| f.plain_ints = true),
         ("share_rayquery", |f| f.share_rayquery = true),
+        ("mesh_early_outputs", |f| f.mesh_early_outputs = true),
+        ("cfg_flow_opt", |f| f.cfg_flow_opt = true),
+        ("mesh_output_prune", |f| f.mesh_output_prune = true),
+        ("interp_rows", |f| f.interp_rows = true),
+        ("lds_negated_add_cas", |f| f.lds_negated_add_cas = true),
+        ("lds_pairs", |f| f.lds_pairs = true),
+        ("rdna_float", |f| f.rdna_float = 0x2d),
     ];
     for (name, flip) in flips {
         let mut mutated = base;
@@ -937,12 +1079,19 @@ fn host_emit_flags_and_switches_each_change_cache_key() {
     }
     for required in [
         "LARP_HOST_FLOAT",
+        "LARP_RDNA_FLOAT",
         "LARP_AMD_FAST_FP",
         "LARP_CLASSIFIER_UINT",
         "LARP_COMPUTE_WAVE32",
         "LARP_W32_BARRIER_OPT",
         "LARP_PLAIN_INTS",
         "LARP_FMA_SPLIT",
+        "LARP_CFG_FLOW_OPT",
+        "LARP_INTERP_ROWS",
+        "LARP_LDS_NEGATED_ADD_CAS",
+        "LARP_LDS_PAIRS",
+        "LARP_MESH_EARLY_OUTPUTS",
+        "LARP_MESH_OUTPUT_PRUNE",
     ] {
         assert!(
             larp_shader::SWITCHES.contains(&required),

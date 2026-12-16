@@ -4,10 +4,12 @@
 //! environment, argument, and `logs\play.log` semantics — zero `cmd.exe` or `powershell.exe`
 //! console windows ever appear on screen or on the taskbar.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,8 +27,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    IShellItem, SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH, ShellExecuteExW, ShellExecuteW,
+    ILCreateFromPathW, ILFree, IShellItem, SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName,
+    SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteExW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetWindowThreadProcessId, IsWindow, MSG, MsgWaitForMultipleObjects,
@@ -961,11 +964,315 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Open the runtime `logs` directory (or runtime root if `logs` does not exist yet).
-pub fn open_logs_folder(root: &Path) -> Result<(), String> {
+fn normalize_prefix_for_ci(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"unc\\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else {
+            rest.to_string()
+        }
+    } else {
+        s.to_string()
+    }
+}
+
+fn components_eq_ci(a: &Component<'_>, b: &Component<'_>) -> bool {
+    match (a, b) {
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::Normal(sa), Component::Normal(sb)) => {
+            sa == sb
+                || sa
+                    .to_str()
+                    .zip(sb.to_str())
+                    .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+        }
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            let na = normalize_prefix_for_ci(&pa.as_os_str().to_string_lossy());
+            let nb = normalize_prefix_for_ci(&pb.as_os_str().to_string_lossy());
+            na.eq_ignore_ascii_case(&nb)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` strictly when `root`, `target`, and every intermediate component from `root`
+/// to `target` contain zero symlink/junction/non-cloud reparse points and zero `..` traversals.
+fn has_no_reparse_ancestors(root: &Path, target: &Path) -> bool {
+    let root_norm = crate::uninstall::normalize_for_reparse_query(root);
+    let target_norm = crate::uninstall::normalize_for_reparse_query(target);
+    if crate::uninstall::is_link_reparse_point(&root_norm)
+        || crate::uninstall::is_link_reparse_point(&target_norm)
+    {
+        return false;
+    }
+
+    if let Ok(rel) = target_norm.strip_prefix(&root_norm) {
+        let mut cur = root_norm;
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => continue,
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if crate::uninstall::is_link_reparse_point(&cur) {
+                        return false;
+                    }
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    let root_comps: Vec<Component<'_>> = root_norm
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let target_comps: Vec<Component<'_>> = target_norm
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    if root_comps.is_empty() || target_comps.len() < root_comps.len() {
+        return false;
+    }
+    if !root_comps
+        .iter()
+        .zip(target_comps.iter())
+        .all(|(rc, tc)| components_eq_ci(rc, tc))
+    {
+        return false;
+    }
+
+    let mut cur: PathBuf = target_comps[..root_comps.len()].iter().copied().collect();
+    if crate::uninstall::is_link_reparse_point(&cur) {
+        return false;
+    }
+    for comp in target_comps[root_comps.len()..].iter().copied() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if crate::uninstall::is_link_reparse_point(&cur) {
+                    return false;
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+/// Convert a `fs::canonicalize` verbatim Windows path (`\\?\C:\...` or `\\?\UNC\server\share\...`)
+/// into a standard Win32 Shell path (`C:\...` or `\\server\share\...`) derived strictly from the
+/// verified canonical path so Win32 Shell APIs (`ShellExecuteW`, `ILCreateFromPathW`) never reject
+/// `\\?\` extended-length prefixes. Preserves `canon` unchanged for non-drive verbatim namespaces
+/// (e.g. `\\?\Volume{...}\`) or paths `>= MAX_PATH` (`260` UTF-16 code units).
+fn canonical_path_for_win32_shell(canon: &Path) -> PathBuf {
+    let wide: Vec<u16> = canon.as_os_str().encode_wide().collect();
+    if wide.len() < 7
+        || wide[0] != u16::from(b'\\')
+        || wide[1] != u16::from(b'\\')
+        || wide[2] != u16::from(b'?')
+        || wide[3] != u16::from(b'\\')
+    {
+        return canon.to_path_buf();
+    }
+
+    let stripped: Vec<u16> = if wide.len() >= 9
+        && (wide[4] == u16::from(b'U') || wide[4] == u16::from(b'u'))
+        && (wide[5] == u16::from(b'N') || wide[5] == u16::from(b'n'))
+        && (wide[6] == u16::from(b'C') || wide[6] == u16::from(b'c'))
+        && wide[7] == u16::from(b'\\')
+    {
+        let mut unc = Vec::with_capacity(wide.len() - 6);
+        unc.push(u16::from(b'\\'));
+        unc.push(u16::from(b'\\'));
+        unc.extend_from_slice(&wide[8..]);
+        unc
+    } else if u8::try_from(wide[4]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && wide[5] == u16::from(b':')
+        && wide[6] == u16::from(b'\\')
+    {
+        wide[4..].to_vec()
+    } else {
+        return canon.to_path_buf();
+    };
+
+    if stripped.len() >= 260 {
+        return canon.to_path_buf();
+    }
+    PathBuf::from(OsString::from_wide(&stripped))
+}
+
+/// Strictly validate that `target` is an existing regular, non-reparse file with an allowlisted
+/// extension inside `root`, using fail-closed `fs::canonicalize` on both `root` and `target` and
+/// verifying zero reparse points on `root`, `target`, or any intermediate path component.
+///
+/// Returns the canonicalized `PathBuf` (`file_canon`) on success so callers pass ONLY the
+/// verified canonical path to Win32 Shell APIs (`ShellExecuteW`, `ILCreateFromPathW`).
+pub fn validate_shell_file_in_root(
+    root: &Path,
+    target: &Path,
+    allowed_exts: &[&str],
+) -> Result<PathBuf, String> {
+    if crate::uninstall::is_link_reparse_point(root) {
+        return Err(format!(
+            "Refusing symlink/junction workspace root: {}",
+            root.display()
+        ));
+    }
+    if crate::uninstall::is_link_reparse_point(target) {
+        return Err(format!(
+            "Refusing symlink/junction target file: {}",
+            target.display()
+        ));
+    }
+    if !fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "Target is not an existing regular file: {}",
+            target.display()
+        ));
+    }
+
+    let has_allowed_ext = |p: &Path| -> bool {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if name.contains(':') {
+            return false;
+        }
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| allowed_exts.iter().any(|ok| ext.eq_ignore_ascii_case(ok)))
+    };
+
+    if !has_allowed_ext(target) {
+        return Err(format!(
+            "Target file extension is not allowlisted: {}",
+            target.display()
+        ));
+    }
+
+    let (Ok(root_canon), Ok(file_canon)) = (fs::canonicalize(root), fs::canonicalize(target))
+    else {
+        return Err(format!(
+            "Failed canonicalizing path inside workspace: {}",
+            target.display()
+        ));
+    };
+
+    if crate::uninstall::is_link_reparse_point(&root_canon)
+        || crate::uninstall::is_link_reparse_point(&file_canon)
+    {
+        return Err(format!(
+            "Refusing canonicalized reparse target: {}",
+            file_canon.display()
+        ));
+    }
+
+    if !file_canon.starts_with(&root_canon) || file_canon == root_canon {
+        return Err(format!(
+            "Target escapes workspace root: {}",
+            file_canon.display()
+        ));
+    }
+
+    if !has_no_reparse_ancestors(&root_canon, &file_canon)
+        || (!has_no_reparse_ancestors(root, target)
+            && !has_no_reparse_ancestors(&root_canon, target))
+    {
+        return Err(format!(
+            "Refusing path traversing symlink/junction or parent directory: {}",
+            target.display()
+        ));
+    }
+
+    if !fs::symlink_metadata(&file_canon).is_ok_and(|m| m.is_file()) || !has_allowed_ext(&file_canon)
+    {
+        return Err(format!(
+            "Canonicalized target is not a valid allowlisted regular file: {}",
+            file_canon.display()
+        ));
+    }
+
+    Ok(file_canon)
+}
+
+/// Strictly resolve the safe, canonicalized directory for `open_logs_folder(root)`:
+/// - Rejects any symlink/junction on `root` itself or a missing/non-directory `root`.
+/// - If `<root>\logs` is a symlink/junction/reparse point, fails closed with `Err`.
+/// - If `<root>\logs` is a regular directory inside `root`, returns its canonicalized `PathBuf`.
+/// - If `<root>\logs` does not exist yet (or is a regular non-reparse non-dir), returns `root_canon`.
+pub fn resolve_safe_logs_folder(root: &Path) -> Result<PathBuf, String> {
+    let root_norm = crate::uninstall::normalize_for_reparse_query(root);
+    if crate::uninstall::is_link_reparse_point(&root_norm) {
+        return Err(format!(
+            "Refusing to open symlink/junction workspace root: {}",
+            root.display()
+        ));
+    }
+    if !fs::symlink_metadata(&root_norm).is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "Workspace root is missing or not a directory: {}",
+            root.display()
+        ));
+    }
+    let root_canon = fs::canonicalize(&root_norm)
+        .map_err(|e| format!("Failed canonicalizing workspace root {}: {e}", root.display()))?;
+    if crate::uninstall::is_link_reparse_point(&root_canon)
+        || !fs::symlink_metadata(&root_canon).is_ok_and(|m| m.is_dir())
+    {
+        return Err(format!(
+            "Refusing invalid or reparse canonical workspace root: {}",
+            root_canon.display()
+        ));
+    }
+
     let logs = root.join("logs");
-    let target = if logs.is_dir() { logs } else { root.to_path_buf() };
-    let h_path = HSTRING::from(target.as_os_str());
+    if crate::uninstall::is_link_reparse_point(&logs) {
+        return Err(format!(
+            "Refusing to open symlink/junction logs folder: {}",
+            logs.display()
+        ));
+    }
+    match fs::symlink_metadata(&logs) {
+        Ok(meta) if meta.is_dir() => {
+            let logs_canon = fs::canonicalize(&logs).map_err(|e| {
+                format!("Failed canonicalizing logs folder {}: {e}", logs.display())
+            })?;
+            if crate::uninstall::is_link_reparse_point(&logs_canon)
+                || !logs_canon.starts_with(&root_canon)
+                || logs_canon == root_canon
+                || !has_no_reparse_ancestors(&root_canon, &logs_canon)
+                || !fs::symlink_metadata(&logs_canon).is_ok_and(|m| m.is_dir())
+            {
+                return Err(format!(
+                    "Refusing unsafe or escaping logs folder: {}",
+                    logs.display()
+                ));
+            }
+            Ok(logs_canon)
+        }
+        Ok(_) => Ok(root_canon),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root_canon),
+        Err(e) => Err(format!(
+            "Failed inspecting logs folder {}: {e}",
+            logs.display()
+        )),
+    }
+}
+
+/// Open the runtime `logs` directory (or runtime root if `logs` does not exist yet).
+/// Strictly canonicalizes fail-closed and rejects symlink/junction `root` or `logs/` directories.
+pub fn open_logs_folder(root: &Path) -> Result<(), String> {
+    let target_canon = resolve_safe_logs_folder(root)?;
+    let shell_path = canonical_path_for_win32_shell(&target_canon);
+    let h_path = HSTRING::from(shell_path.as_os_str());
     let ret = unsafe {
         ShellExecuteW(
             None,
@@ -981,6 +1288,54 @@ pub fn open_logs_folder(root: &Path) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Safely open a specific crash report / log text file inside `root` (or fall back to `open_logs_folder`).
+/// Strictly verifies a non-reparse regular file with `.log` or `.txt` extension inside `root` using
+/// fail-closed `fs::canonicalize` and full reparse-ancestor validation (CWE-78/CWE-22/CWE-59 safe).
+pub fn open_report_or_logs(root: &Path, report: Option<&Path>) -> Result<(), String> {
+    if let Some(p) = report
+        && let Ok(file_canon) = validate_shell_file_in_root(root, p, &["log", "txt"])
+    {
+        let shell_path = canonical_path_for_win32_shell(&file_canon);
+        let h_path = HSTRING::from(shell_path.as_os_str());
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(h_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) > 32 {
+            return Ok(());
+        }
+    }
+    open_logs_folder(root)
+}
+
+/// Reveal and select a freshly created support bundle ZIP (or log/report file) in Windows Explorer,
+/// falling back cleanly to `open_logs_folder(root)` if Shell selection is unavailable.
+/// Strictly verifies a non-reparse regular `.zip`/`.log`/`.txt` file inside `root` using
+/// fail-closed `fs::canonicalize` and full reparse-ancestor validation (CWE-78/CWE-22/CWE-59 safe).
+pub fn reveal_file_in_explorer(root: &Path, file_path: &Path) -> Result<(), String> {
+    if let Ok(file_canon) = validate_shell_file_in_root(root, file_path, &["zip", "log", "txt"]) {
+        let hr_com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _com_guard = FolderDialogComGuard(hr_com.is_ok());
+        let shell_path = canonical_path_for_win32_shell(&file_canon);
+        let h_path = HSTRING::from(shell_path.as_os_str());
+        let pidl = unsafe { ILCreateFromPathW(&h_path) };
+        if !pidl.is_null() {
+            let res = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
+            unsafe { ILFree(Some(pidl)) };
+            if res.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    open_logs_folder(root)
 }
 
 /// Parse the reported NVIDIA driver shader-heap size in MiB (e.g. `512 MiB`, `1024 MiB`,
@@ -1619,4 +1974,220 @@ pub fn pick_folder_dialog(owner: HWND, initial_dir: Option<&Path>, title: &str) 
     }
     let _guard = FolderDialogComGuard(true);
     show_folder_dialog_sta(owner, initial_dir, title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_ntfs_junction(link: &Path, target: &Path) -> bool {
+        Command::new("cmd")
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!(
+                "\"mklink /J \"{}\" \"{}\"\"",
+                link.display(),
+                target.display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn p2_6_shell_path_validation_rejects_missing_out_of_root_and_reparse_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "livingprism_runner_p2_6_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let ws = base.join("ws");
+        let ws_logs = ws.join("logs");
+        let ws_real_inner = ws.join("real_inner");
+        let ws_no_logs = base.join("ws_no_logs");
+        let ws_sibling = base.join("ws_evil");
+        let outside = base.join("outside");
+        let ws_junc_logs = base.join("ws_junc_logs");
+
+        fs::create_dir_all(&ws_logs).unwrap();
+        fs::create_dir_all(&ws_real_inner).unwrap();
+        fs::create_dir_all(&ws_no_logs).unwrap();
+        fs::create_dir_all(&ws_sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&ws_junc_logs).unwrap();
+
+        let valid_log = ws_logs.join("play.log");
+        let valid_zip = ws_logs.join("LivingPrism-Support.zip");
+        let bad_ext = ws_logs.join("payload.exe");
+        let inner_log = ws_real_inner.join("inner.log");
+        let sibling_log = ws_sibling.join("play.log");
+        let outside_log = outside.join("secret.log");
+
+        fs::write(&valid_log, "ok\n").unwrap();
+        fs::write(&valid_zip, "PK\x05\x06").unwrap();
+        fs::write(&bad_ext, "MZ").unwrap();
+        fs::write(&inner_log, "inner\n").unwrap();
+        fs::write(&sibling_log, "sibling\n").unwrap();
+        fs::write(&outside_log, "secret\n").unwrap();
+
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+
+        // 1. Legitimate regular files inside `ws` pass and return canonicalized paths inside `ws`.
+        let canon_log = validate_shell_file_in_root(&ws, &valid_log, &["log", "txt"])
+            .expect("valid .log inside root must pass");
+        assert!(canon_log.starts_with(&ws_canon));
+        assert_eq!(canon_log, fs::canonicalize(&valid_log).unwrap());
+
+        let canon_zip = validate_shell_file_in_root(&ws, &valid_zip, &["zip", "log", "txt"])
+            .expect("valid .zip inside root must pass");
+        assert!(canon_zip.starts_with(&ws_canon));
+        assert_eq!(canon_zip, fs::canonicalize(&valid_zip).unwrap());
+
+        // Safe logs folder resolves canonicalized `logs/` when present, or `root` when absent.
+        assert_eq!(
+            resolve_safe_logs_folder(&ws).expect("valid logs dir must resolve"),
+            fs::canonicalize(&ws_logs).unwrap()
+        );
+        assert_eq!(
+            resolve_safe_logs_folder(&ws_no_logs).expect("missing logs dir falls back to root"),
+            fs::canonicalize(&ws_no_logs).unwrap()
+        );
+
+        // Verbatim prefix stripping for Win32 Shell APIs handles drive, UNC, and Volume GUIDs.
+        assert_eq!(
+            canonical_path_for_win32_shell(Path::new(r"\\?\C:\Users\Test\logs\play.log")),
+            PathBuf::from(r"C:\Users\Test\logs\play.log")
+        );
+        assert_eq!(
+            canonical_path_for_win32_shell(Path::new(r"\\?\UNC\server\share\logs\play.log")),
+            PathBuf::from(r"\\server\share\logs\play.log")
+        );
+        assert_eq!(
+            canonical_path_for_win32_shell(Path::new(r"\\?\Volume{0000}\logs\play.log")),
+            PathBuf::from(r"\\?\Volume{0000}\logs\play.log")
+        );
+
+        // 2. Non-existent target or non-existent root must be rejected (fail-closed).
+        assert!(
+            validate_shell_file_in_root(&ws, &ws_logs.join("missing.log"), &["log", "txt"])
+                .is_err(),
+            "non-existent file must be rejected"
+        );
+        assert!(
+            validate_shell_file_in_root(&base.join("no_such_root"), &valid_log, &["log", "txt"])
+                .is_err(),
+            "non-existent root must be rejected"
+        );
+        assert!(
+            resolve_safe_logs_folder(&base.join("no_such_root")).is_err(),
+            "non-existent root must fail resolve_safe_logs_folder"
+        );
+
+        // 3. Out-of-root, dot-dot traversal, sibling prefix, disallowed extension, and dir targets must be rejected.
+        assert!(
+            validate_shell_file_in_root(&ws, &outside_log, &["log", "txt"]).is_err(),
+            "out-of-root path must be rejected"
+        );
+        let traversal = ws_logs.join("..").join("..").join("outside").join("secret.log");
+        assert!(
+            validate_shell_file_in_root(&ws, &traversal, &["log", "txt"]).is_err(),
+            "dot-dot escaping traversal must be rejected"
+        );
+        let in_root_dotdot = ws_logs.join("..").join("logs").join("play.log");
+        assert!(
+            validate_shell_file_in_root(&ws, &in_root_dotdot, &["log", "txt"]).is_err(),
+            "dot-dot component must be rejected even inside root"
+        );
+        assert!(
+            validate_shell_file_in_root(&ws, &sibling_log, &["log", "txt"]).is_err(),
+            "sibling prefix directory must be rejected"
+        );
+        assert!(
+            validate_shell_file_in_root(&ws, &bad_ext, &["zip", "log", "txt"]).is_err(),
+            "non-allowlisted extension must be rejected"
+        );
+        assert!(
+            validate_shell_file_in_root(&ws, &ws_logs, &["log", "txt"]).is_err(),
+            "directory target must be rejected"
+        );
+
+        // 4. Symlink / NTFS junction rejection (escaping junction, in-root junction, reparse root, reparse logs/).
+        let junc_out = ws.join("junc_out");
+        let junc_inner = ws.join("junc_inner");
+        let junc_root = base.join("junc_root");
+        let junc_logs = ws_junc_logs.join("logs");
+
+        let made_out = create_ntfs_junction(&junc_out, &outside);
+        let made_inner = create_ntfs_junction(&junc_inner, &ws_real_inner);
+        let made_root = create_ntfs_junction(&junc_root, &ws);
+        let made_logs = create_ntfs_junction(&junc_logs, &outside);
+
+        if made_out {
+            assert!(
+                validate_shell_file_in_root(&ws, &junc_out.join("secret.log"), &["log", "txt"])
+                    .is_err(),
+                "escaping NTFS junction ancestor must be rejected"
+            );
+            let _ = fs::remove_dir(&junc_out);
+        }
+        if made_inner {
+            assert!(
+                validate_shell_file_in_root(&ws, &junc_inner.join("inner.log"), &["log", "txt"])
+                    .is_err(),
+                "in-root NTFS junction ancestor must be rejected"
+            );
+            let _ = fs::remove_dir(&junc_inner);
+        }
+        if made_root {
+            assert!(
+                validate_shell_file_in_root(
+                    &junc_root,
+                    &junc_root.join("logs").join("play.log"),
+                    &["log", "txt"],
+                )
+                .is_err(),
+                "junction workspace root must be rejected"
+            );
+            assert!(
+                resolve_safe_logs_folder(&junc_root).is_err(),
+                "junction workspace root must be rejected by resolve_safe_logs_folder"
+            );
+            let _ = fs::remove_dir(&junc_root);
+        }
+        if made_logs {
+            assert!(
+                resolve_safe_logs_folder(&ws_junc_logs).is_err(),
+                "reparse-point logs/ directory must be rejected"
+            );
+            // Safe headless check: fails closed BEFORE calling ShellExecuteW / ILCreateFromPathW!
+            assert!(
+                open_logs_folder(&ws_junc_logs).is_err(),
+                "open_logs_folder must fail closed on reparse-point logs/"
+            );
+            assert!(
+                open_report_or_logs(&ws_junc_logs, Some(&junc_logs.join("secret.log"))).is_err(),
+                "open_report_or_logs must fail closed when both target and logs/ are reparse points"
+            );
+            assert!(
+                reveal_file_in_explorer(&ws_junc_logs, &junc_logs.join("secret.log")).is_err(),
+                "reveal_file_in_explorer must fail closed when both target and logs/ are reparse points"
+            );
+            let _ = fs::remove_dir(&junc_logs);
+        }
+
+        // Optional file symlink check when running with Developer Mode / SeCreateSymbolicLinkPrivilege.
+        let sym_file = ws_logs.join("sym_play.log");
+        if std::os::windows::fs::symlink_file(&valid_log, &sym_file).is_ok() {
+            assert!(
+                validate_shell_file_in_root(&ws, &sym_file, &["log", "txt"]).is_err(),
+                "symlink target file must be rejected"
+            );
+            let _ = fs::remove_file(&sym_file);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

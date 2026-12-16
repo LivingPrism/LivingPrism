@@ -516,29 +516,36 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
                 ..Default::default()
             }]);
         } else {
-            let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
-            let mut enhanced: Vec<crate::barriers::Buffer> = Vec::with_capacity(copies.len());
-            for c in copies {
-                let raw = c.shadow.buffer.as_raw();
-                if !seen.contains(&raw) {
-                    seen.push(raw);
-                    enhanced.push(crate::barriers::buffer_whole(
-                        &c.shadow.buffer,
-                        [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
-                        [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_SOURCE],
-                    ));
-                }
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<(Vec<*mut std::ffi::c_void>, Vec<crate::barriers::Buffer>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
             }
-            if !crate::barriers::record_buffers(list, &enhanced) {
-                let legacy: Vec<D3D12_RESOURCE_BARRIER> = seen
-                    .iter()
-                    .filter_map(|&raw| {
-                        copies
-                            .iter()
-                            .find(|c| c.shadow.buffer.as_raw() == raw)
-                            .map(|c| crate::host::uav_barrier_for(&c.shadow.buffer))
-                    })
-                    .collect();
+            let recorded = SCRATCH.with_borrow_mut(|(seen, enhanced)| {
+                seen.clear();
+                enhanced.clear();
+                for c in copies {
+                    let raw = c.shadow.buffer.as_raw();
+                    if !seen.contains(&raw) {
+                        seen.push(raw);
+                        enhanced.push(crate::barriers::buffer_whole(
+                            &c.shadow.buffer,
+                            [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_COPY],
+                            [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_SOURCE],
+                        ));
+                    }
+                }
+                crate::barriers::record_buffers(list, enhanced)
+            });
+            if !recorded {
+                let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
+                let mut legacy: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+                for c in copies {
+                    let raw = c.shadow.buffer.as_raw();
+                    if !seen.contains(&raw) {
+                        seen.push(raw);
+                        legacy.push(crate::host::uav_barrier_for(&c.shadow.buffer));
+                    }
+                }
                 if !legacy.is_empty() {
                     list.ResourceBarrier(&legacy);
                 }

@@ -242,7 +242,28 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DRAIN_BUDGET_MB",
     "LARP_WHOLE_LEVELS_STAY",
     "LARP_READBACKS_WHOLE",
+    // v1.0.2 / Mega-Update runtime-only switches (never alter DXIL/PSOs):
+    "LARP_FILE_BUFFERED",
+    "LARP_BATCH_DETILE",
+    "LARP_SYNC_LOG",
+    "LARP_PACE_DIAG",
+    "LARP_FRAME_DEPTH",
+    "LARP_RT_STATIC_COMPACT",
     "LARP_RT_REHYDRATE_DEDUP",
+    // Sousa / VODKA / FSR Proxy runtime-only switches (never alter DXIL/PSOs):
+    "LARP_SLOT_EARLY",
+    "LARP_CARD_COPY_SYNC",
+    "LARP_BYTEVIEW_PLAIN",
+    "LARP_FSR_FG_PROXY",
+    "LARP_FSR_FG_SWAPCHAIN_VERSION",
+    "LARP_FSR_FG_UI",
+    "LARP_ANTILAG2_FG",
+    "LARP_ANTILAG2_FG_SIGNALS",
+    "LARP_CARD_CLOCK",
+    "LARP_ASYNC_GRAPHICS_COMPILE",
+    "LARP_GUARD_MESH_INDIRECT",
+    "LARP_CLAMP_INDIRECT_DRAWS",
+    "LARP_FSR_FG_VERSION",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_RR_"];
@@ -683,6 +704,20 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
 /// `LARP_HEAP_NONUNIFORM` cache key (`None` on RDNA 3/3.5/4, NVIDIA, and Intel
 /// when unset so existing warm-manifest hashes stay byte-for-byte identical).
 fn translation_settings_with(float_bits: u32, heap_nonuniform: Option<&str>) -> [u8; 32] {
+    translation_settings_all(
+        float_bits,
+        larp_shader::emit::rdna_float(),
+        larp_shader::emit::lds_pairs(),
+        heap_nonuniform,
+    )
+}
+
+fn translation_settings_all(
+    float_bits: u32,
+    rdna_float: u32,
+    lds_pairs: bool,
+    heap_nonuniform: Option<&str>,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -704,12 +739,21 @@ fn translation_settings_with(float_bits: u32, heap_nonuniform: Option<&str>) -> 
         u8::from(larp_shader::emit::amd_strict_fp()),
         u8::from(larp_shader::emit::classifier_uint_enabled()),
         u8::from(larp_shader::emit::compute_wave32_enabled()),
+        u8::from(larp_shader::emit::mesh_wave32_enabled()),
         u8::from(larp_shader::emit::w32_barrier_opt()),
         u8::from(larp_shader::emit::plain_ints_enabled()),
         u8::from(larp_shader::emit::share_rayquery_enabled()),
         u8::from(larp_shader::emit::f16_math_enabled()),
         u8::from(larp_shader::emit::uniform_loads_enabled()),
+        u8::from(larp_shader::emit::skip_heap_umin_clamp_enabled()),
+        u8::from(larp_shader::emit::mesh_early_outputs()),
+        u8::from(larp_shader::emit::cfg_flow_opt_enabled()),
+        u8::from(larp_shader::emit::mesh_output_prune()),
+        u8::from(larp_shader::emit::interp_rows()),
+        u8::from(larp_shader::emit::lds_negated_add_cas()),
+        u8::from(lds_pairs),
     ]);
+    hash.update(&rdna_float.to_le_bytes());
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(larp_shader::emit::amd_wave32_cache_tag().as_bytes());
     hash.update(&[0]);
@@ -1329,7 +1373,27 @@ mod tests {
             "LARP_DRAIN_BUDGET_MB",
             "LARP_WHOLE_LEVELS_STAY",
             "LARP_READBACKS_WHOLE",
-            "LARP_RT_REHYDRATE_DEDUP",
+            // v1.0.2 / Mega-Update runtime-only switches (never alter DXIL/PSOs):
+    "LARP_FILE_BUFFERED",
+    "LARP_BATCH_DETILE",
+    "LARP_SYNC_LOG",
+    "LARP_PACE_DIAG",
+    "LARP_FRAME_DEPTH",
+    "LARP_RT_STATIC_COMPACT",
+    "LARP_RT_REHYDRATE_DEDUP",
+            "LARP_SLOT_EARLY",
+            "LARP_CARD_COPY_SYNC",
+            "LARP_BYTEVIEW_PLAIN",
+            "LARP_FSR_FG_PROXY",
+            "LARP_FSR_FG_SWAPCHAIN_VERSION",
+            "LARP_FSR_FG_UI",
+            "LARP_ANTILAG2_FG",
+            "LARP_ANTILAG2_FG_SIGNALS",
+            "LARP_CARD_CLOCK",
+            "LARP_ASYNC_GRAPHICS_COMPILE",
+            "LARP_GUARD_MESH_INDIRECT",
+            "LARP_CLAMP_INDIRECT_DRAWS",
+            "LARP_FSR_FG_VERSION",
         ] {
             assert!(
                 RUNTIME_ONLY.contains(&var),
@@ -1340,5 +1404,49 @@ mod tests {
                 "{var} must not invalidate warm-manifest-v1.bin"
             );
         }
+    }
+
+    #[test]
+    fn kelvaroq_ported_shader_and_pso_switches_affect_manifest_identity() {
+        for var in [
+            "LARP_MESH_EARLY_OUTPUTS",
+            "LARP_CFG_FLOW_OPT",
+            "LARP_MESH_OUTPUT_PRUNE",
+            "LARP_INTERP_ROWS",
+            "LARP_LDS_NEGATED_ADD_CAS",
+            "LARP_AMD_ROOTS",
+            "LARP_FP16_EXPORT_CLAMP",
+            "LARP_WAVE_PIN_RETRY",
+        ] {
+            assert!(
+                !RUNTIME_ONLY.contains(&var),
+                "{var} alters translated DXIL or host PSO blobs and must not be in RUNTIME_ONLY"
+            );
+            assert!(
+                affects_blobs(OsStr::new(var)),
+                "{var} alters translated DXIL or host PSO blobs and must invalidate warm-manifest-v1.bin"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2a_shader_switches_and_settings_affect_manifest_identity() {
+        for var in ["LARP_RDNA_FLOAT", "LARP_LDS_PAIRS"] {
+            assert!(
+                !RUNTIME_ONLY.contains(&var),
+                "{var} alters translated DXIL and must not be in RUNTIME_ONLY"
+            );
+            assert!(
+                affects_blobs(OsStr::new(var)),
+                "{var} alters translated DXIL and must invalidate warm-manifest-v1.bin"
+            );
+        }
+        let base = translation_settings_all(0, larp_shader::emit::rdna::EXACT, true, None);
+        let with_0x2d = translation_settings_all(0, 0x2d, true, None);
+        let with_0x1f = translation_settings_all(0, 0x1f, true, None);
+        let pairs_off = translation_settings_all(0, larp_shader::emit::rdna::EXACT, false, None);
+        assert_ne!(with_0x2d, base, "LARP_RDNA_FLOAT=0x2d must change manifest identity");
+        assert_ne!(with_0x1f, with_0x2d, "LARP_RDNA_FLOAT=0x1f must differ from 0x2d");
+        assert_ne!(pairs_off, base, "LARP_LDS_PAIRS=0 must change manifest identity");
     }
 }

@@ -162,6 +162,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// First steady-3D frame where an uncached non-lasting graphics pipeline
+    /// was offloaded to background workers (`u64::MAX` = not offloaded yet),
+    /// bounding async compile deferral to [`ASYNC_COMPILE_MAX_SKIP_FRAMES`].
+    first_async_skip_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -206,6 +210,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_async_skip_frame: AtomicU64::new(u64::MAX),
             base: None,
             essential_queued: AtomicBool::new(false),
             deferred_counted: AtomicBool::new(false),
@@ -230,6 +235,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_async_skip_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
             essential_queued: AtomicBool::new(false),
             deferred_counted: AtomicBool::new(false),
@@ -317,6 +323,7 @@ impl Pending {
                 has_dispatched_compute_history(),
                 dispatched_compute_before(&self.key),
                 watchdog_ready,
+                manifest_blob_on_disk(&self.key),
             );
         let resident_cap = max_resident_bytes();
         let resident_prewarm_full =
@@ -1280,12 +1287,15 @@ fn defer_compute_policy() -> DeferComputePolicy {
 
 /// Whether a compute pipeline may be deferred to on-demand blob load on first
 /// dispatch. NEVER defers unless the title watchdog + `waits_for_all()` are
-/// active so no first-time compute dispatch can ever be dropped.
+/// active AND (in `Auto` mode) its compiled blob is ALREADY on disk — deferring
+/// an uncompiled compute PSO to paused `COLD_BG` causes 2-5 second cold-compile
+/// freezes during gameplay.
 fn should_defer_compute(
     policy: DeferComputePolicy,
     has_dispatched_history: bool,
     was_dispatched: bool,
     watchdog_ready: bool,
+    blob_on_disk: bool,
 ) -> bool {
     if !watchdog_ready {
         return false;
@@ -1293,7 +1303,7 @@ fn should_defer_compute(
     match policy {
         DeferComputePolicy::Always => true,
         DeferComputePolicy::Never => false,
-        DeferComputePolicy::Auto => has_dispatched_history && !was_dispatched,
+        DeferComputePolicy::Auto => has_dispatched_history && !was_dispatched && blob_on_disk,
     }
 }
 
@@ -1303,8 +1313,9 @@ fn is_compute_essential(
     has_dispatched_history: bool,
     was_dispatched: bool,
     watchdog_ready: bool,
+    blob_on_disk: bool,
 ) -> bool {
-    !should_defer_compute(policy, has_dispatched_history, was_dispatched, watchdog_ready)
+    !should_defer_compute(policy, has_dispatched_history, was_dispatched, watchdog_ready, blob_on_disk)
 }
 
 /// Companion history file beside `drawn-pipelines.txt` recording compute PSO
@@ -1518,6 +1529,7 @@ fn is_essential(p: &Pending) -> bool {
             has_dispatched_compute_history(),
             dispatched_compute_before(&p.key),
             HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all(),
+            manifest_blob_on_disk(&p.key),
         )
     } else {
         false
@@ -1648,6 +1660,16 @@ fn bg_prewarm_enabled() -> bool {
 /// idle transition use a single CAS so a concurrent [`note_3d_activity`] store of `1`
 /// can never be overwritten back to `STATE_IDLE`.
 static ACTIVE_3D_STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
+/// First frame observed in `STATE_ACTIVE_3D` for the current gameplay stretch
+/// (`u64::MAX` while in menus/loading), used to keep world-entry initial setup
+/// draws synchronous before enabling hitch-free async graphics PSO compiles.
+static STEADY_3D_START_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Frames of continuous 3D rendering after world entry before uncached
+/// non-lasting graphics PSOs offload to background workers (~3–4 s).
+const ASYNC_COMPILE_SETTLE_FRAMES: u64 = 180;
+/// Maximum frames an offloaded uncached non-lasting graphics PSO may wait
+/// asynchronously before falling back to a synchronous wait (~1.5–2 s).
+const ASYNC_COMPILE_MAX_SKIP_FRAMES: u64 = 90;
 const STATE_IDLE: u8 = 0;
 const STATE_ACTIVE_3D: u8 = 1;
 const STATE_ACTIVE_3D_LOW1: u8 = 2;
@@ -1670,9 +1692,19 @@ pub(crate) fn is_active_3d() -> bool {
 /// Fast lock-free signal that 3D world rendering (an RT build, high-draw 3D frame,
 /// or render-phase completion entering the 3D world) is active. Immediately pauses
 /// `BgPrewarmMode::IdleOnly` `COLD_BG` with zero 5-second `Meter::second` blind window.
+/// Resets the steady-3D settle window on frame resets / zone reloads so
+/// post-reload setup draws wait synchronously for [`ASYNC_COMPILE_SETTLE_FRAMES`].
+pub(crate) fn reset_steady_3d_settle() {
+    STEADY_3D_START_FRAME.store(u64::MAX, Ordering::Release);
+}
+
 pub(crate) fn note_3d_activity() {
     if ACTIVE_3D_STATE.load(Ordering::Relaxed) != STATE_ACTIVE_3D {
         ACTIVE_3D_STATE.store(STATE_ACTIVE_3D, Ordering::Release);
+    }
+    if STEADY_3D_START_FRAME.load(Ordering::Relaxed) == u64::MAX {
+        let now = crate::frame::current();
+        let _ = STEADY_3D_START_FRAME.compare_exchange(u64::MAX, now, Ordering::AcqRel, Ordering::Relaxed);
     }
 }
 
@@ -1686,18 +1718,25 @@ pub(crate) fn note_frame_draws(draws_per_frame: f64) {
     } else if draws_per_frame < COLD_BG_IDLE_DRAWS {
         let cur = ACTIVE_3D_STATE.load(Ordering::Acquire);
         if cur == STATE_ACTIVE_3D {
+            // Reset settle window immediately on the first low-draw window so
+            // 5–9s fast-travel / loading transitions never bypass the settle guard.
+            STEADY_3D_START_FRAME.store(u64::MAX, Ordering::Release);
             let _ = ACTIVE_3D_STATE.compare_exchange(
                 STATE_ACTIVE_3D,
                 STATE_ACTIVE_3D_LOW1,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             );
-        } else if cur >= STATE_ACTIVE_3D_LOW1
-            && ACTIVE_3D_STATE
+        } else if cur >= STATE_ACTIVE_3D_LOW1 {
+            // Clear settle frame strictly BEFORE transitioning to STATE_IDLE so
+            // a concurrent `note_3d_activity()` stamp can never be clobbered.
+            STEADY_3D_START_FRAME.store(u64::MAX, Ordering::Release);
+            if ACTIVE_3D_STATE
                 .compare_exchange(cur, STATE_IDLE, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
-        {
-            InWorldWork::Any.signal().notify_all();
+            {
+                InWorldWork::Any.signal().notify_all();
+            }
         }
     } else if ACTIVE_3D_STATE.load(Ordering::Acquire) == STATE_ACTIVE_3D_LOW1 {
         // Mid-range draw rate [100, 400): stay paused and reset any partial idle streak.
@@ -2149,14 +2188,57 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED, true);
-        if p.shaders.iter().any(|shader| shader.cull) {
+        // When `!workers()` (synchronous inline build inside `start`) or a worker
+        // finished concurrently, return the already-compiled PSO immediately!
+        let current = if capped { p.made.get_seq_cst() } else { p.made.get() };
+        if let Some(existing) = current {
+            return existing;
+        }
+        let is_cull = p.shaders.iter().any(|shader| shader.cull);
+        if is_cull {
             wait_for(p, frame);
         } else {
+            let explicit_budget = pipeline_wait_budget();
+            let blob_on_disk = p.warmed.load(Ordering::Relaxed) || manifest_blob_on_disk(&p.key);
+            let steady_3d = in_steady_3d_play(frame);
+            let first_skip = p.first_async_skip_frame.load(Ordering::Relaxed);
+            if should_async_compile_graphics(
+                async_graphics_compile_enabled(),
+                workers(),
+                p.lasting(),
+                is_cull,
+                p.base.is_some(),
+                explicit_budget.is_some(),
+                steady_3d,
+                blob_on_disk,
+                first_skip,
+                frame,
+            ) {
+                if first_skip == u64::MAX
+                    && p.first_async_skip_frame
+                        .compare_exchange(u64::MAX, frame, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    static OFFLOADED: AtomicU64 = AtomicU64::new(0);
+                    let nth = OFFLOADED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if nth <= 8 || nth.is_power_of_two() {
+                        tracing::info!(
+                            nth,
+                            frame,
+                            pso = %p.key(),
+                            shaders = ?p.shaders,
+                            "pipeline: compiling uncached graphics pipeline asynchronously in background (LARP_ASYNC_GRAPHICS_COMPILE=1)"
+                        );
+                    }
+                }
+                boost_maker(p);
+                return None;
+            }
             match budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
                 p.dropped_once.load(Ordering::Relaxed),
-                pipeline_wait_budget(),
+                explicit_budget,
                 quad_variant_waits(),
             ) {
                 BudgetedWait::SkipQuadVariant => {
@@ -2248,6 +2330,63 @@ fn quad_variant_waits() -> bool {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+fn parse_async_graphics_compile(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether uncached non-lasting graphics pipelines discovered during steady 3D
+/// gameplay compile asynchronously on background workers (`LARP_ASYNC_GRAPHICS_COMPILE`,
+/// default ON; `0`/`off`/`false`/`no` restores blocking synchronous compiles).
+/// Eliminates 250–550 ms shader-compile frame hitches while keeping 100% of compute,
+/// bake (`BAKE_PIXEL_SHADERS`), cull, world-entry, and fast cached-blob loads synchronous.
+fn async_graphics_compile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_graphics_compile(std::env::var("LARP_ASYNC_GRAPHICS_COMPILE").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: hitch-free async compilation for uncached steady-3D graphics PSOs (LARP_ASYNC_GRAPHICS_COMPILE)"
+        );
+        on
+    })
+}
+
+fn in_steady_3d_play(frame: u64) -> bool {
+    if holding_input() || !is_active_3d() {
+        return false;
+    }
+    let start = STEADY_3D_START_FRAME.load(Ordering::Acquire);
+    start != u64::MAX && frame.saturating_sub(start) >= ASYNC_COMPILE_SETTLE_FRAMES
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_async_compile_graphics(
+    enabled: bool,
+    has_workers: bool,
+    lasting: bool,
+    is_cull: bool,
+    is_quad_variant: bool,
+    has_explicit_wait_budget: bool,
+    in_steady_3d: bool,
+    blob_on_disk: bool,
+    first_skip_frame: u64,
+    current_frame: u64,
+) -> bool {
+    if !enabled
+        || !has_workers
+        || lasting
+        || is_cull
+        || is_quad_variant
+        || has_explicit_wait_budget
+        || !in_steady_3d
+        || blob_on_disk
+    {
+        return false;
+    }
+    first_skip_frame == u64::MAX
+        || current_frame.saturating_sub(first_skip_frame) < ASYNC_COMPILE_MAX_SKIP_FRAMES
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -6066,6 +6205,43 @@ mod tests {
     }
 
     #[test]
+    fn async_graphics_compile_protects_lasting_world_entry_and_cached_blobs() {
+        assert!(parse_async_graphics_compile(None));
+        assert!(parse_async_graphics_compile(Some("1")));
+        assert!(!parse_async_graphics_compile(Some("0")));
+        assert!(!parse_async_graphics_compile(Some("off")));
+        assert!(!parse_async_graphics_compile(Some("FALSE")));
+
+        // Steady-3D uncached non-lasting graphics PSO offloads cleanly on first encounter.
+        assert!(should_async_compile_graphics(true, true, false, false, false, false, true, false, u64::MAX, 5000));
+        // Stays offloaded for up to ASYNC_COMPILE_MAX_SKIP_FRAMES while worker compiles.
+        assert!(should_async_compile_graphics(true, true, false, false, false, false, true, false, 5000, 5040));
+        // Falls back to synchronous wait once the safety frame ceiling elapses.
+        assert!(!should_async_compile_graphics(
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            5000,
+            5000 + ASYNC_COMPILE_MAX_SKIP_FRAMES
+        ));
+        // Never offloads when disabled, zero workers, lasting (compute/bake), cull, quad variant,
+        // explicit LARP_PIPELINE_WAIT_MS, pre-settle world load, or fast on-disk blob.
+        assert!(!should_async_compile_graphics(false, true, false, false, false, false, true, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, false, false, false, false, false, true, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, true, true, false, false, false, true, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, true, false, true, false, false, true, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, true, false, false, true, false, true, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, true, false, false, false, true, true, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, true, false, false, false, false, false, false, u64::MAX, 5000));
+        assert!(!should_async_compile_graphics(true, true, false, false, false, false, true, true, u64::MAX, 5000));
+    }
+
+    #[test]
     fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
         // A title thread making a pipeline itself does not stop at `left`:
         // the counter keeps the compile past the budget, which the clamped
@@ -7113,22 +7289,27 @@ mod leave_out_tests {
         for policy in [DeferComputePolicy::Auto, DeferComputePolicy::Always, DeferComputePolicy::Never] {
             for has_hist in [false, true] {
                 for was_disp in [false, true] {
-                    assert!(!should_defer_compute(policy, has_hist, was_disp, false));
-                    assert!(is_compute_essential(policy, has_hist, was_disp, false));
+                    for on_disk in [false, true] {
+                        assert!(!should_defer_compute(policy, has_hist, was_disp, false, on_disk));
+                        assert!(is_compute_essential(policy, has_hist, was_disp, false, on_disk));
+                    }
                 }
             }
         }
         // Cold run (no dispatched-compute.txt history): Auto keeps all compute essential & resident.
-        assert!(!should_defer_compute(DeferComputePolicy::Auto, false, false, true));
-        assert!(is_compute_essential(DeferComputePolicy::Auto, false, false, true));
-        // Warm run (history exists): Auto keeps dispatched compute resident, defers unvisited.
-        assert!(!should_defer_compute(DeferComputePolicy::Auto, true, true, true));
-        assert!(is_compute_essential(DeferComputePolicy::Auto, true, true, true));
-        assert!(should_defer_compute(DeferComputePolicy::Auto, true, false, true));
-        assert!(!is_compute_essential(DeferComputePolicy::Auto, true, false, true));
+        assert!(!should_defer_compute(DeferComputePolicy::Auto, false, false, true, true));
+        assert!(is_compute_essential(DeferComputePolicy::Auto, false, false, true, true));
+        // Warm run (history exists): Auto keeps dispatched compute resident, defers unvisited ONLY when blob is on disk.
+        assert!(!should_defer_compute(DeferComputePolicy::Auto, true, true, true, true));
+        assert!(is_compute_essential(DeferComputePolicy::Auto, true, true, true, true));
+        assert!(should_defer_compute(DeferComputePolicy::Auto, true, false, true, true));
+        assert!(!is_compute_essential(DeferComputePolicy::Auto, true, false, true, true));
+        // Uncompiled compute PSO (blob not on disk): NEVER deferred in Auto mode.
+        assert!(!should_defer_compute(DeferComputePolicy::Auto, true, false, true, false));
+        assert!(is_compute_essential(DeferComputePolicy::Auto, true, false, true, false));
         // Explicit Always / Never overrides.
-        assert!(should_defer_compute(DeferComputePolicy::Always, false, false, true));
-        assert!(!should_defer_compute(DeferComputePolicy::Never, true, false, true));
+        assert!(should_defer_compute(DeferComputePolicy::Always, false, false, true, false));
+        assert!(!should_defer_compute(DeferComputePolicy::Never, true, false, true, true));
 
         // 4. `dispatched-compute.txt` persistence, dedup, and torn-tail recovery.
         let unique = std::time::SystemTime::now()

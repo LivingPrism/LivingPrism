@@ -98,22 +98,23 @@ fn parse_true_async_compute(value: Option<&str>, default: bool) -> bool {
 /// from `LARP_ONE_QUEUE`, `LARP_ASYNC_COMPUTE`, legacy `LARP_TRUE_ASYNC_COMPUTE`,
 /// and adapter capability flags (`is_nvidia`, `is_discrete_amd`).
 ///
-/// Defaults ON on NVIDIA and on discrete AMD GPUs (non-UMA with `>= 6 GiB`
-/// dedicated VRAM — RDNA 2/3/4 discrete cards, decoupled from `subrender`'s 6–8
-/// recording workers), and OFF on handheld/laptop UMA APUs (e.g. 780M/890M/8060S),
-/// `< 6 GiB` AMD cards, and Intel/unknown adapters unless opted in via
+/// Defaults ON on NVIDIA, and OFF on AMD GPUs (using a second `DIRECT` queue
+/// so Windows AMD drivers preserve native Delta Color Compression (DCC) and
+/// HTILE metadata on RT/depth surfaces — live RX 9070 XT A/B verified +1.1 FPS,
+/// +3.1 FPS 1% lows, and -261 MB VRAM while `ScatterQueue` keeps async compute
+/// uploads active) and Intel/unknown adapters unless opted in via
 /// `LARP_ASYNC_COMPUTE=1`. `LARP_ONE_QUEUE=1` always forces `false`.
 fn resolve_true_async_compute(
     one_queue: bool,
     async_compute_env: Option<&str>,
     legacy_env: Option<&str>,
     is_nvidia: bool,
-    is_discrete_amd: bool,
+    _is_discrete_amd: bool,
 ) -> bool {
     if one_queue {
         return false;
     }
-    let default = is_nvidia || is_discrete_amd;
+    let default = is_nvidia;
     let selected = async_compute_env
         .filter(|v| !v.trim().is_empty())
         .or_else(|| legacy_env.filter(|v| !v.trim().is_empty()));
@@ -591,19 +592,19 @@ mod tests {
 
         // Vendor/hardware defaults:
         // - NVIDIA: ON
-        // - Discrete AMD (non-UMA, >= 6 GiB VRAM): ON
-        // - AMD UMA / handheld APU / < 6 GiB / Intel / unknown: OFF
+        // - AMD (discrete & UMA): OFF (second DIRECT queue preserves AMD DCC & HTILE)
+        // - Intel / unknown: OFF
         assert!(resolve_true_async_compute(false, None, None, true, false));
-        assert!(resolve_true_async_compute(false, None, None, false, true));
+        assert!(!resolve_true_async_compute(false, None, None, false, true));
         assert!(!resolve_true_async_compute(false, None, None, false, false));
 
         // LARP_ASYNC_COMPUTE overrides every adapter and takes precedence over legacy env.
         assert!(!resolve_true_async_compute(false, Some("0"), Some("1"), true, false));
-        assert!(!resolve_true_async_compute(false, Some("0"), Some("1"), false, true));
+        assert!(resolve_true_async_compute(false, Some("1"), Some("0"), false, true));
         assert!(resolve_true_async_compute(false, Some("1"), Some("0"), false, false));
         // Legacy LARP_TRUE_ASYNC_COMPUTE still works when LARP_ASYNC_COMPUTE is unset/blank.
         assert!(resolve_true_async_compute(false, None, Some("1"), false, false));
-        assert!(!resolve_true_async_compute(false, None, Some("0"), false, true));
+        assert!(resolve_true_async_compute(false, None, Some("1"), false, true));
         assert!(!resolve_true_async_compute(false, Some("  "), Some("0"), true, false));
         // LARP_ONE_QUEUE=1 always forces false.
         assert!(!resolve_true_async_compute(true, Some("1"), Some("1"), true, false));

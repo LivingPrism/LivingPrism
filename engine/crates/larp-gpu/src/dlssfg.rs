@@ -85,13 +85,16 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -110,11 +113,13 @@ const MOST_GENERATED: u32 = 5;
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The state our pictures (the kept frame and the generated ones) are in
-/// between the lists that use them: the two they are shown from, a copy
-/// where a picture has the window's size and nothing lies over it, a draw
-/// where not.
-const PICTURE_REST: D3D12_RESOURCE_STATES =
-    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+/// between the lists that use them: copy source, pixel shader resource, and
+/// non-pixel shader resource (matches AMD proxy `hudless` read state).
+const PICTURE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_COPY_SOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
 
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
@@ -243,6 +248,14 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
         Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
         _ => raw,
     })
+}
+
+/// Whether the user's configured FG generator permits wrapping the AMD swap chain
+/// in AMD's FidelityFX proxy (`auto`/`0` or `fsr`/`2`). Returns `false` when the
+/// user explicitly chose `dlss`/`1`, `mvfg`/`3`, or `ditto`/`4` so DittoSR FG and
+/// MVFG stay 100% functional on AMD GPUs.
+pub(crate) fn wants_amd_proxy() -> bool {
+    matches!(ASKED_GENERATOR.load(Relaxed), 0 | 2)
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -864,6 +877,50 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_FSR_FG_UI` ([`crate::fsrfg::ui_composition`]): our texture of the
+/// interface planes for AMD's swap chain, at the window's size; and whether the
+/// last picture shown put its planes there.
+static UI_TEXTURE: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+static UI_DRAWN: AtomicBool = AtomicBool::new(false);
+/// 16-bit float: preserves full premultiplied coverage alpha even on 10:10:10:2 targets.
+const UI_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+/// Its state at rest, and as FidelityFX names it.
+const UI_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
+const UI_STATE_FFX: u32 = crate::ffx::STATE_PIXEL_COMPUTE_READ;
+
+/// [`UI_TEXTURE`] at `size`, made anew when the size changes (old retired cleanly).
+fn ui_texture(size: [u32; 2]) -> Option<ID3D12Resource> {
+    let mut slot = held(&UI_TEXTURE);
+    if let Some(t) = slot.as_ref() {
+        // SAFETY: a live texture.
+        let d = unsafe { t.GetDesc() };
+        if d.Width == u64::from(size[0]) && d.Height == size[1] {
+            return Some(t.clone());
+        }
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: UI_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let made = texture(&desc, UI_STATE)?;
+    let old = slot.replace(made.clone());
+    drop(slot);
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
+    tracing::info!(width = size[0], height = size[1], "FSR frame generation: UI texture made for AMD's swap chain");
+    Some(made)
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -1301,7 +1358,7 @@ struct Feature {
 
 enum Of {
     Ngx(NgxFeature),
-    Fsr(crate::fsrfg::Context),
+    Fsr(Arc<crate::fsrfg::Context>),
     Mvfg(crate::mvfg::Context),
 }
 
@@ -1511,6 +1568,8 @@ struct Presenting {
     /// Monotonic generation bumped on resize/reset/switch/catch-up so the pacer
     /// drops any stale popped picture if state changed while acquiring `present_turn`.
     epoch: u64,
+    /// Fence values of recent generated frames for `LARP_FRAME_DEPTH` pacing.
+    pace_fences: VecDeque<u64>,
 }
 
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
@@ -1734,7 +1793,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.anchor = None;
         let before = p.sent;
-        let sc = p.submit_show(host, shown, None);
+        let sc = p.submit_show(host, shown, false, None);
         if p.sent > before {
             p.mid.push_observe(p.sent, matches!(shown, Shown::Generated(_)), true);
         }
@@ -1789,6 +1848,7 @@ impl Presenting {
             anchor: None,
             mid: Midframe::new(),
             epoch: 0,
+            pace_fences: VecDeque::new(),
         })
     }
 
@@ -1901,10 +1961,13 @@ impl Presenting {
     /// to present outside [`PRESENTING`] via [`finish_present`]. Caller MUST hold
     /// `host.lock_present_turn()` across `submit_show` + `finish_present` so no
     /// concurrent `Present` or `ResizeBuffers` can race back-buffer selection.
+    /// With `ui` ([`crate::fsrfg::ui_composition`], AMD's swap chain): the planes
+    /// over the picture go into [`UI_TEXTURE`], not the back buffer.
     fn submit_show(
         &mut self,
         host: &Host,
         shown: Shown,
+        ui: bool,
         mut reflex: Option<&mut Presentation<'_>>,
     ) -> Option<IDXGISwapChain3> {
         let pictures = self.pictures.clone()?;
@@ -1924,6 +1987,9 @@ impl Presenting {
             && !crate::planes::exposure_active()
             && !crate::planes::ui_theme_active_on_base(!pictures.over.is_empty())
             && crate::planes::aspect_viewport(size).is_none();
+        // `ui`: render overlay planes into our premultiplied UI texture for AMD's swap chain.
+        let ui_tex = if ui && !pictures.over.is_empty() { ui_texture(size) } else { None };
+        UI_DRAWN.store(ui_tex.is_some(), Relaxed);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let mut loading_retire = crate::loading_screen::RetiredResources::default();
@@ -1945,15 +2011,26 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !whole || (!pictures.over.is_empty() && ui_tex.is_none()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     let has_over = !pictures.over.is_empty();
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false, has_over);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true, has_over);
+                    if ui_tex.is_none() {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true, has_over);
+                        }
                     }
+                }
+                if let Some(ui_tex) = &ui_tex {
+                    list.ResourceBarrier(&[transition(ui_tex, UI_STATE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    let rtv = host.rtv(0, Some(ui_tex), None);
+                    list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                    for (plane, viewed) in &pictures.over {
+                        crate::planes::record(host, list, ui_tex, size, UI_FORMAT, plane, *viewed, true, true);
+                    }
+                    list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_STATE)]);
                 }
                 if crate::loading_screen::any_active() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1967,6 +2044,9 @@ impl Presenting {
             }
             display
         });
+        if let Some(ui_tex) = ui_tex {
+            self.retire(Box::new(ui_tex));
+        }
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -1996,7 +2076,7 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     let before = self.sent;
-                    to_present = self.submit_show(host, Shown::Kept, None);
+                    to_present = self.submit_show(host, Shown::Kept, false, None);
                     if midframe_on() && self.sent > before {
                         self.mid.push_observe(self.sent, false, false);
                     }
@@ -2061,7 +2141,7 @@ impl Presenting {
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
-fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
+fn make_feature(list: &ID3D12GraphicsCommandList, made: Made, proxy_v4: Option<bool>) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the feature takes of the card is in no pool of the account:
@@ -2080,8 +2160,9 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             DXGI_FORMAT(picture.2),
             render,
             made.flags,
+            proxy_v4,
         ) {
-            Ok(context) => Some(Of::Fsr(context)),
+            Ok(context) => Some(Of::Fsr(Arc::new(context))),
             Err(why) => {
                 tracing::error!(
                     picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -2215,6 +2296,24 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// RGB10 carries PQ only when the swap chain is presenting HDR10.
+fn ngx_color_buffers_hdr(format: DXGI_FORMAT, hdr_active: bool) -> bool {
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT || (format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active)
+}
+
+#[cfg(test)]
+#[test]
+fn ngx_color_buffers_hdr_distinguishes_hdr10_from_sdr_rgb10() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    assert!(ngx_color_buffers_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, true));
+    assert!(!ngx_color_buffers_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+    assert!(ngx_color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
+    assert!(ngx_color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
+    assert!(!ngx_color_buffers_hdr(DXGI_FORMAT_R8G8B8A8_UNORM, true));
+    assert!(!ngx_color_buffers_hdr(DXGI_FORMAT_R8G8B8A8_UNORM, false));
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; returns `None`
 /// when NGX is shutting down, otherwise NGX's result code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> Option<u32> {
@@ -2270,7 +2369,13 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> Opt
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(
+        c"DLSSG.ColorBuffersHDR",
+        u32::from(ngx_color_buffers_hdr(
+            DXGI_FORMAT(e.pictures.made_for.2),
+            crate::hdr::hdr_active(),
+        )),
+    );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -2520,6 +2625,36 @@ fn forget_inputs() {
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
+/// Thread-local auto-reset Win32 event for `LARP_FRAME_DEPTH` FG fence pacing.
+struct FgPaceEvent(windows::Win32::Foundation::HANDLE);
+
+impl Drop for FgPaceEvent {
+    fn drop(&mut self) {
+        // SAFETY: event came from `CreateEventW` and is uniquely owned by this thread-local.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn fg_pace_wait(fence: &ID3D12Fence, target: u64) {
+    thread_local! {
+        static EVENT: std::cell::OnceCell<Option<FgPaceEvent>> = const { std::cell::OnceCell::new() };
+    }
+    EVENT.with(|cell| {
+        let ev = cell
+            .get_or_init(|| {
+                // SAFETY: unnamed auto-reset event closed on thread exit via `FgPaceEvent::drop`.
+                unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }
+                    .ok()
+                    .map(FgPaceEvent)
+            })
+            .as_ref()
+            .map(|e| e.0);
+        crate::host::wait_fence_timeout(fence, ev, target, 250);
+    });
+}
+
 /// Finishes a frame-generation swap-chain `Present` outside [`PRESENTING`] and
 /// outside `Host::graphics_turn` (serialized only by `present_turn`) so a
 /// VSync/G-SYNC/DWM wait can never stall `GRAPHICS` command-list submissions.
@@ -2564,6 +2699,7 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            p.pace_fences.clear();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -2590,12 +2726,61 @@ fn switch(
     (wanted, None)
 }
 
+/// Map a source scene rectangle into the viewport of the composed FSR
+/// swap-chain buffer.
+fn proxy_generation_rect(
+    source: [u32; 2],
+    window: [u32; 2],
+    scene: Option<[i32; 4]>,
+    viewport: Option<[f32; 4]>,
+) -> Option<[i32; 4]> {
+    if source.contains(&0) || window.contains(&0) {
+        return None;
+    }
+    let scene = scene.unwrap_or([0, 0, source[0] as i32, source[1] as i32]);
+    let viewport = viewport.unwrap_or([0.0, 0.0, window[0] as f32, window[1] as f32]);
+    let edges = |axis: usize| {
+        let extent = source[axis] as f32;
+        let scale = viewport[axis + 2] / extent;
+        let map = |edge: i32| {
+            (viewport[axis] + (edge as f32).clamp(0.0, extent) * scale)
+                .clamp(0.0, window[axis] as f32)
+        };
+        let start = map(scene[axis]).ceil() as i32;
+        let end = map(scene[axis].saturating_add(scene[axis + 2])).floor() as i32;
+        (start, end - start)
+    };
+    let (x, width) = edges(0);
+    let (y, height) = edges(1);
+    (width > 0 && height > 0).then_some([x, y, width, height])
+}
+
+#[cfg(test)]
+#[test]
+fn fsr_proxy_rect_tracks_the_composed_viewport() {
+    assert_eq!(
+        proxy_generation_rect([1920, 1080], [2560, 1440], None, None),
+        Some([0, 0, 2560, 1440]),
+    );
+    assert_eq!(
+        proxy_generation_rect(
+            [1920, 1080],
+            [2560, 1600],
+            Some([0, 90, 1920, 900]),
+            Some([0.0, 80.0, 2560.0, 1440.0]),
+        ),
+        Some([0, 200, 2560, 1200]),
+    );
+    assert_eq!(proxy_generation_rect([0, 1080], [1920, 1080], None, None), None);
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
 /// nothing of ours waits to be shown.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
@@ -2606,6 +2791,7 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
     reflex: &mut Presentation<'_>,
+    mut proxy: Option<&mut crate::fsrfg::Proxy>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -2613,17 +2799,70 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
-    let target = wanted();
+    let mut target = wanted();
+    if proxy.is_some() && target.0 != Generator::Fsr {
+        target.1 = 0;
+    }
+    let amd_presenter = proxy.is_some() && target.0 == Generator::Fsr;
+    // A UI texture registered for the last frame is not laid over one presented
+    // otherwise (with its interface in the picture or after generator switch):
+    // always clear unconditionally whenever `proxy.ui_registered` is true.
+    if let Some(proxy) = proxy.as_deref_mut()
+        && proxy.ui_registered
+    {
+        if let Err(why) = proxy.register_ui(None) {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(%why, "FSR frame generation: the UI texture not cleared (said once)");
+            }
+        }
+    }
     if crate::dlss::is_shutting_down() || (target.1 == 0 && generated_each() == 0) {
         // Off (or shutting down), and nothing of ours is left.
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         return false;
+    }
+    // GPU frame-fence pipelining (`LARP_FRAME_DEPTH`, default 1) for manual FG:
+    // skipped when AMD's swap chain owns frame pacing (`amd_presenter`).
+    let depth = crate::host::frame_depth();
+    if depth > 0 && !plain && !amd_presenter {
+        let wait_target = {
+            let mut presenting = held(&PRESENTING);
+            presenting.as_mut().and_then(|p| {
+                if p.pace_fences.len() >= depth {
+                    let mut target = 0u64;
+                    while p.pace_fences.len() >= depth {
+                        if let Some(v) = p.pace_fences.pop_front() {
+                            target = v;
+                        }
+                    }
+                    (target != 0).then(|| (p.fence.clone(), target))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((fence, target_val)) = wait_target {
+            let _zone = larp_tracy::zone!("frame generation: wait GPU frame fence");
+            fg_pace_wait(&fence, target_val);
+        }
     }
     let present_turn = host.lock_present_turn();
     let mut presenting = held(&PRESENTING);
     if crate::dlss::is_shutting_down() {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
+    if target.1 == 0
+        && let Some(proxy) = proxy.as_deref_mut()
+    {
+        proxy.disable(swap_chain);
+    }
     let (each, stopped) = switch(&mut presenting, host, swap_chain, (window, format), target);
     if let Some((mut old, sc)) = stopped {
         drop(presenting);
@@ -2653,6 +2892,9 @@ pub(crate) fn present(
         finish_present(host, &sc, &present_turn, None);
         presenting = held(&PRESENTING);
         if crate::dlss::is_shutting_down() {
+            if let Some(proxy) = proxy.as_deref_mut() {
+                proxy.disable(swap_chain);
+            }
             return false;
         }
     }
@@ -2669,16 +2911,37 @@ pub(crate) fn present(
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
-    let aside = |p: &mut Presenting, counter: &AtomicU64| {
+    let aside = |p: &mut Presenting, counter: &AtomicU64, proxy: Option<&mut crate::fsrfg::Proxy>| {
+        // Retire any prior proxy configuration before AMD's swap chain sees an
+        // unprepared back buffer.
+        if let Some(proxy) = proxy {
+            proxy.disable(swap_chain);
+        }
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
         false
     };
     if plain {
-        return aside(p, &STEPPED_ASIDE);
+        return aside(p, &STEPPED_ASIDE, proxy.as_deref_mut());
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let viewport = amd_presenter.then(|| crate::planes::aspect_viewport(window)).flatten();
+    let compose = amd_presenter
+        && (size != window
+            || viewport.is_some()
+            || crate::planes::exposure_active()
+            || crate::planes::ui_theme_active_on_base(!over.is_empty()));
+    let output_size = if amd_presenter { window } else { size };
+    let generation_rect = if compose {
+        let viewport = viewport.map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
+        let Some(rect) = proxy_generation_rect(size, window, None, viewport) else {
+            return aside(p, &STEPPED_ASIDE, proxy.as_deref_mut());
+        };
+        Some(rect)
+    } else {
+        None
+    };
+    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS, proxy.as_deref_mut()) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2691,7 +2954,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
-        return aside(p, &NO_CAMERA);
+        return aside(p, &NO_CAMERA, proxy.as_deref_mut());
     };
     {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2710,7 +2973,7 @@ pub(crate) fn present(
         }
     }
     let failed = &FAILED[generator.index()];
-    let picture = (size[0], size[1], format.0);
+    let picture = (output_size[0], output_size[1], format.0);
     let wanted = Made {
         generator,
         picture,
@@ -2723,32 +2986,52 @@ pub(crate) fn present(
         },
     };
     if p.refused == Some(wanted) {
-        return aside(p, failed);
+        return aside(p, failed, proxy.as_deref_mut());
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let outputs = if amd_presenter { 0 } else { each as usize };
+    let Some(pictures) = p.pictures_for(size, format, outputs, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
             || None,
         );
-        return aside(p, failed);
+        return aside(p, failed, proxy.as_deref_mut());
     };
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
-    if feature.is_none() && p.feature.is_some() {
-        // Render size, format, flags, or generator changed: drain all GPU work
-        // referencing the old FG context and destroy it completely BEFORE
-        // `make_feature` creates the new context (prevents AMD FSR FG 4.0.2
-        // `0x887A0006` TDR and overlapping internal FG allocations).
-        if p.wait() {
-            p.retiring.clear();
-            drop(p.feature.take());
-        } else {
+    // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
+    // steps below the created ceiling reuse the existing context cleanly.
+    let feature_fits = |f: &Feature| match wanted.generator {
+        Generator::Dlss => f.made_for == wanted,
+        Generator::Fsr | Generator::Ditto | Generator::Mvfg => {
+            f.made_for.generator == wanted.generator
+                && f.made_for.picture == wanted.picture
+                && f.made_for.flags == wanted.flags
+                && wanted.render[0] <= f.made_for.render[0]
+                && wanted.render[1] <= f.made_for.render[1]
+        }
+    };
+    let mut feature = p.feature.clone().filter(|f| feature_fits(f));
+    if feature.is_none() {
+        // Detach any prior AMD swap-chain callback BEFORE destroying or replacing
+        // the FG context (also covers post-`before_frame_reset` recreation).
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
+        if p.feature.is_some() {
+            // Render size, format, flags, or generator changed: drain all GPU work
+            // referencing the old FG context and destroy it completely BEFORE
+            // `make_feature` creates the new context (prevents AMD FSR FG 4.0.2
+            // `0x887A0006` TDR and overlapping internal FG allocations).
+            if p.wait() {
+                p.retiring.clear();
+                drop(p.feature.take());
+            } else {
+                p.anew = true;
+                p.earlier = None;
+                return aside(p, failed, proxy.as_deref_mut());
+            }
             p.anew = true;
             p.earlier = None;
-            return aside(p, failed);
         }
-        p.anew = true;
-        p.earlier = None;
     }
     let reset = frame_reset_needed(p.anew, inputs.reset, p.earlier.is_some(), feature.is_some());
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
@@ -2756,7 +3039,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut shutting_down = false;
-    let swap_chain = p.swap_chain.as_raw();
+    let swap_chain_raw = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
@@ -2766,9 +3049,14 @@ pub(crate) fn present(
     for plane in over {
         touch_keys.push(std::ptr::from_ref(plane.0) as usize);
     }
+    let proxy_v4 = if amd_presenter {
+        proxy.as_deref().map(|p| p.is_v4)
+    } else {
+        None
+    };
     let ran = p.run_touching(host, CARD_KEPT, &touch_keys, |list, zones| {
         if feature.is_none() {
-            made = Some(make_feature(list, wanted).map(Arc::new));
+            made = Some(make_feature(list, wanted, proxy_v4).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -2802,7 +3090,9 @@ pub(crate) fn present(
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
-                list.ResourceBarrier(&to_write);
+                if !to_write.is_empty() {
+                    list.ResourceBarrier(&to_write);
+                }
                 // `hudless` already rests in `NON_PIXEL_SHADER_RESOURCE` (`hudless::REST_STATE`).
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
@@ -2844,13 +3134,28 @@ pub(crate) fn present(
                             }
                         });
                         let [right, up, forward, position] = view.axes();
+                        let fsr_hudless = if compose {
+                            // The proxy reads the composed back buffer. An unscaled
+                            // HUD-less surface would not match it.
+                            None
+                        } else {
+                            hudless
+                                .as_deref()
+                                .map(|texture| (texture, crate::ffx::STATE_COMPUTE_READ))
+                                .or_else(|| {
+                                    (amd_presenter && !over.is_empty()).then_some((
+                                        &pictures.kept,
+                                        crate::ffx::STATE_PIXEL_COMPUTE_READ | crate::ffx::STATE_COPY_SOURCE,
+                                    ))
+                                })
+                        };
                         let frame = crate::fsrfg::Frame {
-                            swap_chain,
+                            swap_chain: swap_chain_raw,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
-                            size,
+                            output: pictures.generated.first(),
+                            size: output_size,
                             format,
                             render: inputs.render,
                             jitter: inputs.jitter,
@@ -2858,14 +3163,15 @@ pub(crate) fn present(
                             planes: inputs.planes,
                             fov: inputs.fov,
                             frame_ms,
+                            generation_rect,
                             reset,
                             position,
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_deref(),
+                            hudless: fsr_hudless,
                         };
-                        failure = context.generate(list, &frame).err();
+                        failure = context.generate(list, &frame, proxy.as_deref_mut()).err();
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
@@ -2898,7 +3204,9 @@ pub(crate) fn present(
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
-                list.ResourceBarrier(&to_show);
+                if !to_show.is_empty() {
+                    list.ResourceBarrier(&to_show);
+                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
@@ -2932,14 +3240,17 @@ pub(crate) fn present(
             format_args!("a list of ours did not run"),
             || None,
         );
-        return aside(p, failed);
+        return aside(p, failed, proxy.as_deref_mut());
     }
     if shutting_down || crate::dlss::is_shutting_down() {
         // NGX began shutting down mid-present; show the title's picture without
         // recording a spurious error or scheduling more generated frames.
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         p.anew = true;
         p.earlier = None;
-        let sc = p.submit_show(host, Shown::Kept, Some(&mut *reflex));
+        let sc = p.submit_show(host, Shown::Kept, false, Some(&mut *reflex));
         drop(presenting);
         if let Some(sc) = sc {
             finish_present(host, &sc, &present_turn, Some(reflex));
@@ -2971,10 +3282,13 @@ pub(crate) fn present(
                 );
             }
         }
+        if amd_presenter {
+            return aside(p, &STEPPED_ASIDE, proxy.as_deref_mut());
+        }
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        let sc = p.submit_show(host, Shown::Kept, Some(&mut *reflex));
+        let sc = p.submit_show(host, Shown::Kept, false, Some(&mut *reflex));
         drop(presenting);
         if let Some(sc) = sc {
             finish_present(host, &sc, &present_turn, Some(reflex));
@@ -2985,12 +3299,66 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    if let Some(proxy) = proxy {
+        // AMD's Present generates and paces its own real + generated pair.
+        crate::host::frames_generated();
+        let with_ui = crate::fsrfg::ui_composition() && !crate::hdr::hdr_active();
+        let sc = p.submit_show(host, Shown::Kept, with_ui, Some(&mut *reflex));
+        let (fence, sent) = (p.fence.clone(), p.sent + 1);
+        drop(presenting);
+        if let Some(sc) = sc {
+            #[cfg(windows)]
+            {
+                if !proxy.markers_bound {
+                    proxy.markers_bound = crate::antilag::bind_fsr_presenter(&sc);
+                }
+                if proxy.markers_bound {
+                    crate::antilag::end_of_frame();
+                }
+            }
+            let ui_kept = if UI_DRAWN.load(Relaxed) {
+                let ui = held(&UI_TEXTURE).clone();
+                if let Some(ui_tex) = &ui
+                    && let Err(why) = proxy.register_ui(Some((ui_tex, UI_STATE_FFX)))
+                {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(%why, "FSR frame generation: the interface not given as a UI texture (said once)");
+                    }
+                }
+                ui
+            } else {
+                None
+            };
+            finish_present(host, &sc, &present_turn, Some(reflex));
+            // The prepare list's fence precedes AMD's interpolation callback.
+            // Keep the frame's resources alive through AMD's interpolation too.
+            match host.with_graphics_turn(|| proxy.signal_after_present(&fence, sent)) {
+                Ok(()) => {
+                    if let Some(p) = held(&PRESENTING).as_mut() {
+                        p.sent = p.sent.max(sent);
+                        p.retire(Box::new((pictures, inputs.copies, hudless, ui_kept)));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "FSR frame generation: could not fence AMD interpolation");
+                    proxy.disable(&sc);
+                }
+            }
+            return true;
+        }
+        proxy.disable(swap_chain);
+        return false;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
-    let first_sc = p.submit_show(host, Shown::Generated(0), Some(&mut *reflex));
+    let first_sc = p.submit_show(host, Shown::Generated(0), false, Some(&mut *reflex));
+    if depth > 0 && p.sent > before {
+        p.pace_fences.push_back(p.sent);
+    }
     if midframe_on() {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
@@ -3016,6 +3384,36 @@ pub(crate) fn present(
     true
 }
 
+/// Count interpolation accepted by AMD's swap-chain dispatch callback.
+pub(crate) fn amd_generated() {
+    GENERATED[Generator::Fsr.index()].fetch_add(1, Relaxed);
+    AMD_GENERATED_AT_MS.store(crate::host::now_ms(), Relaxed);
+}
+
+/// When AMD's swap chain last generated a frame ([`amd_generated`]).
+static AMD_GENERATED_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether AMD's swap chain is presenting the generated frames itself, as it
+/// did in the last half second. Our presents then count only the title's.
+pub(crate) fn amd_presents_generated() -> bool {
+    let at = AMD_GENERATED_AT_MS.load(Relaxed);
+    at != 0 && crate::host::now_ms().saturating_sub(at) < 500
+}
+
+/// Releases the old swap-chain reference before a replacement is made.
+pub(crate) fn release_swap_chain() {
+    before_resize();
+    let mut presenting = held(&PRESENTING);
+    *presenting = None;
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    forget_inputs();
+    UI_DRAWN.store(false, Relaxed);
+    if let Some(old_ui) = held(&UI_TEXTURE).take() {
+        crate::host::retire(old_ui);
+    }
+}
+
 /// Whether frame generation must pass `reset = true` on this frame (including
 /// whenever a fresh FG context is about to be created for changed render size,
 /// format, flags, or generator).
@@ -3036,6 +3434,7 @@ pub(crate) fn before_resize() {
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
+    p.pace_fences.clear();
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -3055,6 +3454,7 @@ pub(crate) fn before_frame_reset() {
             p.mid.observe.clear();
             DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
             p.waiting.clear();
+            p.pace_fences.clear();
             p.anchor = None;
             p.anew = true;
             p.earlier = None;
@@ -3073,6 +3473,10 @@ pub(crate) fn before_frame_reset() {
     if let Some(pictures) = retired_pictures {
         crate::host::retire(pictures);
     }
+    UI_DRAWN.store(false, Relaxed);
+    if let Some(old_ui) = held(&UI_TEXTURE).take() {
+        crate::host::retire(old_ui);
+    }
     forget_inputs();
     crate::hudless::reset();
 }
@@ -3084,10 +3488,15 @@ pub(crate) fn before_frame_reset() {
 pub(crate) fn shutdown_drain() -> bool {
     ASKED.store(0, Release);
     MIDFRAME_TARGET.store(0, Release);
+    UI_DRAWN.store(false, Relaxed);
+    if let Some(old_ui) = held(&UI_TEXTURE).take() {
+        crate::host::retire(old_ui);
+    }
     let mut presenting = held(&PRESENTING);
     let drained = if let Some(mut p) = presenting.take() {
         p.waiting.clear();
         p.anchor = None;
+        p.pace_fences.clear();
         let fence_idle = p.wait();
         let host_idle = fence_idle && crate::host::wait_graphics_idle_for_shutdown(Duration::from_millis(500));
         if host_idle {
@@ -3216,12 +3625,24 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    let wait = if observing {
-                        (at - now).min(Duration::from_micros(500))
+                    let rem = at - now;
+                    const SPIN_HANDOFF: Duration = Duration::from_millis(2);
+                    if rem <= SPIN_HANDOFF {
+                        // Drop `PRESENTING` for the final <=2 ms high-res timer + spin tail
+                        // so `Kept`/`Generated` presents land with sub-20 us precision instead
+                        // of Windows `Condvar::wait_timeout`'s 1-2 ms timer jitter.
+                        drop(presenting);
+                        crate::frame::sleep_then_spin(rem);
+                        held(&PRESENTING)
                     } else {
-                        at - now
-                    };
-                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                        let coarse = rem - SPIN_HANDOFF;
+                        let wait = if observing {
+                            coarse.min(Duration::from_micros(500))
+                        } else {
+                            coarse
+                        };
+                        WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                    }
                 } else {
                     let popped = if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -3243,7 +3664,7 @@ fn pacer() {
                             if p.epoch == epoch {
                                 let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                                 let before = p.sent;
-                                let sc = p.submit_show(host, shown, None);
+                                let sc = p.submit_show(host, shown, false, None);
                                 if midframe_on() {
                                     // Shown by its timer: arm the next waiting picture's share (if any).
                                     let next = if p.waiting.is_empty() { None } else { p.mid.targets.pop_front() };

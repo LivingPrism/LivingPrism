@@ -154,6 +154,7 @@ fn said(counter: &str, what: std::fmt::Arguments) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn reason_name(r: usize) -> &'static str {
     match r {
         CUT_TWICE => "a list named twice",
@@ -314,35 +315,75 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
 struct Plan {
     bounds: Vec<usize>,
     hosts: Vec<usize>,
+    #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
+}
+
+#[derive(Default)]
+struct PlanScratch {
+    seen: super::FastSet<This>,
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+impl PlanScratch {
+    fn clear(&mut self) {
+        use super::Reuse;
+        self.seen.reuse();
+        self.written.reuse();
+        self.by_copy.reuse();
+    }
 }
 
 /// Plans the cuts of `lists` (the call's lists that run at once).
 fn plan(lists: &[This]) -> Plan {
+    thread_local! {
+        static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+    }
+    let mut scratch = SCRATCH.take();
+    let plan = plan_in(lists, &mut scratch);
+    scratch.clear();
+    SCRATCH.set(scratch);
+    plan
+}
+
+fn plan_in(lists: &[This], scratch: &mut PlanScratch) -> Plan {
     let n = lists.len();
-    let mut seen = super::FastSet::<This>::default();
+    let PlanScratch { seen, written, by_copy } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+        return Plan {
+            bounds: vec![0, n],
+            hosts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            summaries: Vec::new(),
+        };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
-    let sums: Vec<Summary> = {
+    {
         let line = super::line();
-        lists
-            .iter()
-            .zip(&hosts)
-            .map(|(&list, hosts)| {
-                let mut summary = summary(hosts, Some((&line.written, &line.by_copy)));
-                // Keep setup syncs in the first group because they order the whole
-                // submission behind earlier work on the other queue.
-                summary.run |= crate::list::has_setup_sync(list);
-                summary
-            })
-            .collect()
-    };
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
+    }
+    let sums: Vec<Summary> = lists
+        .iter()
+        .zip(&hosts)
+        .map(|(&list, hosts)| {
+            let mut summary = summary(hosts, Some((written, by_copy)));
+            // Keep setup syncs in the first group because they order the whole
+            // submission behind earlier work on the other queue.
+            summary.run |= crate::list::has_setup_sync(list);
+            summary
+        })
+        .collect();
     let bounds = cut_bounds_with(&sums, parts(), min_weight());
-    Plan { bounds, hosts: counts, summaries: sums }
+    Plan {
+        bounds,
+        hosts: counts,
+        #[cfg(feature = "diagnostics")]
+        summaries: sums,
+    }
 }
 
 #[cfg(test)]
@@ -400,7 +441,9 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, min_weight: u64) -> Vec<usiz
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
+    #[cfg(feature = "diagnostics")]
     bounds: Vec<usize>,
+    #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
     run_ends: Vec<usize>,
@@ -514,7 +557,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
+                    #[cfg(feature = "diagnostics")]
                     bounds: plan.bounds,
+                    #[cfg(feature = "diagnostics")]
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
@@ -527,13 +572,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         } else {
             add(UNMATCHED, 1);
         }
-        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        let (submitted, most) = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+        drop(submitted);
+        super::finish_late_most(most);
         return true;
     }
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
+            #[cfg(feature = "diagnostics")]
             bounds: plan.bounds.clone(),
+            #[cfg(feature = "diagnostics")]
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,
@@ -543,6 +592,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             prepared: Vec::new(),
         })
     });
+    let mut most = false;
     for g in 0..groups {
         CALL.with(|c| {
             if let Some(call) = c.borrow_mut().as_mut() {
@@ -550,9 +600,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             }
         });
         let (taken, order) = crate::list::detach(&lists[plan.bounds[g]..plan.bounds[g + 1]]);
-        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+        let (next, group_most) = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+        submitted = next;
+        most |= group_most;
     }
     drop(submitted);
+    super::finish_late_most(most);
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
     add(GROUPS, sends.len() as u64);
     if sends.len() > 1 {
@@ -613,7 +666,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     if mode() == OFF {
         return;
     }
-    let super::Sent { queue, fence, back, backs, closed, .. } = sent;
+    let super::Sent { queue, fence, .. } = sent;
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
@@ -658,32 +711,42 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
-        let end = call.bounds[g + 1];
-        let rest = &call.summaries[end..];
-        if rest.is_empty() {
-            return;
-        }
-        // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
-        if let Some(why) = rest_reason(&p, rest) {
-            add(DEP_UNSENT, 1);
-            said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
-        }
-        add(PLAN_US, now.elapsed().as_micros() as u64);
+        #[cfg(feature = "diagnostics")]
+        check_sent(call, sent, now);
     });
+}
+
+/// Check the cut against actual writes, including card copies added during preparation.
+#[cfg(feature = "diagnostics")]
+fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
+    let g = call.group;
+    let end = call.bounds[g + 1];
+    let rest = &call.summaries[end..];
+    if rest.is_empty() {
+        return;
+    }
+    let mut p = Prefix::default();
+    p.take(&call.summaries[call.bounds[g]..end]);
+    let more: Vec<(usize, usize, usize)> = sent
+        .back
+        .iter()
+        .flat_map(|(s, r)| {
+            let o = std::sync::Arc::as_ptr(s) as usize;
+            r.iter().map(move |&(a, b)| (o, a, b))
+        })
+        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(super::closed_in_line(&sent.closed))
+        .collect();
+    super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
+    super::join_copy_ranges(&mut p.by_copy, more);
+    if let Some(why) = rest_reason(&p, rest) {
+        add(DEP_UNSENT, 1);
+        said(
+            "sent_with_unsent_dependency",
+            format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)),
+        );
+    }
+    add(PLAN_US, now.elapsed().as_micros() as u64);
 }
 
 /// The interval's line every 5 s; called at each call with the switch on.
@@ -766,6 +829,20 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+    }
+
+    #[test]
+    fn planner_reuses_storage_without_carrying_lists_or_flight_ranges() {
+        let mut scratch = PlanScratch::default();
+        let list: This = std::ptr::dangling();
+        assert_eq!(plan_in(&[list, list], &mut scratch).bounds, [0, 2]);
+        scratch.written.push((10, 20));
+        scratch.by_copy.push((1, 10, 20));
+        let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());
+        scratch.clear();
+        assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
+        assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
+        assert!(scratch.seen.insert(list));
     }
 
     #[test]

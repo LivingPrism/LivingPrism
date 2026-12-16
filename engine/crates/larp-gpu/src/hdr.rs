@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
+    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::core::Interface;
 
@@ -242,13 +243,48 @@ pub fn paper_white() -> f32 {
     asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)).unwrap_or_else(env)
 }
 
+/// Which of the displays to go by: the first in HDR, else the first.
+fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
+    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+}
+
+/// The display to go by: the first output (of any card) in HDR, else the
+/// first. Only card 0's first output was asked previously, so a second monitor
+/// in HDR, or a monitor on an integrated GPU, left HDR off.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    let mut all = Vec::new();
+    // SAFETY: DXGI calls on interfaces we own.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                all.extend(output.cast::<IDXGIOutput6>().ok().and_then(|o6| o6.GetDesc1().ok()));
+            }
+        }
+    }
+    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    Some(all[picked])
+}
+
+/// HDR10 static metadata for the swap chain: BT.2020 primaries, D65, and the
+/// display's own peak as the content's, so a TV given it does not tone map
+/// the picture again (DWM ignores it in a composed window).
+fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    // Chromaticities in units of 0.00002.
+    let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
+    let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: xy(0.708, 0.292),
+        GreenPrimary: xy(0.170, 0.797),
+        BluePrimary: xy(0.131, 0.046),
+        WhitePoint: xy(0.3127, 0.3290),
+        MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
+        // In units of 0.0001 nits.
+        MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
+        MaxContentLightLevel: nits(max),
+        MaxFrameAverageLightLevel: nits(max_full),
     }
 }
 
@@ -317,7 +353,24 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+                let m = metadata(info);
+                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
+                let set = unsafe {
+                    let bytes = std::slice::from_raw_parts(
+                        std::ptr::from_ref(&m).cast::<u8>(),
+                        std::mem::size_of_val(&m),
+                    );
+                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+                };
+                if let Err(e) = set {
+                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
+                }
+            }
+            tracing::info!(
+                paper_white = paper_white(),
+                "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
+            );
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }

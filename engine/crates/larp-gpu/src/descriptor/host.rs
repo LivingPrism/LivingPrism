@@ -544,12 +544,23 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// view, since the last frame-rate line.
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Bytes per element of a buffer view, as the console's descriptor holds
-/// them for indexed reads (structured: the stride; raw: 1, the index is the
-/// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_stride(view: &View) -> Option<u32> {
+/// Matches `larp_shader::emit::lower::guard_heap_slots_enabled()` without
+/// modifying `larp-shader` (preserving the shader cache key). Default OFF:
+/// when off, no shader inspects `SLOT_STRIDE_CBV`, so ~14,000 CBVs/frame stay
+/// on the lock-free fast path instead of churning `t255`, `buffers`/`changed`,
+/// `heap_buffers`, `CreateConstantBufferView`, and `RETIRED`.
+fn guard_heap_slots_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_GUARD_HEAP_SLOTS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn view_stride_with(view: &View, guard_cbv: bool) -> Option<u32> {
     if matches!(view, View::Constant(..)) {
-        return Some(larp_shader::emit::SLOT_STRIDE_CBV);
+        return guard_cbv.then_some(larp_shader::emit::SLOT_STRIDE_CBV);
     }
     let (stride, raw, format) = view_elements(view)?;
     Some(if stride > 0 {
@@ -559,6 +570,13 @@ fn view_stride(view: &View) -> Option<u32> {
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     })
+}
+
+/// Bytes per element of a buffer view, as the console's descriptor holds
+/// them for indexed reads (structured: the stride; raw: 1, the index is the
+/// byte; typed: the format's); `None` if `view` is not a buffer view.
+fn view_stride(view: &View) -> Option<u32> {
+    view_stride_with(view, guard_heap_slots_enabled())
 }
 
 /// What else the table of strides says of a typed buffer view of an integer
@@ -1719,7 +1737,7 @@ impl HostHeap {
                 let was_buffer = self.is_buffer_slot(index as u32);
                 publish_slot_transition(
                     false,
-                    || self.note_buffer(index as u32, None),
+                    || self.note_buffer(index as u32, None, true),
                     wc_store_fence,
                     || self.make_null_was(index as u32, 0, was_buffer),
                 );
@@ -1856,7 +1874,7 @@ impl HostHeap {
         }
         publish_slot_transition(
             false,
-            || self.note_buffer(index, None),
+            || self.note_buffer(index, None, true),
             wc_store_fence,
             || self.make_null_was(index, key, was_buffer),
         );
@@ -2056,7 +2074,7 @@ impl HostHeap {
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all. Returns `true` if a new dword was written
     /// to the write-combined `t255` (`strides`) table.
-    fn note_buffer(&self, index: u32, view: Option<&View>) -> bool {
+    fn note_buffer(&self, index: u32, view: Option<&View>, record_change: bool) -> bool {
         if self.sampler {
             return false;
         }
@@ -2107,13 +2125,23 @@ impl HostHeap {
         {
             return wrote_wc;
         }
+        // When `By::Draw` (`record_change == false`) materializes an already-tracked
+        // buffer slot, skip locking `self.buffers` and `self.changed` so we never
+        // ping-pong the slot right back into `self.changed` for Frame N+1.
+        if opt
+            && !record_change
+            && stride.is_some()
+            && is_buffer_slot_set(&self.is_buffer, index)
+        {
+            return wrote_wc;
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
-            buffers.insert(index);
+            let inserted = buffers.insert(index);
             if let Some(w) = self.is_buffer.get(word) {
                 w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
-            true
+            record_change || inserted
         } else {
             let removed = buffers.remove(&index);
             if let Some(w) = self.is_buffer.get(word) {
@@ -2436,7 +2464,7 @@ impl HostHeap {
     ) -> (Option<View>, Option<Option<WatchedBufferCopy>>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.make_from_watched(index, handle, By::Draw, true)
+        self.make_from_watched(index, handle, By::Draw, true, true)
     }
 
     /// Like [`Self::mirror`] for `for_draw = true`, also returning the
@@ -2446,7 +2474,7 @@ impl HostHeap {
         index: u32,
         handle: u64,
     ) -> (Option<View>, Option<Option<WatchedBufferCopy>>) {
-        self.make_from_watched(index, handle, By::Draw, false)
+        self.make_from_watched(index, handle, By::Draw, false, true)
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2479,7 +2507,7 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
-        self.make_from_watched(index, handle, by, again).0
+        self.make_from_watched(index, handle, by, again, false).0
     }
 
     fn make_from_watched(
@@ -2488,6 +2516,7 @@ impl HostHeap {
         handle: u64,
         by: By,
         again: bool,
+        want_watched: bool,
     ) -> (Option<View>, Option<Option<WatchedBufferCopy>>) {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -2663,13 +2692,13 @@ impl HostHeap {
                 // table cannot observe a null write ahead of t255 == 0.
                 publish_slot_transition(
                     false,
-                    || self.note_buffer(index, None),
+                    || self.note_buffer(index, None, true),
                     wc_store_fence,
                     || self.make_null_was(index, prev_made, was_buffer),
                 );
                 crate::texevents::not_shown(handle);
             } else {
-                if (for_draw || by == By::Drain) && self.note_buffer(index, None) {
+                if (for_draw || by == By::Drain) && self.note_buffer(index, None, true) {
                     // Left for later and stale since (or returning from
                     // `slotfree`): flush the cleared t255 entry out of WC
                     // buffers before the slot is reused.
@@ -2739,7 +2768,7 @@ impl HostHeap {
             let publishes_stride = view_stride(&view).is_some();
             publish_slot_transition(
                 publishes_stride,
-                || self.note_buffer(index, Some(&view)),
+                || self.note_buffer(index, Some(&view), by != By::Draw),
                 wc_store_fence,
                 || {
                     // A view of a texture object that has no host copy yet waits
@@ -2826,7 +2855,7 @@ impl HostHeap {
                         event.map(|(kept, _)| (kept, 0))
                     } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                         None
-                    } else if for_draw && view.is_buffer() && !copy_memo() {
+                    } else if want_watched && for_draw && view.is_buffer() && !copy_memo() {
                         // Resolve the buffer's shadow once and reuse it for both
                         // descriptor creation and `draw::State::heap_buffers` (#2839).
                         let watched = buffer_copy_watched(&view);
@@ -4819,13 +4848,16 @@ fn make_with_buffer_copy(
                 aniso,
                 crate::sampler::anisotropy_floor(),
             );
-            let desc = crate::mip_bias::adjust(desc);
+            let desc = crate::anisotropy::host_sampler(crate::mip_bias::adjust(desc));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words, crate::sampler::aniso_point_mip(device));
+            let desc = crate::anisotropy::host_sampler(crate::mip_bias::adjust_console(
+                words,
+                crate::sampler::aniso_point_mip(device),
+            ));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -5639,9 +5671,14 @@ mod tests {
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
         assert_eq!(
-            view_stride(&View::Constant(0, 256)),
+            view_stride_with(&View::Constant(0, 256), false),
+            None,
+            "constant view stays off the t255/buffers hot path when LARP_GUARD_HEAP_SLOTS=0"
+        );
+        assert_eq!(
+            view_stride_with(&View::Constant(0, 256), true),
             Some(larp_shader::emit::SLOT_STRIDE_CBV),
-            "constant view publishes SLOT_STRIDE_CBV in t255"
+            "constant view publishes SLOT_STRIDE_CBV in t255 when LARP_GUARD_HEAP_SLOTS=1"
         );
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
         assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");

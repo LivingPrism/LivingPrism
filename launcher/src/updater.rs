@@ -61,7 +61,7 @@ use crate::uninstall::is_reparse_point;
 /// so released binaries can never drift behind their own GitHub release tag.
 pub const CURRENT_RELEASE_TAG: &str = match option_env!("LIVINGPRISM_RELEASE_TAG") {
     Some(tag) if !tag.is_empty() => tag,
-    _ => "v1.0.1",
+    _ => "v1.0.2",
 };
 
 /// Read-only GitHub Releases API endpoint (includes pre-releases; newest 5 releases).

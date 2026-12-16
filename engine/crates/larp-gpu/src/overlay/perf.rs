@@ -10,6 +10,9 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+#[path = "gpu_load.rs"]
+mod gpu_load;
+
 /// The performance HUD's display mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
@@ -128,6 +131,7 @@ const POLL_EVERY_MS: u64 = 50;
 pub fn toggle() {
     toggles();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    sync_gpu_load(now);
     super::painted::sized(now);
 }
 
@@ -139,12 +143,21 @@ pub fn set_size(size: Size) {
         return;
     }
     TOGGLES.store(t + ahead, Ordering::Release);
+    sync_gpu_load(size);
     super::painted::sized(size);
 }
 
+/// Starts or parks the lazy 500 ms Windows PDH GPU-load sampler so it incurs
+/// zero background overhead when the HUD is `Off`, `FpsOnly`, or `LARP_PANEL_READINGS=0`.
+pub(super) fn sync_gpu_load(mode: Size) {
+    gpu_load::set_active(
+        matches!(mode, Size::Compact | Size::Detailed) && !panel_readings_off(),
+    );
+}
+
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
+/// AMD's (one added to each), and whether Streamline or AMD's swap chain presents the generated
+/// frames (our presents then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
@@ -155,7 +168,9 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
             crate::dlssfg::generated_each() + 1,
             g.name(),
             matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            false,
+            // AMD's swap chain (`LARP_FSR_FG_PROXY`) presents the generated frames itself, as
+            // Streamline does.
+            matches!(g, crate::dlssfg::Generator::Fsr) && crate::dlssfg::amd_presents_generated(),
         ),
         None => (0, "", false, false),
     }
@@ -214,10 +229,13 @@ pub(crate) fn panel_vram() -> Option<[[u64; 4]; 2]> {
 }
 
 /// Last-second `(gpu_busy_pct, copy_mb)` read lock-free on the painter thread.
+/// Prefers live zero-stall Windows PDH hardware GPU engine utilization when
+/// primed, falling back seamlessly to `host`'s submission-queue meter (`BUSY`).
 pub(super) fn last_second() -> (Option<u32>, f32) {
     let busy = f32::from_bits(BUSY.load(Ordering::Relaxed));
     let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
-    let gpu = (!busy.is_nan()).then(|| busy.clamp(0.0, 100.0).round() as u32);
+    let gpu = gpu_load::latest()
+        .or_else(|| (!busy.is_nan()).then(|| busy.clamp(0.0, 100.0).round() as u32));
     let copy_mb = if copied.is_nan() { 0.0 } else { copied.max(0.0) };
     (gpu, copy_mb)
 }

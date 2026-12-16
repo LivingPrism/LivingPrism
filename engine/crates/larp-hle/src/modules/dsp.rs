@@ -183,12 +183,15 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .spawn(move || {
                         crate::modules::placement::console_float_mode();
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         };
-                        // Keep FFT convolution reverb at HIGHEST on all CPUs so
-                        // heavy render/thin threads never preempt audio DSP.
+                        // Keep FFT convolution reverb at ABOVE_NORMAL so background
+                        // workers never starve audio DSP, without preempting HIGHEST
+                        // GPU submit/render threads during audio bursts.
                         // SAFETY: this thread's own pseudo handle.
-                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                        #[cfg(windows)]
+                        let _mmcss = super::realtime::join_pro_audio("DSP convolution");
                         while let Ok(job) = rx.recv() {
                             run_job(job);
                         }

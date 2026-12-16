@@ -128,7 +128,7 @@ pub(crate) fn sleep_high_res(duration: Duration) -> bool {
 /// pacing precision: uses [`SPIN_MARGIN_HIRES`] (`450 us`) when
 /// [`sleep_high_res`] succeeds, falling back to `std::thread::sleep` with
 /// [`SPIN_MARGIN`] (`1500 us`) only when high-res timers are unavailable.
-fn sleep_then_spin(wait: Duration) {
+pub(crate) fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
     }
@@ -329,6 +329,12 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 /// change of one is never overwritten by what was computed before it.
 static CAP: AtomicU32 = AtomicU32::new(0);
 static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
+
+/// Current active frame-rate cap in FPS (`0` = uncapped), shared with AMD
+/// Anti-Lag 2 (`antilag.rs`) so hardware pacing honors the active cap.
+pub(crate) fn cap_fps() -> u32 {
+    CAP.load(Ordering::Relaxed)
+}
 
 /// The interval to pace by: the cap's where there is one, else `asked`.
 /// After a change of the cap in a run, the title goes on asking for the

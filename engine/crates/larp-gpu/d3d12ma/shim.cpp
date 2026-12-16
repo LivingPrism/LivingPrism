@@ -152,7 +152,9 @@ struct Heaps {
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
 static const UINT64 LARGE_MOST  = 4ULL << 20;   // 4 MiB
-static const UINT64 XLARGE_MOST = 16ULL << 20;  // 16 MiB
+// 32 MiB (half a 64 MiB streaming block): lets 4K BC7 mip chains (~21 MiB)
+// sub-allocate from D3D12MA TLSF pools instead of stalling on CreateCommittedResource.
+static const UINT64 XLARGE_MOST = 32ULL << 20;  // 32 MiB
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;

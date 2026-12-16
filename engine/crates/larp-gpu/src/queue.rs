@@ -1720,7 +1720,11 @@ extern "system" fn present(
 
     // Synchronous present path (default): drain all queued submissions and
     // release held queues before reading plane textures and calling `host.present`.
+    let t_drain = crate::host::pace_diag().then(std::time::Instant::now);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    if let Some(t) = t_drain {
+        crate::host::note_present_drain_us(t.elapsed().as_micros() as u64);
+    }
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {

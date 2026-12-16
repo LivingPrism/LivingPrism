@@ -482,20 +482,18 @@ pub fn recommend(
     match specs.gpu.vendor {
         GpuVendor::Amd => {
             let vram_gb = (vram_mb + 512) / 1024;
-            // Match engine `cardmem::SHARE_UNDER` (12 GiB DXGI budget) + handheld UMA rule
-            // (`cardmem::share_pool` & `cardmem::pack_copies`): handheld UMA APUs and
-            // `<= 12 GB` (`< 14_000 MiB`) discrete AMD GPUs enable `LARP_PACK_COPIES=1` and
-            // `LARP_ALIAS_SHARE=1` to stay within tight VRAM budgets, while `>= 16 GB` discrete
-            // AMD GPUs (RX 9070 / 9070 XT / 7900 XT/XTX / 6800+) and unknown `vram_mb == 0`
-            // probes use `0` so each resource keeps its own dedicated host copy (avoiding
-            // 256 KiB slab overhead, live FSR/FG switch faults, and aliased-pool hangs).
+            // Match engine `cardmem::packs_on` & `cardmem::share_pool`:
+            // - Omit `LARP_PACK_COPIES` so the engine's `cardmem::packs_on` auto-enables slab
+            //   packing on all native Windows AMD GPUs and UMA APUs (~850 MB–1 GB VRAM saved,
+            //   0 FPS loss) while keeping Wine/vkd3d-proton clean and respecting user overrides.
+            // - `LARP_ALIAS_SHARE` stays bound to `SHARE_UNDER` (12 GiB DXGI budget) + handheld
+            //   UMA APUs: `1` on `<= 12 GB` / UMA, `0` on `>= 16 GB` discrete AMD GPUs (and
+            //   unknown `vram_mb == 0` probes) to avoid aliased-pool overhead when VRAM is ample.
             let tight_vram_amd =
                 specs.gpu.is_amd_uma_apu() || (vram_mb > 0 && vram_mb < 14_000);
-            let pack_copies = if tight_vram_amd { "1" } else { "0" };
             let alias_share = if tight_vram_amd { "1" } else { "0" };
 
             // Mandatory AMD stability & VRAM locks (zero quality/FPS loss, prevents 45-min collapse).
-            ps1.push(kv("LARP_PACK_COPIES", pack_copies));
             ps1.push(kv("LARP_ALIAS_SHARE", alias_share));
             ps1.push(kv("LARP_AUTO_FPS", "0"));
             ps1.push(kv("LARP_MFG_UNLOCKER", "0"));
@@ -652,11 +650,11 @@ pub fn recommend(
                 );
             } else {
                 reasons_en.push(
-                    "AMD VRAM direct copies: PACK_COPIES=0 + ALIAS_SHARE=0 (>=16 GB discrete) keep dedicated host copies & prevent slab/pool faults."
+                    "AMD VRAM slab packing: PACK_COPIES=1 + ALIAS_SHARE=0 (>=16 GB discrete) eliminates WDDM 256 KiB buffer bloat (~850 MB VRAM saved) while keeping unaliased pools."
                         .into(),
                 );
                 reasons_ar.push(
-                    "ذاكرة AMD المباشرة: إيقاف PACK_COPIES=0 و ALIAS_SHARE=0 (16 GB+ منفصلة) يُبقي نسخاً مستقلة ويمنع أخطاء تشارك الذاكرة."
+                    "توفير ذاكرة AMD: تفعيل PACK_COPIES=1 مع إيقاف ALIAS_SHARE=0 (16 GB+ منفصلة) يزيل هدر محاذاة 256 KiB ويوفر ~850 MB VRAM بدون التأثير على الأداء."
                         .into(),
                 );
             }
@@ -1160,57 +1158,59 @@ mod tests {
     fn amd_pack_copies_and_alias_share_follow_12gb_share_under_threshold() {
         let amdnr = absent_amdnr();
 
-        // Failed DXGI probe (vram_mb = 0) on discrete AMD must NEVER falsely force PACK_COPIES=1 or ALIAS_SHARE=1
+        // Failed DXGI probe (vram_mb = 0) on discrete AMD omits LARP_PACK_COPIES (letting engine
+        // `packs_on` decide natively) while NEVER falsely forcing ALIAS_SHARE=1.
         let unknown_vram = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 0);
         let rec_unknown = recommend(&unknown_vram, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_unknown, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(ps1_val(&rec_unknown, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_unknown, "LARP_ALIAS_SHARE"), Some("0"));
         assert_eq!(ini_val(&rec_unknown, "untested", "vrs_enabled"), Some("off"));
 
-        // <= 12 GB discrete AMD GPUs (< 14_000 MiB, matching engine 12 GiB DXGI budget) keep both 1
+        // <= 12 GB discrete AMD GPUs (< 14_000 MiB, matching engine 12 GiB DXGI budget) set ALIAS_SHARE=1
+        // and omit LARP_PACK_COPIES so engine `cardmem::packs_on` auto-enables slab packing natively.
         let rx7600_8gb = amd_specs("AMD Radeon RX 7600", 0x7480, GpuArch::Rdna3, 8_192);
         let rec_8gb = recommend(&rx7600_8gb, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_8gb, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_8gb, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_8gb, "LARP_ALIAS_SHARE"), Some("1"));
         assert_eq!(ini_val(&rec_8gb, "untested", "vrs_enabled"), Some("off"));
 
         let vram_11_5gb = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 11_776);
         let rec_11_5gb = recommend(&vram_11_5gb, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_11_5gb, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_11_5gb, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_11_5gb, "LARP_ALIAS_SHARE"), Some("1"));
 
         let rx6700xt_12240 = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 12_240);
         let rec_12240 = recommend(&rx6700xt_12240, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_12240, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_12240, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_12240, "LARP_ALIAS_SHARE"), Some("1"));
 
         let rx6700xt_12288 = amd_specs("AMD Radeon RX 6700 XT", 0x73DF, GpuArch::Rdna2, 12_288);
         let rec_12288 = recommend(&rx6700xt_12288, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_12288, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_12288, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_12288, "LARP_ALIAS_SHARE"), Some("1"));
 
         // Exact 14_000 MiB boundary: 13_999 -> 1, 14_000 -> 0
         let below_14k = amd_specs("AMD Radeon RX 6750 XT", 0x73DF, GpuArch::Rdna2, 13_999);
         let rec_below_14k = recommend(&below_14k, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_below_14k, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_below_14k, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_below_14k, "LARP_ALIAS_SHARE"), Some("1"));
 
         let at_14k = amd_specs("AMD Radeon RX 6800", 0x73BF, GpuArch::Rdna2, 14_000);
         let rec_at_14k = recommend(&at_14k, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_at_14k, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(ps1_val(&rec_at_14k, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_at_14k, "LARP_ALIAS_SHARE"), Some("0"));
         assert_eq!(ps1_val(&rec_at_14k, "LARP_TRUE_ASYNC_COMPUTE"), None);
 
-        // Handheld UMA APUs (RDNA 3.5) ALWAYS keep PACK_COPIES=1 and ALIAS_SHARE=1, even with 16 GB shared allocation
+        // Handheld UMA APUs (RDNA 3.5) ALWAYS keep ALIAS_SHARE=1 (and omit LARP_PACK_COPIES for engine auto)
         let handheld_8gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 8_192);
         let rec_hh8 = recommend(&handheld_8gb, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_hh8, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_hh8, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_hh8, "LARP_ALIAS_SHARE"), Some("1"));
         assert_eq!(ini_val(&rec_hh8, "untested", "vrs_enabled"), Some("off"));
 
         let handheld_16gb = amd_specs("AMD Radeon 890M", 0x150E, GpuArch::Rdna35, 16_384);
         let rec_hh16 = recommend(&handheld_16gb, Preset::Balanced, &amdnr);
-        assert_eq!(ps1_val(&rec_hh16, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(ps1_val(&rec_hh16, "LARP_PACK_COPIES"), None);
         assert_eq!(ps1_val(&rec_hh16, "LARP_ALIAS_SHARE"), Some("1"));
         assert_eq!(ps1_val(&rec_hh16, "LARP_KEPT_MIPS_MB"), Some("128"));
         assert_eq!(ps1_val(&rec_hh8, "LARP_KEPT_MIPS_MB"), Some("128"));
@@ -1220,12 +1220,13 @@ mod tests {
         assert_eq!(ps1_val(&rec_at_14k, "LARP_KEPT_MIPS_MB"), Some("256"));
         assert_eq!(ps1_val(&rec_unknown, "LARP_KEPT_MIPS_MB"), Some("256"));
 
-        // >= 16 GB discrete AMD GPUs (e.g. 16_191 MiB RX 9070 XT) disable both copy-packing and alias-sharing (0),
+        // >= 16 GB discrete AMD GPUs (e.g. 16_191 MiB RX 9070 XT) omit LARP_PACK_COPIES (letting
+        // engine `packs_on` auto-enable on Windows) while disabling alias-sharing (ALIAS_SHARE=0),
         // keep VRS OFF across all 3 presets (including verified RDNA 4 X3D Balanced), and never contradict in reasons.
         let rx9070xt_16gb = amd_specs("AMD Radeon RX 9070 XT", 0x7550, GpuArch::Rdna4, 16_191);
         for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
             let rec_16gb = recommend(&rx9070xt_16gb, preset, &amdnr);
-            assert_eq!(ps1_val(&rec_16gb, "LARP_PACK_COPIES"), Some("0"));
+            assert_eq!(ps1_val(&rec_16gb, "LARP_PACK_COPIES"), None);
             assert_eq!(ps1_val(&rec_16gb, "LARP_ALIAS_SHARE"), Some("0"));
             assert_eq!(ps1_val(&rec_16gb, "LARP_TRUE_ASYNC_COMPUTE"), None);
             assert_eq!(ini_val(&rec_16gb, "untested", "vrs_enabled"), Some("off"));
@@ -1246,7 +1247,7 @@ mod tests {
         rx7900xtx.cpu.is_x3d = false;
         for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
             let rec = recommend(&rx7900xtx, preset, &amdnr);
-            assert_eq!(ps1_val(&rec, "LARP_PACK_COPIES"), Some("0"));
+            assert_eq!(ps1_val(&rec, "LARP_PACK_COPIES"), None);
             assert_eq!(ps1_val(&rec, "LARP_ALIAS_SHARE"), Some("0"));
             assert_eq!(ini_val(&rec, "untested", "vrs_enabled"), Some("off"));
             assert_eq!(ini_val(&rec, "picture", "sync_interval"), Some("1"));

@@ -165,9 +165,16 @@ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 const ACCESS_RTAS_READ: u32 = 0x4000;
 const ACCESS_RTAS_WRITE: u32 = 0x8000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(ACCESS_RESOLVE_SOURCE == D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
+    assert!(ACCESS_SHADING_RATE_SOURCE == D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32);
+};
 const BUFFER_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
     | ACCESS_UNORDERED_ACCESS
     | ACCESS_DEPTH_STENCIL_WRITE
@@ -430,6 +437,97 @@ fn side_with(
     (layout, access, sync)
 }
 
+/// Replaces `SYNC_NONE` on texture barriers with a D3D12-legal `(access, sync)`
+/// pair. Under D3D12 Enhanced Barriers, `SyncBefore = SYNC_NONE` forbids prior
+/// access and `SyncAfter = SYNC_NONE` forbids subsequent access within the same
+/// `ExecuteCommandLists` scope (`ID #1417`), which fires whenever title
+/// submissions or prefix/upload lists coalesce into one `ExecuteCommandLists`
+/// batch. For `LAYOUT_UNDEFINED`, `(ACCESS_NO_ACCESS, SYNC_ALL)` is 100%
+/// D3D12-legal, incurs zero cache flush, and preserves discard semantics.
+#[inline]
+fn sanitize_sync_none(layout: u32, access: u32, sync: u32) -> (u32, u32) {
+    if sync != SYNC_NONE {
+        return (access, sync);
+    }
+    if layout == LAYOUT_UNDEFINED {
+        return (ACCESS_NO_ACCESS, SYNC_ALL);
+    }
+    match layout {
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UAV | LAYOUT_COMPUTE_UAV => {
+            (ACCESS_UNORDERED_ACCESS, SYNC_ALL_SHADING)
+        }
+        LAYOUT_RENDER_TARGET => (ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET),
+        LAYOUT_SHADER_RESOURCE | 21 | 27 => (ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        LAYOUT_DEPTH_STENCIL_WRITE => (ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL),
+        LAYOUT_DEPTH_STENCIL_READ => (ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
+        LAYOUT_COPY_SOURCE | 22 | 28 => (ACCESS_COPY_SOURCE, SYNC_COPY),
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST | 29 => (ACCESS_COPY_DEST, SYNC_COPY),
+        LAYOUT_RESOLVE_SOURCE => (ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE),
+        LAYOUT_RESOLVE_DEST => (ACCESS_RESOLVE_DEST, SYNC_RESOLVE),
+        LAYOUT_SHADING_RATE_SOURCE => (ACCESS_SHADING_RATE_SOURCE, SYNC_DRAW),
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | 25 => {
+            (ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL)
+        }
+        _ => (ACCESS_COMMON, SYNC_ALL),
+    }
+}
+
+/// Maps a legacy `D3D12_RESOURCE_STATES` bitmask to its narrow vkd3d-proton
+/// Enhanced Barrier `(sync, access)` pair for texture transitions (avoiding
+/// full-pipeline `[SYNC_ALL, ACCESS_COMMON]` stalls in [`title_transitions`]
+/// and FidelityFX FSR reactive/transparency mask transitions).
+#[inline]
+fn state_sync_access(state: u32) -> (u32, u32) {
+    match crate::host::texture_state(state) {
+        0 => (SYNC_ALL, ACCESS_COMMON),
+        0x4 => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        0x8 => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        0x10 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        0x20 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        0x40 => (SYNC_NON_PIXEL_SHADING, ACCESS_SHADER_RESOURCE),
+        0x80 => (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE),
+        0xc0 => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        0x400 => (SYNC_COPY, ACCESS_COPY_DEST),
+        0x800 => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        0x1000 => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        0x2000 => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        0x100_0000 => (SYNC_DRAW, ACCESS_SHADING_RATE_SOURCE),
+        s => {
+            let mut sync = 0u32;
+            let mut access = 0u32;
+            if s & 0x20 != 0 {
+                sync |= SYNC_DEPTH_STENCIL;
+                access |= ACCESS_DEPTH_STENCIL_READ;
+            }
+            if s & 0x40 != 0 {
+                sync |= SYNC_NON_PIXEL_SHADING;
+                access |= ACCESS_SHADER_RESOURCE;
+            }
+            if s & 0x80 != 0 {
+                sync |= SYNC_PIXEL_SHADING;
+                access |= ACCESS_SHADER_RESOURCE;
+            }
+            if s & 0x800 != 0 {
+                sync |= SYNC_COPY;
+                access |= ACCESS_COPY_SOURCE;
+            }
+            if s & 0x2000 != 0 {
+                sync |= SYNC_RESOLVE;
+                access |= ACCESS_RESOLVE_SOURCE;
+            }
+            if s & 0x100_0000 != 0 {
+                sync |= SYNC_DRAW;
+                access |= ACCESS_SHADING_RATE_SOURCE;
+            }
+            if sync == 0 {
+                (SYNC_ALL, ACCESS_COMMON)
+            } else {
+                (sync, access)
+            }
+        }
+    }
+}
+
 /// The layout a title texture's host texture is made in for the layout the
 /// title creates it with ([`side`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
@@ -457,9 +555,9 @@ pub(crate) fn state_layout(state: u32) -> u32 {
         0x1000 => LAYOUT_RESOLVE_DEST,
         0x2000 => LAYOUT_RESOLVE_SOURCE,
         0x100_0000 => LAYOUT_SHADING_RATE_SOURCE,
-        // Several read states together: with the depth read, the direct
-        // queue's (every host queue is one), which holds it.
-        state if state & 0x20 != 0 => LAYOUT_DIRECT_GENERIC_READ,
+        // Several read states together: with depth read, resolve source, or
+        // shading-rate source, the direct queue's layout holds them.
+        state if state & (0x20 | 0x2000 | 0x100_0000) != 0 => LAYOUT_DIRECT_GENERIC_READ,
         _ => LAYOUT_GENERIC_READ,
     }
 }
@@ -565,18 +663,37 @@ fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, acce
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
-    // (UNDEFINED holds no access, and is left and entered with no sync.
-    // Read-only SHADER_RESOURCE / DEPTH_STENCIL_READ layouts use their exact
-    // read access so D3D12 never treats AccessBefore as an all-writes flush.)
+    // (UNDEFINED holds no access; pairing it with SYNC_ALL avoids ID #1417 if
+    // the same subresource was touched earlier in a coalesced ExecuteCommandLists
+    // while incurring zero cache flush. Read-only SHADER_RESOURCE /
+    // DEPTH_STENCIL_READ layouts use their exact read access so D3D12 never
+    // treats AccessBefore as an all-writes flush.)
     let (sync, held) = match layout {
-        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_UNDEFINED => (SYNC_ALL, ACCESS_NO_ACCESS),
         LAYOUT_SHADER_RESOURCE | 21 | 27 => (SYNC_ALL, ACCESS_SHADER_RESOURCE),
         LAYOUT_DEPTH_STENCIL_READ => (SYNC_ALL, ACCESS_DEPTH_STENCIL_READ),
         _ => (SYNC_ALL, ACCESS_COMMON),
     };
+    // Never transition `from` back to `LAYOUT_UNDEFINED` with `SYNC_NONE`: inside
+    // a fused `PrefixBatch`, `SyncAfter = SYNC_NONE` forbids any subsequent access
+    // by the title's lists in the same `ExecuteCommandLists` scope (`D3D12 ID #1417`).
+    // Leaving the subresource in `LAYOUT_COMMON` is 100% legal for both a subsequent
+    // `LAYOUT_UNDEFINED` acquire and a `LAYOUT_COMMON` access.
+    let (back_layout, back_sync, back_access) = if layout == LAYOUT_UNDEFINED {
+        (LAYOUT_COMMON, SYNC_ALL, ACCESS_COMMON)
+    } else {
+        (layout, sync, held)
+    };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
-        Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
+        Texture {
+            sync: [used, back_sync],
+            access: [access, back_access],
+            layout: [to, back_layout],
+            resource,
+            sub,
+            flags: 0,
+        },
     ]
 }
 
@@ -817,8 +934,13 @@ pub(crate) fn record_twin_uav(list: &HostList, twin: &crate::resource::Twin) {
 }
 
 /// One `Barrier` call of the buffer barriers `barriers` into `list7`,
-/// automatically sanitizing graphics-only sync/access bits on `COMPUTE` lists.
-pub(crate) fn record_buffers7(list7: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
+/// sanitizing graphics-only sync/access bits only when `is_compute` is true
+/// (avoids a COM `list7.GetType()` query on every submission).
+pub(crate) fn record_buffers7_typed(
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute: bool,
+    barriers: &[Buffer],
+) {
     if barriers.is_empty() {
         return;
     }
@@ -832,8 +954,7 @@ pub(crate) fn record_buffers7(list7: &ID3D12GraphicsCommandList7, barriers: &[Bu
         // `bufs` outlives the call, and the caller keeps every referenced resource live.
         unsafe { list7.Barrier(std::slice::from_ref(&group)) };
     };
-    // SAFETY: `GetType()` is a plain read-only query on a live command list.
-    if crate::queues::true_async_compute() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+    if is_compute && crate::queues::true_async_compute() {
         thread_local! {
             static SCRATCH: std::cell::RefCell<Vec<Buffer>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -845,6 +966,38 @@ pub(crate) fn record_buffers7(list7: &ID3D12GraphicsCommandList7, barriers: &[Bu
         return;
     }
     record_bufs(barriers);
+}
+
+/// One `Barrier` call of the buffer barriers `barriers` into `list7`,
+/// automatically sanitizing graphics-only sync/access bits on `COMPUTE` lists.
+pub(crate) fn record_buffers7(list7: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    // SAFETY: `GetType()` is a plain read-only query on a live command list.
+    let is_compute = crate::queues::true_async_compute()
+        && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    record_buffers7_typed(list7, is_compute, barriers);
+}
+
+/// One `Barrier` call of the buffer barriers `barriers` into `list` whose queue
+/// type is already known (`is_compute`). Returns `true` if `list` supported
+/// `ID3D12GraphicsCommandList7`, else `false`.
+pub(crate) fn record_buffers_typed(
+    list: &ID3D12GraphicsCommandList,
+    is_compute: bool,
+    barriers: &[Buffer],
+) -> bool {
+    if barriers.is_empty() {
+        return true;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => {
+            record_buffers7_typed(&list7, is_compute, barriers);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// One `Barrier` call of the buffer barriers `barriers` into `list`.
@@ -952,9 +1105,14 @@ fn depth_written_for_layouts(
             continue;
         }
         let (sync, held) = if cur == LAYOUT_UNDEFINED {
-            (SYNC_NONE, ACCESS_NO_ACCESS)
+            (SYNC_ALL, ACCESS_NO_ACCESS)
         } else {
             (SYNC_ALL, ACCESS_COMMON)
+        };
+        let (back_layout, back_sync, back_access) = if cur == LAYOUT_UNDEFINED {
+            (LAYOUT_COMMON, SYNC_ALL, ACCESS_COMMON)
+        } else {
+            (cur, sync, held)
         };
         to_write.push(Texture {
             sync: [sync, SYNC_DEPTH_STENCIL],
@@ -965,9 +1123,9 @@ fn depth_written_for_layouts(
             flags: 0,
         });
         back.push(Texture {
-            sync: [SYNC_DEPTH_STENCIL, sync],
-            access: [ACCESS_DEPTH_STENCIL_WRITE, held],
-            layout: [LAYOUT_DEPTH_STENCIL_WRITE, cur],
+            sync: [SYNC_DEPTH_STENCIL, back_sync],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, back_access],
+            layout: [LAYOUT_DEPTH_STENCIL_WRITE, back_layout],
             resource,
             sub,
             flags: 0,
@@ -1179,6 +1337,10 @@ pub(crate) struct Read {
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
     textures: Vec<Texture>,
+    /// Parallel to `textures`: `true` when the title's raw barrier targeted
+    /// `LAYOUT_UNDEFINED` (releasing the resource/alias) before [`Read::texture`]
+    /// rewrote `after.0` to a legal non-`UNDEFINED` layout for `ID #1417` safety.
+    released: Vec<bool>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
@@ -1229,6 +1391,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
+    read.released.clear();
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
@@ -1766,7 +1929,27 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [mut before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // Sanitize `SyncBefore = SYNC_NONE` on non-`UNDEFINED` layouts too (`ID #1417`).
+        let (before_access, before_sync) = sanitize_sync_none(before.0, before.1, before.2);
+        before.1 = before_access;
+        before.2 = before_sync;
+        // Under D3D12 Enhanced Barriers, transitioning to `LAYOUT_UNDEFINED` forces
+        // `SyncAfter = SYNC_NONE`, which forbids ANY subsequent access to the same
+        // subresource within the same `ExecuteCommandLists` scope (`ID #1417`) —
+        // even when a later list acquires from `LAYOUT_UNDEFINED`. Keeping the
+        // resource in its prior layout (`before.0`, or `LAYOUT_COMMON` if `before.0`
+        // was also `UNDEFINED`) avoids any layout transition/decompression cost while
+        // keeping every subsequent `LayoutBefore = LAYOUT_UNDEFINED` acquire 100% legal.
+        let released = after.0 == LAYOUT_UNDEFINED;
+        if released {
+            after.0 = if before.0 != LAYOUT_UNDEFINED { before.0 } else { LAYOUT_COMMON };
+            after.1 = ACCESS_NO_ACCESS;
+            after.2 = SYNC_NONE;
+        }
+        let (after_access, after_sync) = sanitize_sync_none(after.0, after.1, after.2);
+        after.1 = after_access;
+        after.2 = after_sync;
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1776,8 +1959,9 @@ impl Read {
         };
         let tex_idx = self.textures.len();
         if let Some(twin) = twin {
+            let scoped = twin_scoped();
             let [from, to] = r.layout;
-            let discarded = (r.flags & BARRIER_FLAG_DISCARD) != 0;
+            let discarded = scoped && (r.flags & BARRIER_FLAG_DISCARD) != 0;
             if to == LAYOUT_UNORDERED_ACCESS
                 && !discarded
                 && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
@@ -1788,12 +1972,12 @@ impl Read {
                 && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
             {
                 self.twins.push(TwinWork { into: false, at, twin, sub: r.sub, tex_idx });
-            } else if depth_transition_touches_twin(r) {
+            } else if !scoped || depth_transition_touches_twin(r) {
                 // Pure DSV <-> SRV transitions never touch unordered-access
                 // twin textures; only emit targeted twin UAV barriers when a
                 // UAV/shading-COMMON edge actually references them (and on
                 // planar D32S8/D24S8 textures, skip the untouched plane's twin).
-                let planes = if twin.through.is_some() {
+                let planes = if scoped && twin.through.is_some() {
                     planar_twin_planes(copy.shape(), r.sub).unwrap_or((true, true))
                 } else {
                     (true, true)
@@ -1827,6 +2011,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
+        self.released.push(released);
         self.says.push((at, zeros || written_layout(r.layout[1])));
     }
 
@@ -2087,6 +2272,197 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
 }
 
+/// GPU work that writes a buffer: shaders (unordered access), unordered-access
+/// clears and copies.
+const BUFFER_WRITERS: (u32, u32) = (
+    SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY,
+    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+);
+
+/// Before a copy on the card reads a buffer the list's GPU work may just have
+/// written ([`HostList::card_constants_at`]): those writes made visible to the
+/// copy. A legacy unordered-access barrier only orders unordered access
+/// against unordered access, so the copy could read values still in the
+/// writers' caches (VODKA 0.7.4 saw the rain particle counters of
+/// `CS_UpdateDecals` read as zeros: no falling rain).
+pub(crate) const CARD_COPY_SOURCE: Global = Global {
+    sync: [BUFFER_WRITERS.0, SYNC_COPY],
+    access: [BUFFER_WRITERS.1, ACCESS_COPY_SOURCE],
+};
+
+/// After that copy: later writes to the source wait for the copy's reads.
+pub(crate) const CARD_COPY_SOURCE_DONE: Global = Global {
+    sync: [SYNC_COPY, BUFFER_WRITERS.0],
+    access: [ACCESS_COPY_SOURCE, BUFFER_WRITERS.1],
+};
+
+/// `LARP_CARD_COPY_SYNC` (default on; `0`/`off` = the legacy unordered-access
+/// barrier as before): [`CARD_COPY_SOURCE`] and [`CARD_COPY_SOURCE_DONE`]
+/// around copies on the card. From VODKA 0.7.4 (17b0a519, 7e112941). Read once.
+pub(crate) fn card_copy_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_CARD_COPY_SYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "card copies: sources synchronized with enhanced barriers (LARP_CARD_COPY_SYNC)");
+        on
+    })
+}
+
+fn parse_default_on_switch(val: Option<&str>) -> bool {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// `LARP_CARD_COPY_SCOPED` (default ON; `=0` falls back to global
+/// [`CARD_COPY_SOURCE`] + legacy resource transitions): replaces global
+/// barriers around [`HostList::card_constants_at`] with targeted Enhanced
+/// `D3D12_BUFFER_BARRIER`s on ONLY the source and constants buffers.
+pub(crate) fn card_copy_scoped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_default_on_switch(std::env::var("LARP_CARD_COPY_SCOPED").ok().as_deref());
+        if !on {
+            tracing::info!("card copies: scoped buffer barriers disabled (LARP_CARD_COPY_SCOPED=0)");
+        }
+        on
+    })
+}
+
+/// `LARP_TWIN_SCOPED` (default ON; `=0` disables scoped depth-twin discard,
+/// planar, UAV-edge, and `TwinsKept` optimizations for A/B debugging).
+pub(crate) fn twin_scoped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_default_on_switch(std::env::var("LARP_TWIN_SCOPED").ok().as_deref());
+        if !on {
+            tracing::info!("depth twins: scoped twin barrier optimizations disabled (LARP_TWIN_SCOPED=0)");
+        }
+        on
+    })
+}
+
+/// Scoped Enhanced `D3D12_BUFFER_BARRIER` builders for [`HostList::card_constants_at`],
+/// targeting ONLY the constants scratch buffer and optional card-copy source
+/// buffer instead of emitting pipeline-wide global barriers or legacy transitions.
+pub(crate) mod card_copy {
+    use super::*;
+
+    const VIEW_READS: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
+    const CARD_WRITES: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+
+    #[derive(Clone, Copy)]
+    struct Scopes {
+        readers: u32,
+        writers: u32,
+    }
+
+    impl Scopes {
+        const fn of(compute: bool) -> Self {
+            let shading = if compute {
+                SYNC_COMPUTE_SHADING
+            } else {
+                SYNC_ALL_SHADING
+            };
+            Self {
+                readers: shading,
+                writers: shading | SYNC_CLEAR_UAV | SYNC_COPY,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct CopyBarriers {
+        held: [Buffer; 2],
+        len: usize,
+    }
+
+    impl CopyBarriers {
+        const fn new() -> Self {
+            let empty = Buffer {
+                sync: [0, 0],
+                access: [0, 0],
+                resource: std::ptr::null_mut(),
+                offset: 0,
+                size: u64::MAX,
+            };
+            Self {
+                held: [empty; 2],
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, resource: *mut core::ffi::c_void, sync: [u32; 2], access: [u32; 2]) {
+            self.held[self.len] = Buffer {
+                sync,
+                access,
+                resource,
+                offset: 0,
+                size: u64::MAX,
+            };
+            self.len += 1;
+        }
+
+        pub(crate) fn as_slice(&self) -> &[Buffer] {
+            &self.held[..self.len]
+        }
+    }
+
+    /// Buffer barriers emitted before `CopyBufferRegion(constants, ..., source, ...)`.
+    pub(crate) fn before_copy(
+        compute: bool,
+        source: Option<*mut core::ffi::c_void>,
+        constants: *mut core::ffi::c_void,
+        readable: bool,
+    ) -> CopyBarriers {
+        let scopes = Scopes::of(compute);
+        let mut barriers = CopyBarriers::new();
+        if readable {
+            barriers.push(constants, [scopes.readers, SYNC_COPY], [VIEW_READS, ACCESS_COPY_DEST]);
+        }
+        if let Some(source) = source {
+            barriers.push(source, [scopes.writers, SYNC_COPY], [CARD_WRITES, ACCESS_COPY_SOURCE]);
+        }
+        barriers
+    }
+
+    /// Buffer barriers emitted after `CopyBufferRegion(constants, ..., source, ...)`.
+    pub(crate) fn after_copy(
+        compute: bool,
+        source: Option<*mut core::ffi::c_void>,
+        constants: *mut core::ffi::c_void,
+    ) -> CopyBarriers {
+        let scopes = Scopes::of(compute);
+        let mut barriers = CopyBarriers::new();
+        barriers.push(constants, [SYNC_COPY, scopes.readers], [ACCESS_COPY_DEST, VIEW_READS]);
+        if let Some(source) = source {
+            barriers.push(source, [SYNC_COPY, scopes.writers], [ACCESS_COPY_SOURCE, CARD_WRITES]);
+        }
+        barriers
+    }
+
+    /// Flushes any pending coalesced title barriers on `list` and emits the
+    /// targeted `D3D12_BUFFER_BARRIER` batch via Enhanced Barriers.
+    pub(crate) fn record_on(list: &HostList, barriers: &CopyBarriers) {
+        let slice = barriers.as_slice();
+        if slice.is_empty() {
+            return;
+        }
+        list.flush_pending_barriers();
+        record_buffers7_typed(&list.list7, list.is_compute(), slice);
+        list.noted_barrier();
+    }
+}
+
+/// Records `global` alone on `list` (flushing any pending coalesced barriers
+/// ahead of it and sanitizing for compute lists via [`record`]).
+pub(crate) fn global(list: &HostList, global: Global) {
+    list.flush_barriers_with_extra(&[global], &[]);
+    list.noted_barrier();
+}
+
 /// Masks a legacy `D3D12_RESOURCE_STATES` bitmask down to states strictly legal
 /// on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
 #[inline]
@@ -2248,12 +2624,19 @@ pub(crate) fn sanitize_compute_global(g: Global) -> Global {
 
 /// Sanitizes a [`Texture`] barrier for `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
 pub(crate) fn sanitize_compute_texture(t: Texture) -> Texture {
-    let layouts = [compute_layout(t.layout[0]), compute_layout(t.layout[1])];
+    let mut layouts = [compute_layout(t.layout[0]), compute_layout(t.layout[1])];
+    if layouts[1] == LAYOUT_UNDEFINED {
+        layouts[1] = if layouts[0] != LAYOUT_UNDEFINED {
+            layouts[0]
+        } else {
+            LAYOUT_COMMON
+        };
+    }
     let mut sync = [0u32; 2];
     let mut access = [0u32; 2];
     for i in 0..2 {
         if layouts[i] == LAYOUT_UNDEFINED {
-            sync[i] = SYNC_NONE;
+            sync[i] = SYNC_ALL;
             access[i] = ACCESS_NO_ACCESS;
             continue;
         }
@@ -2267,10 +2650,29 @@ pub(crate) fn sanitize_compute_texture(t: Texture) -> Texture {
                 } else if matches!(layouts[i], LAYOUT_COMMON | 24) {
                     a = ACCESS_COMMON;
                 } else {
-                    s = SYNC_NONE;
-                    a = ACCESS_NO_ACCESS;
+                    // Never synthesize `SYNC_NONE` on either side (`before` or `after`)
+                    // of a non-`UNDEFINED` layout (`D3D12 ID #1417` inside coalesced ECLs).
+                    a = if allowed != 0 { allowed } else { ACCESS_COMMON };
+                    s = match layouts[i] {
+                        LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST | 28 | 29 => SYNC_COPY,
+                        LAYOUT_UNORDERED_ACCESS | LAYOUT_SHADER_RESOURCE | 26 | 27 => SYNC_COMPUTE_SHADING,
+                        _ => SYNC_ALL,
+                    };
                 }
             }
+        }
+        if s == SYNC_NONE && layouts[i] != LAYOUT_UNDEFINED {
+            let allowed = compute_layout_allowed_access(layouts[i]);
+            a = if matches!(layouts[i], LAYOUT_COMMON | 24) || allowed == 0 {
+                ACCESS_COMMON
+            } else {
+                allowed
+            };
+            s = match layouts[i] {
+                LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST | 28 | 29 => SYNC_COPY,
+                LAYOUT_UNORDERED_ACCESS | LAYOUT_SHADER_RESOURCE | 26 | 27 => SYNC_COMPUTE_SHADING,
+                _ => SYNC_ALL,
+            };
         }
         sync[i] = s;
         access[i] = a;
@@ -2378,6 +2780,7 @@ fn texture_has_split(t: Texture) -> bool {
 fn texture_is_alias_or_discard(t: Texture) -> bool {
     t.layout[0] == LAYOUT_UNDEFINED
         || t.layout[1] == LAYOUT_UNDEFINED
+        || t.sync[1] == SYNC_NONE
         || (t.flags & BARRIER_FLAG_DISCARD) != 0
 }
 
@@ -2493,7 +2896,12 @@ pub(crate) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
     }
     let mut pending = PendingBarriers::default();
     for batch in batches {
-        pending.push(&batch.globals, &batch.textures, |g, t| record(list7, g, t));
+        if batch.isolated {
+            pending.flush(|g, t| record(list7, g, t));
+            batch.record(list7);
+        } else {
+            pending.push(&batch.globals, &batch.textures, |g, t| record(list7, g, t));
+        }
     }
     pending.flush(|g, t| record(list7, g, t));
 }
@@ -2504,6 +2912,11 @@ pub(crate) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batc
 pub(crate) struct Batch {
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    /// True when the original call released at least one texture to
+    /// `LAYOUT_UNDEFINED` (rewritten to a defined layout for `ID #1417`); must
+    /// not be merged into the same `Barrier()` call as neighboring batches so
+    /// alias-pool release/acquire ordering stays intact.
+    isolated: bool,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -2512,9 +2925,14 @@ unsafe impl Send for Batch {}
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
+        Self::new_with_isolation(globals, textures, false)
+    }
+
+    pub(crate) fn new_with_isolation(globals: &[Global], textures: &[Texture], isolated: bool) -> Self {
         Self {
             globals: globals.to_vec(),
             textures: textures.to_vec(),
+            isolated,
         }
     }
 
@@ -2583,10 +3001,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // Invalidate TwinsKept AFTER `twin_out` and BEFORE `twin_in`, using
         // `twins_aliased()` for pooled textures so alias-pool rewrites do not
-        // leave unrelated depth textures marked valid.
-        for (texture, &(at, _)) in read.textures[..title_tex_count].iter().zip(&read.says) {
+        // leave unrelated depth textures marked valid. Check `read.released`
+        // too because `Read::texture` rewrites `LAYOUT_UNDEFINED` releases to
+        // a defined layout for `ID #1417` safety.
+        for (idx, (texture, &(at, _))) in read.textures[..title_tex_count].iter().zip(&read.says).enumerate() {
+            let is_released = read.released.get(idx).copied().unwrap_or(false);
             if texture.layout[0] == LAYOUT_UNDEFINED
                 || texture.layout[1] == LAYOUT_UNDEFINED
+                || is_released
                 || texture.flags & BARRIER_FLAG_DISCARD != 0
             {
                 let copy = &read.copies[at];
@@ -2597,6 +3019,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
         }
+        let has_release = read.released.iter().any(|&r| r);
         for twin in read.twin_keeps.drain(..) {
             list.holds_twin(&twin);
         }
@@ -2606,8 +3029,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::passes::by(stats::SITE_TITLE);
             list.bump_indirect_epoch();
             if read.zeroed.is_empty() && read.copied.is_empty() {
-                list.note_title_barriers(&read.kept, &read.textures);
-                list.queue_barriers(&read.kept, &read.textures);
+                list.note_title_barriers_isolated(&read.kept, &read.textures, has_release);
+                if has_release {
+                    // Never coalesce an alias-release barrier with prior or
+                    // subsequent barriers in the same `Barrier()` call.
+                    list.flush_pending_barriers();
+                    record(&list.list7, &read.kept, &read.textures);
+                } else {
+                    list.queue_barriers(&read.kept, &read.textures);
+                }
             } else {
                 list.flush_pending_barriers();
                 if zero_textures(list, read) {
@@ -2617,7 +3047,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     // folding cleanly via `HostList::fold_barriers`.
                     list.noted_barrier();
                 } else {
-                    list.note_title_barriers(&read.kept, &read.textures);
+                    list.note_title_barriers_isolated(&read.kept, &read.textures, has_release);
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -2630,6 +3060,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
+        read.released.clear();
         read.copies.clear();
         read.twins.clear();
         read.twin_keeps.clear();
@@ -2762,6 +3193,51 @@ fn typeless(format: u32) -> bool {
     )
 }
 
+/// Whether a pooled texture of resource `flags`, `format` and `samples` can be
+/// given its zeros by a fast RTV clear once the render target flag is added
+/// (upstream #6604): unordered access and no render target or depth flag, one
+/// sample, not typeless, and a format `renders` can draw to.
+fn clearable_with(flags: u32, format: u32, samples: u32, renders: impl Fn(u32) -> bool) -> bool {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    flags & UNORDERED != 0 && flags & (TARGET | DEPTH) == 0 && samples == 1 && !typeless(format) && renders(format)
+}
+
+/// [`clearable_with`] by what the host's device says it renders to.
+pub(crate) fn clearable(flags: u32, format: u32, samples: u32) -> bool {
+    clearable_with(flags, format, samples, renders_to)
+}
+
+/// Whether the host can render to `format` (asked once per format, kept).
+fn renders_to(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+    };
+    const YES: u8 = 1;
+    const NO: u8 = 2;
+    static ANSWERS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(answer) = ANSWERS.get(format as usize) else { return false };
+    match answer.load(Relaxed) {
+        YES => return true,
+        NO => return false,
+        _ => {}
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query of the device with a structure of the size given.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+    };
+    let renders = asked.is_ok() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0;
+    answer.store(if renders { YES } else { NO }, Relaxed);
+    renders
+}
+
 /// The batches [`zero_textures`] records: the call's entries with each
 /// picked entry (one per resource and subresource range) sent to
 /// RENDER_TARGET in place, the clears' entries, and the transitions back.
@@ -2783,7 +3259,7 @@ fn typeless(format: u32) -> bool {
 /// part out of RENDER_TARGET before the clear. The check is symmetric, so
 /// when both overlapping entries are picked neither is injected and the
 /// whole conflicting set stands as the title stated it.
-fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScratch) {
+fn zeroed_batch(textures: &[Texture], released: &[bool], zeroed: &[usize], scratch: &mut BatchScratch) {
     scratch.split(textures.len(), zeroed.len());
     for &i in zeroed {
         let t = textures[i];
@@ -2791,12 +3267,13 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
             continue;
         }
         // Where the chain ends is where the restore lands.
-        let Some(last) = chain_end(textures, i) else { continue };
+        let Some(last) = chain_end(textures, released, i) else { continue };
         scratch.cleared.push(i);
         let fin = textures[last];
+        let (fin_access, fin_sync) = sanitize_sync_none(fin.layout[1], fin.access[1], fin.sync[1]);
         scratch.then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, fin.sync[1]],
-            access: [ACCESS_RENDER_TARGET, fin.access[1]],
+            sync: [SYNC_RENDER_TARGET, fin_sync],
+            access: [ACCESS_RENDER_TARGET, fin_access],
             layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
             resource: t.resource,
             sub: t.sub,
@@ -2860,14 +3337,15 @@ impl BatchScratch {
 /// the chain ends in the undefined layout. There the call has let the
 /// texture go, and may have taken another that shares its memory into use:
 /// zeros written behind the call would land in that one.
-fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
+fn chain_end(textures: &[Texture], released: &[bool], i: usize) -> Option<usize> {
     let t = textures[i];
     let of = |e: &Texture| e.resource == t.resource;
     if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
         return None;
     }
     let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
-    (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
+    let ended_released = released.get(last).copied().unwrap_or(false) || textures[last].layout[1] == LAYOUT_UNDEFINED;
+    (!ended_released).then_some(last)
 }
 
 /// Minimal GPU sync stages that can have written an alias-pool texture
@@ -2892,29 +3370,42 @@ const SYNC_ALIAS_WRITERS: u32 = SYNC_RENDER_TARGET
 /// `textures` whose initial discard needs [`wait_for_the_memory`].
 fn copied_batch_with_indices(
     textures: &[Texture],
+    released: &[bool],
     copied: &[usize],
 ) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
     let (mut there, mut back, mut accepted) = (Vec::<Texture>::new(), Vec::new(), Vec::new());
     for &i in copied {
-        let Some(last) = chain_end(textures, i) else { continue };
+        let Some(last) = chain_end(textures, released, i) else { continue };
         let t = textures[last];
         if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
             continue;
         }
         accepted.push(i);
-        // No GPU work touched `t` between `first`'s discard and this transition
-        // into `COPY_DEST`, so `ACCESS_NO_ACCESS` avoids a spurious cache flush
-        // while `SYNC_ALIAS_WRITERS` orders the copy behind any prior alias writer.
+        let (back_access, back_sync) = sanitize_sync_none(t.layout[1], t.access[1], t.sync[1]);
+        // D3D12 requires a non-`NO_ACCESS` `AccessBefore` whenever `LayoutBefore`
+        // is defined and `SyncBefore != SYNC_NONE`; pair `back_access` (sanitized
+        // to the layout's valid access) with `SYNC_ALIAS_WRITERS` to order behind
+        // any prior alias writer without violating Enhanced Barrier validation.
+        let pre_access = if back_access == ACCESS_NO_ACCESS {
+            sanitize_sync_none(t.layout[1], ACCESS_NO_ACCESS, SYNC_NONE).0
+        } else {
+            back_access
+        };
+        let pre_sync = if back_sync == SYNC_ALL {
+            SYNC_ALL
+        } else {
+            back_sync | SYNC_ALIAS_WRITERS
+        };
         there.push(Texture {
-            sync: [SYNC_ALIAS_WRITERS, SYNC_COPY],
-            access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST],
+            sync: [pre_sync, SYNC_COPY],
+            access: [pre_access, ACCESS_COPY_DEST],
             layout: [t.layout[1], LAYOUT_COPY_DEST],
             flags: 0,
             ..t
         });
         back.push(Texture {
-            sync: [SYNC_COPY, t.sync[1]],
-            access: [ACCESS_COPY_DEST, t.access[1]],
+            sync: [SYNC_COPY, back_sync],
+            access: [ACCESS_COPY_DEST, back_access],
             layout: [LAYOUT_COPY_DEST, t.layout[1]],
             flags: 0,
             ..t
@@ -2925,7 +3416,7 @@ fn copied_batch_with_indices(
 
 #[cfg(test)]
 fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
-    let (there, back, _) = copied_batch_with_indices(textures, copied);
+    let (there, back, _) = copied_batch_with_indices(textures, &[], copied);
     (there, back)
 }
 
@@ -2991,7 +3482,7 @@ fn zero_textures(list: &HostList, read: &mut Read) -> bool {
     // are actually accepted for copy-zeroing (never mutating rejected entries).
     let zeros_buf = if read.copied.is_empty() { None } else { zero_texels() };
     let (there, back, accepted_copied) = if zeros_buf.is_some() {
-        copied_batch_with_indices(&read.textures, &read.copied)
+        copied_batch_with_indices(&read.textures, &read.released, &read.copied)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
@@ -3009,7 +3500,7 @@ fn zero_textures(list: &HostList, read: &mut Read) -> bool {
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let scratch = scratch.get_or_insert_with(BatchScratch::new);
-        let planned = zero_plan(&read.textures, &read.zeroed, needed, reserve_views, scratch);
+        let planned = zero_plan(&read.textures, &read.released, &read.zeroed, needed, reserve_views, scratch);
         // Said once, and the flag is only read on the steady path: once it
         // is set, no write touches the shared cache line per call.
         if planned.is_none() && !SKIPPED.load(Relaxed) {
@@ -3205,6 +3696,7 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
 /// `scratch`, reused across calls.
 fn zero_plan(
     textures: &[Texture],
+    released: &[bool],
     zeroed: &[usize],
     needed: usize,
     reserve: impl FnOnce(usize) -> Result<(), ()>,
@@ -3218,7 +3710,7 @@ fn zero_plan(
         scratch.first.clear();
         return None;
     }
-    zeroed_batch(textures, zeroed, scratch);
+    zeroed_batch(textures, released, zeroed, scratch);
     Some(())
 }
 
@@ -3400,14 +3892,18 @@ pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u3
     if entries.is_empty() {
         return;
     }
-    let make = |&(resource, subresource, before, after): &(usize, u32, u32, u32)| TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
+    let make = |&(resource, subresource, before, after): &(usize, u32, u32, u32)| {
+        let (sync_b, acc_b) = state_sync_access(before);
+        let (sync_a, acc_a) = state_sync_access(after);
+        TextureRecord {
+            sync: [sync_b, sync_a],
+            access: [acc_b, acc_a],
+            layout: [state_layout(before), state_layout(after)],
+            resource,
+            sub: [subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        }
     };
     const STACK: usize = 16;
     if entries.len() <= STACK {
@@ -4353,15 +4849,17 @@ mod tests {
         assert_eq!(back[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(back[0].access, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]);
 
-        // UNDEFINED pairs with SYNC_NONE / ACCESS_NO_ACCESS per D3D12 spec.
+        // UNDEFINED pairs with SYNC_ALL / ACCESS_NO_ACCESS on entry (avoiding
+        // ID #1417 in coalesced ECLs with zero cache flush) and returns to
+        // LAYOUT_COMMON so subsequent accesses in the same ECL stay legal.
         assert_eq!(to_write[1].sub, sub2);
         assert_eq!(to_write[1].layout, [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_WRITE]);
-        assert_eq!(to_write[1].sync, [SYNC_NONE, SYNC_DEPTH_STENCIL]);
+        assert_eq!(to_write[1].sync, [SYNC_ALL, SYNC_DEPTH_STENCIL]);
         assert_eq!(to_write[1].access, [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE]);
         assert_eq!(back[1].sub, sub2);
-        assert_eq!(back[1].layout, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNDEFINED]);
-        assert_eq!(back[1].sync, [SYNC_DEPTH_STENCIL, SYNC_NONE]);
-        assert_eq!(back[1].access, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS]);
+        assert_eq!(back[1].layout, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON]);
+        assert_eq!(back[1].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(back[1].access, [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]);
     }
 
     #[test]
@@ -4877,9 +5375,12 @@ mod tests {
     }
 
     #[test]
-    fn compute_texture_sanitizer_forbids_access_common_on_non_common_layouts() {
-        // #206: Disallowed access on any non-COMMON layout must convert to
-        // SYNC_NONE + ACCESS_NO_ACCESS rather than emitting illegal ACCESS_COMMON.
+    fn compute_texture_sanitizer_forbids_access_common_and_after_sync_none_on_non_common_layouts() {
+        // #206 + v1.0.2 ID #1417 fix: Disallowed access on any non-COMMON layout
+        // converts `before` (`i == 0`) to `SYNC_NONE + ACCESS_NO_ACCESS`, while
+        // `after` (`i == 1`) maps to the layout's exact compute-legal access + sync
+        // (never illegal `ACCESS_COMMON`, and never `SyncAfter = SYNC_NONE` which
+        // causes D3D12 ID #1417 if accessed again in the same `ExecuteCommandLists`).
         for (layout, disallowed) in [
             (LAYOUT_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS),
             (27 /* COMPUTE_QUEUE_SHADER_RESOURCE */, ACCESS_UNORDERED_ACCESS),
@@ -4901,9 +5402,48 @@ mod tests {
                 flags: 0,
             });
             assert_eq!(tex.layout, [layout, layout], "layout {layout}");
-            assert_eq!(tex.sync, [SYNC_NONE, SYNC_NONE], "layout {layout}");
-            assert_eq!(tex.access, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS], "layout {layout}");
+            assert_ne!(tex.sync[0], SYNC_NONE, "before sync must not be SYNC_NONE layout {layout}");
+            assert_ne!(tex.access[0], ACCESS_COMMON, "before access must not be COMMON layout {layout}");
+            assert_eq!(tex.access[0], compute_layout_allowed_access(layout), "before access layout {layout}");
+            assert_ne!(tex.sync[1], SYNC_NONE, "after sync must not be SYNC_NONE layout {layout}");
+            assert_ne!(tex.access[1], ACCESS_COMMON, "after access must not be COMMON layout {layout}");
+            assert_eq!(tex.access[1], compute_layout_allowed_access(layout), "after access layout {layout}");
         }
+
+        // `sanitize_sync_none` promotes LAYOUT_UNDEFINED to `(ACCESS_NO_ACCESS, SYNC_ALL)`
+        // (zero cache flush, 100% legal inside coalesced ECLs) and replaces
+        // `SYNC_NONE` on all real layouts (both before and after).
+        assert_eq!(
+            sanitize_sync_none(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            (ACCESS_NO_ACCESS, SYNC_ALL)
+        );
+        assert_eq!(
+            sanitize_sync_none(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE),
+            (ACCESS_UNORDERED_ACCESS, SYNC_ALL_SHADING)
+        );
+        assert_eq!(
+            sanitize_sync_none(LAYOUT_RENDER_TARGET, ACCESS_NO_ACCESS, SYNC_NONE),
+            (ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET)
+        );
+        assert_eq!(
+            sanitize_sync_none(LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE),
+            (ACCESS_COMMON, SYNC_ALL)
+        );
+
+        // `sanitize_compute_texture` rewrites `LayoutAfter = LAYOUT_UNDEFINED`
+        // to `LayoutBefore` (or `LAYOUT_COMMON`) with a legal non-`SYNC_NONE`
+        // after-scope so `ID #1417` can never fire within a coalesced ECL.
+        let undef_after = sanitize_compute_texture(Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_NONE],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        });
+        assert_eq!(undef_after.layout, [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(undef_after.sync[1], SYNC_COMPUTE_SHADING);
+        assert_eq!(undef_after.access[1], ACCESS_UNORDERED_ACCESS);
 
         // Mixed allowed + disallowed bits preserve the allowed subset instead
         // of collapsing to ACCESS_COMMON or NO_ACCESS.
@@ -5043,8 +5583,26 @@ mod tests {
     /// three outputs, so the assertions read typed values.
     fn batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
         let mut scratch = BatchScratch::new();
-        zeroed_batch(textures, zeroed, &mut scratch);
+        zeroed_batch(textures, &[], zeroed, &mut scratch);
         (scratch.first.clone(), scratch.then.clone(), scratch.cleared.clone())
+    }
+
+    #[test]
+    fn rewritten_undefined_release_aborts_chain_end_and_zero_fill() {
+        // Title acquired from UNDEFINED -> SRV, then released SRV -> UNDEFINED,
+        // which `Read::texture` rewrote to SRV -> SRV with `released[1] = true`.
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, 0),
+        ];
+        let released = [false, true];
+        assert_eq!(chain_end(&textures, &released, 0), None);
+        let mut scratch = BatchScratch::new();
+        zeroed_batch(&textures, &released, &[0], &mut scratch);
+        assert!(scratch.cleared.is_empty());
+        assert!(scratch.then.is_empty());
+        let (there, back, accepted) = copied_batch_with_indices(&textures, &released, &[0]);
+        assert!(there.is_empty() && back.is_empty() && accepted.is_empty());
     }
 
     /// A resource named again after its discard-into-read entry: cleared
@@ -5292,15 +5850,15 @@ mod tests {
         ];
         let mut scratch = BatchScratch::new();
         assert!(
-            zero_plan(&textures, &[0], 16, |_| Err(()), &mut scratch).is_none(),
+            zero_plan(&textures, &[], &[0], 16, |_| Err(()), &mut scratch).is_none(),
             "the reserve failure drops the injection"
         );
-        assert!(zero_plan(&textures, &[0], 16, |_| Ok(()), &mut scratch).is_some());
+        assert!(zero_plan(&textures, &[], &[0], 16, |_| Ok(()), &mut scratch).is_some());
         assert_eq!(scratch.cleared, vec![0]);
         assert_eq!(scratch.then.len(), 1);
         assert_eq!(scratch.first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
         let calls = std::cell::Cell::new(0);
-        zero_plan(&textures, &[0], 0, |_| {
+        zero_plan(&textures, &[], &[0], 0, |_| {
             calls.set(calls.get() + 1);
             Ok(())
         }, &mut scratch)
@@ -5318,9 +5876,9 @@ mod tests {
         let planned = [tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1)];
         let failed = [tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0)];
         let mut scratch = BatchScratch::new();
-        assert!(zero_plan(&planned, &[0], 0, |_| Ok(()), &mut scratch).is_some());
+        assert!(zero_plan(&planned, &[], &[0], 0, |_| Ok(()), &mut scratch).is_some());
         assert_eq!(scratch.cleared, vec![0], "the planned call clears its pick");
-        assert!(zero_plan(&failed, &[0], 16, |_| Err(()), &mut scratch).is_none());
+        assert!(zero_plan(&failed, &[], &[0], 16, |_| Err(()), &mut scratch).is_none());
         assert!(scratch.cleared.is_empty(), "the failure leaves no clear behind");
         assert!(scratch.then.is_empty(), "the failure leaves no restore behind");
         assert!(scratch.first.is_empty(), "the failure leaves no rewritten entries behind");
@@ -5366,8 +5924,13 @@ mod tests {
         let (there, back) = (there[0], back[0]);
         assert_eq!((there.resource as usize, back.resource as usize), (0x1000, 0x1000));
         assert_eq!((there.layout, back.layout), ([LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST], [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]));
-        assert_eq!((there.sync, back.sync), ([SYNC_ALIAS_WRITERS, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
-        assert_eq!((there.access, back.access), ([ACCESS_NO_ACCESS, ACCESS_COPY_DEST], [ACCESS_COPY_DEST, textures[4].access[1]]));
+        let expected_pre_sync = if textures[4].sync[1] == SYNC_ALL {
+            SYNC_ALL
+        } else {
+            textures[4].sync[1] | SYNC_ALIAS_WRITERS
+        };
+        assert_eq!((there.sync, back.sync), ([expected_pre_sync, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
+        assert_eq!((there.access, back.access), ([textures[4].access[1], ACCESS_COPY_DEST], [ACCESS_COPY_DEST, textures[4].access[1]]));
         assert_eq!((there.flags, back.flags), (0, 0), "the zeros are not discarded");
     }
 
@@ -5670,6 +6233,100 @@ mod tests {
         assert_eq!(sanitized.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE]);
         assert_eq!(sanitized.offset, 0);
         assert_eq!(sanitized.size, u64::MAX);
+    }
+
+    #[test]
+    fn card_copy_sources_wait_for_buffer_writers_and_never_drain_everything() {
+        for g in [CARD_COPY_SOURCE, CARD_COPY_SOURCE_DONE] {
+            assert_eq!(g.sync[0] & SYNC_ALL, 0);
+            assert_eq!(g.sync[1] & SYNC_ALL, 0);
+            assert!(g.access[0] != ACCESS_COMMON && g.access[1] != ACCESS_COMMON);
+        }
+        assert_eq!(CARD_COPY_SOURCE.sync[1], SYNC_COPY);
+        assert_eq!(CARD_COPY_SOURCE.access[1], ACCESS_COPY_SOURCE);
+        assert_ne!(CARD_COPY_SOURCE.access[0] & ACCESS_UNORDERED_ACCESS, 0);
+        assert_ne!(CARD_COPY_SOURCE.sync[0] & SYNC_CLEAR_UAV, 0);
+        assert_eq!(CARD_COPY_SOURCE_DONE.sync, [CARD_COPY_SOURCE.sync[1], CARD_COPY_SOURCE.sync[0]]);
+        assert_eq!(CARD_COPY_SOURCE_DONE.access, [CARD_COPY_SOURCE.access[1], CARD_COPY_SOURCE.access[0]]);
+        // On a compute list the shading bit becomes compute shading, the rest kept.
+        let c = sanitize_compute_global(CARD_COPY_SOURCE);
+        assert_ne!(c.sync[0] & SYNC_COMPUTE_SHADING, 0);
+        assert_eq!(c.access, CARD_COPY_SOURCE.access);
+    }
+
+    #[test]
+    fn a_pooled_texture_with_unordered_access_alone_is_made_clearable() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        const DENY_SHADER_RESOURCE: u32 = 8;
+        const R11G11B10: u32 = 26;
+        const RGBA8_TYPELESS: u32 = 27;
+        let any = |_: u32| true;
+        assert!(clearable_with(UNORDERED, R11G11B10, 1, any));
+        assert!(clearable_with(UNORDERED | DENY_SHADER_RESOURCE, R11G11B10, 1, any));
+        assert!(!clearable_with(TARGET | UNORDERED, R11G11B10, 1, any));
+        assert!(!clearable_with(DEPTH | UNORDERED, 40, 1, any));
+        assert!(!clearable_with(0, R11G11B10, 1, any));
+        assert!(!clearable_with(UNORDERED, R11G11B10, 4, any));
+        assert!(!clearable_with(UNORDERED, RGBA8_TYPELESS, 1, any));
+        assert!(!clearable_with(UNORDERED, R11G11B10, 1, |_| false));
+    }
+
+    #[test]
+    fn card_copy_scoped_barriers_target_only_source_and_constants() {
+        assert!(parse_default_on_switch(None));
+        assert!(parse_default_on_switch(Some("")));
+        assert!(parse_default_on_switch(Some("1")));
+        assert!(!parse_default_on_switch(Some("0")));
+        assert!(!parse_default_on_switch(Some("off")));
+        assert!(!parse_default_on_switch(Some("false")));
+        assert!(!parse_default_on_switch(Some("no")));
+
+        let src = 0x1000 as *mut core::ffi::c_void;
+        let dst = 0x2000 as *mut core::ffi::c_void;
+
+        // First copy on DIRECT (`readable == false`): only source barrier before, both after.
+        let before_first = card_copy::before_copy(false, Some(src), dst, false);
+        assert_eq!(before_first.as_slice().len(), 1);
+        assert_eq!(before_first.as_slice()[0].resource, src);
+        assert_eq!(before_first.as_slice()[0].sync, [SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY]);
+        assert_eq!(
+            before_first.as_slice()[0].access,
+            [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]
+        );
+
+        // Subsequent copy on DIRECT (`readable == true`): both constants and source before.
+        let before_next = card_copy::before_copy(false, Some(src), dst, true);
+        assert_eq!(before_next.as_slice().len(), 2);
+        assert_eq!(before_next.as_slice()[0].resource, dst);
+        assert_eq!(before_next.as_slice()[0].sync, [SYNC_ALL_SHADING, SYNC_COPY]);
+        assert_eq!(
+            before_next.as_slice()[0].access,
+            [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]
+        );
+        assert_eq!(before_next.as_slice()[1].resource, src);
+
+        // Compute queue uses COMPUTE_SHADING (never ALL_SHADING / DRAW) so D3D12 Debug Layer stays clean.
+        let before_cs = card_copy::before_copy(true, Some(src), dst, true);
+        let after_cs = card_copy::after_copy(true, Some(src), dst);
+        for b in before_cs.as_slice().iter().chain(after_cs.as_slice().iter()) {
+            assert_eq!(b.sync[0] & SYNC_ALL, 0);
+            assert_eq!(b.sync[1] & SYNC_ALL, 0);
+            assert_eq!(b.sync[0] & SYNC_ALL_SHADING, 0);
+            assert_eq!(b.sync[1] & SYNC_ALL_SHADING, 0);
+            assert_eq!(b.offset, 0);
+            assert_eq!(b.size, u64::MAX);
+        }
+        assert_eq!(after_cs.as_slice().len(), 2);
+        assert_eq!(after_cs.as_slice()[0].resource, dst);
+        assert_eq!(after_cs.as_slice()[0].sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(after_cs.as_slice()[1].resource, src);
+
+        // When `source` is None (sync=false), only `constants` is transitioned.
+        assert_eq!(card_copy::before_copy(false, None, dst, false).as_slice().len(), 0);
+        assert_eq!(card_copy::before_copy(false, None, dst, true).as_slice().len(), 1);
+        assert_eq!(card_copy::after_copy(false, None, dst).as_slice().len(), 1);
     }
 }
 

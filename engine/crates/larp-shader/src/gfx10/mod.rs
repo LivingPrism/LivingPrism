@@ -75,6 +75,9 @@ pub struct CodeFeatures {
     pub perm_or_indexed_vgpr: bool,
     pub backward_branch: bool,
     pub readfirstlane: bool,
+    /// Two or more returning LDS counter atomics (`ds_add_rtn_u32` / `ds_sub_rtn_u32`),
+    /// which may trigger one-wave lane pairing (`LARP_LDS_PAIRS`) on 32-lane hosts.
+    pub lds_counter_pairs: bool,
 }
 
 impl CodeFeatures {
@@ -83,10 +86,15 @@ impl CodeFeatures {
         perm_or_indexed_vgpr: true,
         backward_branch: true,
         readfirstlane: true,
+        lds_counter_pairs: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch && self.readfirstlane
+        self.bvh
+            && self.perm_or_indexed_vgpr
+            && self.backward_branch
+            && self.readfirstlane
+            && self.lds_counter_pairs
     }
 }
 
@@ -95,6 +103,7 @@ impl CodeFeatures {
 /// [`CodeFeatures::ALL`].
 pub fn scan_features(code: &[u8]) -> CodeFeatures {
     let mut features = CodeFeatures::default();
+    let mut lds_rtn_counters = 0u8;
     let res = walk_code(code, |inst, flow| {
         let name = inst.name();
         if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
@@ -113,6 +122,14 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
         }
         if name == Some("v_readfirstlane_b32") {
             features.readfirstlane = true;
+        }
+        if inst.encoding == Encoding::Ds
+            && matches!(name, Some("ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+        {
+            lds_rtn_counters = lds_rtn_counters.saturating_add(1);
+            if lds_rtn_counters >= 2 {
+                features.lds_counter_pairs = true;
+            }
         }
         features.is_all()
     });
@@ -591,6 +608,21 @@ mod tests {
         assert_eq!(
             scan_features(&rfl),
             CodeFeatures { readfirstlane: true, ..CodeFeatures::default() }
+        );
+
+        // One ds_add_rtn_u32 is not enough; two returning LDS counter atomics set `lds_counter_pairs`.
+        let one_ds_rtn = to_bytes(&[0xD800_0000 | (0x20 << 18), 0, 0xBF81_0000]);
+        assert_eq!(scan_features(&one_ds_rtn), CodeFeatures::default());
+        let two_ds_rtn = to_bytes(&[
+            0xD800_0000 | (0x20 << 18),
+            0,
+            0xD800_0000 | (0x21 << 18),
+            0,
+            0xBF81_0000,
+        ]);
+        assert_eq!(
+            scan_features(&two_ds_rtn),
+            CodeFeatures { lds_counter_pairs: true, ..CodeFeatures::default() }
         );
 
         // Fail-closed on empty, unaligned, truncated, or overlapping-instruction code.

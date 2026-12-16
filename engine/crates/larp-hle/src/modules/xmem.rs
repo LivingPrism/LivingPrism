@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+pub mod low_hold;
+pub use low_hold::{before_device as hold_low_memory_before_device, hold as hold_low_memory};
+
 const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
@@ -293,11 +296,6 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
-/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
-/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
-/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
-static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
-
 /// The end of the low 4 GiB.
 const LOW_END: usize = 1 << 32;
 
@@ -557,63 +555,15 @@ fn release_all_kept_low() -> bool {
     true
 }
 
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
-/// 4 GiB before the host D3D12 device is created. Skipped automatically when
-/// [`keep_low_memory`] already holds the low 4 GiB (zero double-reserve).
-/// Released automatically if a 32-bit `XMemVirtualAlloc` needs the space.
+/// Reserves a 185–512 MiB low-4 GiB placeholder run (`low_hold::before_device`,
+/// `LARP_LOW_HOLD`, default ON) before the host D3D12 device is created.
+/// Skipped automatically when [`keep_low_memory`] already holds the entire low
+/// 4 GiB (zero double-reserve).
 pub fn reserve_low4g_cushion() {
     if KEEPING_LOW.load(Ordering::Acquire) {
         return;
     }
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
-        return;
-    }
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
-    };
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256, 128, 64] {
-        // SAFETY: reserves virtual address space only (no commit).
-        let at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                mb * MIB,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-                &mut parameter,
-                1,
-            )
-        };
-        if !at.is_null() {
-            *slot = Some(at as usize);
-            tracing::info!(
-                at = format_args!("{at:p}"),
-                size_mb = mb,
-                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
-            );
-            return;
-        }
-    }
-}
-
-fn release_low4g_cushion() -> bool {
-    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(at) = slot.take() else {
-        return false;
-    };
-    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
-    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
-    tracing::info!(
-        at = format_args!("{at:#x}"),
-        "xmem: released low-4GiB cushion for 32-bit title allocation"
-    );
-    true
+    low_hold::before_device();
 }
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
@@ -695,17 +645,10 @@ pub extern "system" fn XMemVirtualAlloc(
         // Explicit title address: release any overlapping kept low-4GiB placeholders first.
         give_back_kept(base as usize, size);
     }
-    // Serve 32-bit reservations from kept low-4GiB placeholders when active.
-    let kept_at = if constrained && highest < LOW_END {
-        from_kept(size, requirements.Alignment, kind, protect)
-    } else {
-        None
-    };
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let mut at = match kept_at {
-        Some(ptr) => ptr,
-        None => unsafe {
+    let mut place = || {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
             VirtualAlloc2(
                 GetCurrentProcess(),
                 base,
@@ -719,25 +662,32 @@ pub extern "system" fn XMemVirtualAlloc(
                 },
                 constrained.into(),
             )
-        },
+        }
     };
-    if at.is_null()
-        && constrained
-        && flags & ADDRESS_32BIT != 0
-        && (release_low4g_cushion() || release_all_kept_low())
+    let low = constrained && flags & ADDRESS_32BIT != 0;
+    // Fast zero-race path: transfer a low-4 GiB placeholder directly from
+    // `low_hold` (e.g. the title's 185 MiB descriptor heap), otherwise serve
+    // from kept low-4 GiB placeholders when active, else allocate from the host.
+    let mut at = if low
+        && kind == MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+        && protect == PAGE_NOACCESS
+        && requirements.Alignment == 0
+        && let Some(ptr) = low_hold::take_placeholder(size)
     {
-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB range.
-        at = unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                base,
-                size,
-                kind,
-                protect,
-                &mut parameter,
-                1,
-            )
-        };
+        ptr as *mut c_void
+    } else if constrained
+        && highest < LOW_END
+        && let Some(ptr) = from_kept(size, requirements.Alignment, kind, protect)
+    {
+        ptr
+    } else {
+        place()
+    };
+    if at.is_null() {
+        at = low_hold::serve(base as usize, size, low, &mut place);
+    }
+    if at.is_null() && low && release_all_kept_low() {
+        at = place();
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
@@ -753,7 +703,8 @@ pub extern "system" fn XMemVirtualAlloc(
             %error,
             "XMemVirtualAlloc: failed"
         );
-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
+        if low {
+            low_hold::refused(size);
             log_low4g_map();
         }
     } else if base.is_null() {

@@ -624,6 +624,84 @@ enum Why {
     NoHeap,
 }
 
+/// Policy for members kept apart with memory of their own in the pack
+/// (`LARP_ALIAS_OWN`: unset, `history`, DXGI format numbers comma/space
+/// separated, or empty/`0`/`off`).
+///
+/// - Unset (`Default`): preserves LivingPrism's pairwise float/HDR alias
+///   isolation (`incompatible_float_alias` / `incompatible_tiled_2d_pair`)
+///   with no extra whole-format isolation.
+/// - `history` (adapted from Kelvaroq `alias_pool/rules/history.rs` via
+///   `sousa_alias_history.patch`): isolates `R11G11B10_FLOAT` non-depth UAV
+///   multi-mip colour-history chains (`MipLevels > 1` or full-chain `MipLevels == 0`),
+///   letting single-mip / RT-only `R11G11B10_FLOAT` transients alias cleanly.
+/// - DXGI format numbers (e.g. `26` or `26, 10`): keeps every member of those
+///   formats apart with memory of its own in the pack.
+/// - Empty (`""`) / `0` / `off`: keeps no extra formats apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnPolicy {
+    Default,
+    Formats(Vec<i32>),
+    History,
+}
+
+fn own_formats(asked: &str) -> Vec<i32> {
+    asked
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter_map(|t| t.parse::<i32>().ok().filter(|&n| n > 0))
+        .collect()
+}
+
+fn own_policy(asked: Option<&str>) -> OwnPolicy {
+    let Some(raw) = asked else {
+        // Default to narrowed R11G11B10_FLOAT multi-mip colour-history isolation
+        // (verified -204 MB VRAM & spotless waterlines on RX 9070 XT).
+        return OwnPolicy::History;
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("history") {
+        return OwnPolicy::History;
+    }
+    if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("none") {
+        return OwnPolicy::Default;
+    }
+    OwnPolicy::Formats(own_formats(trimmed))
+}
+
+fn is_colour_history(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Format != DXGI_FORMAT_R11G11B10_FLOAT {
+        return false;
+    }
+    let has_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
+    let has_depth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0;
+    has_uav && !has_depth && (desc.MipLevels > 1 || (desc.MipLevels == 0 && desc.Width.max(u64::from(desc.Height)) > 1))
+}
+
+fn own_member(desc: &D3D12_RESOURCE_DESC) -> bool {
+    static OWN: std::sync::OnceLock<OwnPolicy> = std::sync::OnceLock::new();
+    match OWN.get_or_init(|| {
+        let policy = own_policy(std::env::var("LARP_ALIAS_OWN").ok().as_deref());
+        match &policy {
+            OwnPolicy::Default => {}
+            OwnPolicy::History => {
+                tracing::info!("alias pool: isolating R11G11B10_FLOAT colour-history chains (LARP_ALIAS_OWN=history)");
+            }
+            OwnPolicy::Formats(list) => {
+                tracing::info!(formats = ?list, "alias pool: custom own-memory format list (LARP_ALIAS_OWN)");
+            }
+        }
+        policy
+    }) {
+        OwnPolicy::Default => false,
+        OwnPolicy::Formats(list) => list.contains(&desc.Format.0),
+        OwnPolicy::History => is_colour_history(desc),
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -760,10 +838,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 in_tiles.is_some() && m.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D,
             )
         };
-        for &page in &its {
-            by_page.entry(page).or_default().push(ones.len());
+        // A member kept apart (`LARP_ALIAS_OWN`) shares no page here: memory of
+        // its own in the pack (on both placed and tiled layouts).
+        let apart = own_member(&m.desc);
+        if !apart {
+            for &page in &its {
+                by_page.entry(page).or_default().push(ones.len());
+            }
         }
-        pages_of.push(its);
+        pages_of.push(if apart { Vec::new() } else { its });
         let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
         let spans = pages[first..]
             .iter()
@@ -882,44 +965,30 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         placed.push((0, top * PAGE as u64, usize::MAX));
         (offsets, vec![placed])
     } else if limit_overlap {
-        // Largest first, each at the lowest offset (0, or the end of one
-        // placed) where everything placed that it would overlap shares a page
-        // with it, by no more than the common-byte limit above.
-        let allow = |i: usize, j: usize| -> u64 {
-            let (a, b) = (&ones[i], &ones[j]);
-            let common = common[i][j];
-            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
-                return 0;
-            }
-            allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
-        };
-        let mut order: Vec<usize> = (0..ones.len()).collect();
-        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-        let mut offsets = vec![0u64; ones.len()];
-        for &i in &order {
-            let one = &ones[i];
-            let there = &mut placed[one.heap];
-            let at = ends[one.heap]
-                .iter()
-                .map(|&end| end.next_multiple_of(one.alignment))
-                .find(|&at| {
-                    there.iter().all(|&(from, to, j)| {
-                        to <= at
-                            || from >= at + one.size
-                            || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
-                    })
-                })
-                .unwrap_or(0);
-            offsets[i] = at;
-            there.push((at, at + one.size, i));
-            let end = at + one.size;
-            let ends = &mut ends[one.heap];
-            if let Err(spot) = ends.binary_search(&end) {
-                ends.insert(spot, end);
+        // Multi-strategy left-edge sweeps + bidirectional shaker compaction
+        // within each pair's common-byte overlap limit (never worse than
+        // largest-first first-fit).
+        let mut overlaps: Overlaps = HashMap::new();
+        for i in 0..ones.len() {
+            for j in (i + 1)..ones.len() {
+                if !shares[i][j] {
+                    continue;
+                }
+                let (a, b) = (&ones[i], &ones[j]);
+                let c = common[i][j];
+                if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), c) {
+                    continue;
+                }
+                let lim = allowed_overlap(c, a.bytes, a.size, b.bytes, b.size);
+                if lim > 0 {
+                    overlaps.insert((i, j), lim);
+                }
             }
         }
+        let mut order: Vec<usize> = (0..ones.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+        let specs: Vec<(u64, u64, usize)> = ones.iter().map(|o| (o.size, o.alignment, o.heap)).collect();
+        let (placed, offsets) = pack_members_best(&specs, &order, &overlaps, heaps_n);
         (offsets, placed)
     } else {
         let packed: Vec<Packed> = ones
@@ -974,11 +1043,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
+    // The console's own footprint: the distinct physical pages the title maps under the reservation.
+    let physical = pages.iter().map(|p| p.1).collect::<HashSet<_>>().len() as u64 * PAGE as u64;
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
-         them share a page",
+         own each, {} MB in {} heap(s) of {} (the title's physical pages: {} MB across {} address pages), members \
+         overlapping only where the title has them share a page",
         range.0,
         range.1 - range.0,
         ones.len(),
@@ -987,7 +1058,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held >> 20,
         heaps.len(),
         if tiled { "tiles" } else { "placed resources" },
-        (by_page.len() * PAGE) >> 20,
+        physical >> 20,
+        pages.len(),
     );
     let places = ones
         .iter()
@@ -1150,6 +1222,333 @@ fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec
         }
     }
     (offsets, placed)
+}
+
+/// Pairwise maximum allowed host byte overlap for placed alias-pool packing.
+type Overlaps = HashMap<(usize, usize), u64>;
+
+/// Baseline largest-first first-fit packer within pairwise overlap limits,
+/// kept for unit-test comparison against [`pack_members_best`].
+#[cfg(test)]
+fn pack_members(
+    specs: &[(u64, u64, usize)],
+    order: &[usize],
+    overlaps: &Overlaps,
+    heaps_n: usize,
+) -> (Vec<Vec<(u64, u64, usize)>>, Vec<u64>) {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut offsets = vec![0u64; specs.len()];
+    let mut forbidden = Vec::new();
+    for &i in order {
+        let (size, alignment, heap) = specs[i];
+        let align = alignment.max(1);
+        let there = &mut placed[heap];
+        forbidden.clear();
+        for &(from, to, j) in there.iter() {
+            let lim = overlaps.get(&(i.min(j), i.max(j))).copied().unwrap_or(0);
+            if lim < size.min(to - from) {
+                forbidden.push((from.saturating_add(lim).saturating_add(1).saturating_sub(size), to - lim));
+            }
+        }
+        forbidden.sort_unstable();
+        let mut at = 0u64;
+        for &(from, to) in forbidden.iter() {
+            if at < from {
+                break;
+            }
+            if at < to {
+                at = to.next_multiple_of(align);
+            }
+        }
+        offsets[i] = at;
+        there.push((at, at + size, i));
+    }
+    (placed, offsets)
+}
+
+#[derive(Clone, Copy)]
+enum LeftEdgeTie {
+    DegAsc,
+    TotOvAsc,
+    OvPlacedDesc,
+    SizeAsc,
+}
+
+/// Compact per-heap view of member sizes, alignments, and pairwise overlap limits.
+struct HeapPacker<'a> {
+    global: Vec<usize>,
+    sizes: Vec<u64>,
+    aligns: Vec<u64>,
+    adj: Vec<Vec<(usize, u64)>>,
+    dense: Option<Vec<u64>>,
+    overlaps: &'a Overlaps,
+}
+
+impl<'a> HeapPacker<'a> {
+    fn new(specs: &[(u64, u64, usize)], heap_members: Vec<usize>, overlaps: &'a Overlaps) -> Self {
+        let m = heap_members.len();
+        let mut sizes = Vec::with_capacity(m);
+        let mut aligns = Vec::with_capacity(m);
+        let mut to_local = HashMap::with_capacity(m);
+        for (local, &g) in heap_members.iter().enumerate() {
+            sizes.push(specs[g].0);
+            aligns.push(specs[g].1.max(1));
+            to_local.insert(g, local);
+        }
+        let mut adj = vec![Vec::new(); m];
+        let mut dense = (m <= 2048).then(|| vec![0u64; m * m]);
+        for (&(gi, gj), &lim) in overlaps {
+            if lim == 0 {
+                continue;
+            }
+            if let (Some(&li), Some(&lj)) = (to_local.get(&gi), to_local.get(&gj))
+                && li != lj
+            {
+                adj[li].push((lj, lim));
+                adj[lj].push((li, lim));
+                if let Some(mat) = dense.as_mut() {
+                    mat[li * m + lj] = lim;
+                    mat[lj * m + li] = lim;
+                }
+            }
+        }
+        Self { global: heap_members, sizes, aligns, adj, dense, overlaps }
+    }
+
+    #[inline]
+    fn limit(&self, li: usize, lj: usize) -> u64 {
+        if let Some(mat) = &self.dense {
+            mat[li * self.sizes.len() + lj]
+        } else {
+            let (gi, gj) = (self.global[li], self.global[lj]);
+            self.overlaps.get(&(gi.min(gj), gi.max(gj))).copied().unwrap_or(0)
+        }
+    }
+
+    /// Pack a given sequence of local indices onto an existing placement list using lowest aligned first-fit.
+    fn pack_into(&self, seq: &[usize], placed: &mut Vec<(u64, u64, usize)>, forbidden: &mut Vec<(u64, u64)>) -> u64 {
+        let mut max_end = placed.iter().map(|p| p.1).max().unwrap_or(0);
+        for &li in seq {
+            let size = self.sizes[li];
+            let align = self.aligns[li];
+            forbidden.clear();
+            for &(from, to, lj) in placed.iter() {
+                let lim = self.limit(li, lj);
+                if lim < size.min(to - from) {
+                    forbidden.push((from.saturating_add(lim).saturating_add(1).saturating_sub(size), to - lim));
+                }
+            }
+            forbidden.sort_unstable();
+            let mut at = 0u64;
+            for &(from, to) in forbidden.iter() {
+                if at < from {
+                    break;
+                }
+                if at < to {
+                    at = to.next_multiple_of(align);
+                }
+            }
+            let end = at + size;
+            placed.push((at, end, li));
+            max_end = max_end.max(end);
+        }
+        max_end
+    }
+
+    /// Left-edge sweep: at each step, place the unplaced member with the lowest currently valid offset,
+    /// breaking ties according to `tie`.
+    fn left_edge(&self, subset: &[usize], tie: LeftEdgeTie) -> (u64, Vec<(u64, u64, usize)>) {
+        let m = self.sizes.len();
+        let k = subset.len();
+        let mut rem: Vec<usize> = subset.to_vec();
+        let mut in_rem = vec![false; m];
+        for &li in &rem {
+            in_rem[li] = true;
+        }
+        let mut forb: Vec<Vec<(u64, u64)>> = vec![Vec::new(); m];
+        let mut low = vec![0u64; m];
+        let mut ov_placed = vec![0u64; m];
+        let deg: Vec<usize> = self.adj.iter().map(Vec::len).collect();
+        let tot_ov: Vec<u64> = self.adj.iter().map(|v| v.iter().map(|&(_, lim)| lim).sum()).collect();
+        let mut placed = Vec::with_capacity(k);
+        let mut max_end = 0u64;
+
+        let compute_low = |fs: &mut Vec<(u64, u64)>, align: u64| -> u64 {
+            if fs.is_empty() {
+                return 0;
+            }
+            fs.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..fs.len() {
+                let (f0, f1) = fs[read];
+                if write > 0 && f0 <= fs[write - 1].1 {
+                    fs[write - 1].1 = fs[write - 1].1.max(f1);
+                } else {
+                    fs[write] = (f0, f1);
+                    write += 1;
+                }
+            }
+            fs.truncate(write);
+            let mut at = 0u64;
+            for &(f0, f1) in fs.iter() {
+                if at < f0 {
+                    break;
+                }
+                if at < f1 {
+                    at = f1.next_multiple_of(align);
+                }
+            }
+            at
+        };
+
+        while !rem.is_empty() {
+            let best_pos = (0..rem.len())
+                .min_by_key(|&pos| {
+                    let li = rem[pos];
+                    let lo = low[li];
+                    let sz = self.sizes[li];
+                    match tie {
+                        LeftEdgeTie::DegAsc => (lo, deg[li] as u64, u64::MAX - sz, li),
+                        LeftEdgeTie::TotOvAsc => (lo, tot_ov[li], u64::MAX - sz, li),
+                        LeftEdgeTie::OvPlacedDesc => (lo, u64::MAX - ov_placed[li], u64::MAX - sz, li),
+                        LeftEdgeTie::SizeAsc => (lo, sz, 0, li),
+                    }
+                })
+                .unwrap();
+            let li = rem.swap_remove(best_pos);
+            in_rem[li] = false;
+            let at = low[li];
+            let si = self.sizes[li];
+            let to = at + si;
+            placed.push((at, to, li));
+            max_end = max_end.max(to);
+
+            for &(lj, lim) in &self.adj[li] {
+                if in_rem[lj] {
+                    ov_placed[lj] = ov_placed[lj].saturating_add(lim);
+                }
+            }
+            for &lj in &rem {
+                let sj = self.sizes[lj];
+                let lim = self.limit(li, lj);
+                if lim < si.min(sj) {
+                    let f0 = at.saturating_add(lim).saturating_add(1).saturating_sub(sj);
+                    let f1 = to - lim;
+                    forb[lj].push((f0, f1));
+                    if f0 <= low[lj] && low[lj] < f1 {
+                        low[lj] = compute_low(&mut forb[lj], self.aligns[lj]);
+                    }
+                }
+            }
+        }
+        (max_end, placed)
+    }
+
+    /// Bidirectional compaction: flip the layout around its high-water mark and re-pack left-to-right.
+    fn shaker_compact(&self, mut cur: Vec<(u64, u64, usize)>, mut best_end: u64) -> (u64, Vec<(u64, u64, usize)>) {
+        let mut order = Vec::with_capacity(cur.len());
+        let mut candidate = Vec::with_capacity(cur.len());
+        let mut forbidden = Vec::with_capacity(cur.len());
+        for _ in 0..6 {
+            order.clear();
+            cur.sort_unstable_by_key(|&(_, to, li)| (best_end.saturating_sub(to), std::cmp::Reverse(self.sizes[li]), li));
+            order.extend(cur.iter().map(|&(_, _, li)| li));
+            candidate.clear();
+            let e1 = self.pack_into(&order, &mut candidate, &mut forbidden);
+            if e1 < best_end {
+                best_end = e1;
+                std::mem::swap(&mut cur, &mut candidate);
+            } else {
+                order.clear();
+                candidate.sort_unstable_by_key(|&(_, to, li)| (e1.saturating_sub(to), std::cmp::Reverse(self.sizes[li]), li));
+                order.extend(candidate.iter().map(|&(_, _, li)| li));
+                let mut back = Vec::with_capacity(cur.len());
+                let e2 = self.pack_into(&order, &mut back, &mut forbidden);
+                if e2 < best_end {
+                    best_end = e2;
+                    cur = back;
+                } else {
+                    break;
+                }
+            }
+        }
+        (best_end, cur)
+    }
+}
+
+/// Pack each heap using deterministic left-edge sweeps with bidirectional compaction,
+/// keeping the tightest layout (and never worse than largest-first first-fit).
+fn pack_members_best(
+    specs: &[(u64, u64, usize)],
+    order: &[usize],
+    overlaps: &Overlaps,
+    heaps_n: usize,
+) -> (Vec<Vec<(u64, u64, usize)>>, Vec<u64>) {
+    let mut by_heap: Vec<Vec<usize>> = vec![Vec::new(); heaps_n];
+    for &i in order {
+        by_heap[specs[i].2].push(i);
+    }
+    let mut placed_all: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut offsets = vec![0u64; specs.len()];
+
+    for (h, heap_members) in by_heap.into_iter().enumerate() {
+        if heap_members.is_empty() {
+            continue;
+        }
+        let packer = HeapPacker::new(specs, heap_members, overlaps);
+        let m = packer.sizes.len();
+        let all_seq: Vec<usize> = (0..m).collect();
+        let mut shared = Vec::with_capacity(m);
+        let mut isolated = Vec::new();
+        for li in 0..m {
+            if packer.adj[li].is_empty() {
+                isolated.push(li);
+            } else {
+                shared.push(li);
+            }
+        }
+
+        // Baseline: original largest-first first-fit over all members in this heap.
+        let mut forbidden = Vec::with_capacity(m);
+        let mut best_placed = Vec::with_capacity(m);
+        let mut best_end = packer.pack_into(&all_seq, &mut best_placed, &mut forbidden);
+
+        if !shared.is_empty() {
+            let mut best_shared_end = u64::MAX;
+            let mut best_shared = Vec::new();
+            for tie in [LeftEdgeTie::DegAsc, LeftEdgeTie::TotOvAsc, LeftEdgeTie::OvPlacedDesc, LeftEdgeTie::SizeAsc] {
+                let (e, p) = packer.left_edge(&shared, tie);
+                let (e, p) = packer.shaker_compact(p, e);
+                if best_shared.is_empty() || e < best_shared_end {
+                    best_shared_end = e;
+                    best_shared = p;
+                }
+            }
+            // Also try shaker compaction on largest-first over `shared`.
+            let mut lf_shared = Vec::with_capacity(shared.len());
+            let lf_e = packer.pack_into(&shared, &mut lf_shared, &mut forbidden);
+            let (lf_e, lf_shared) = packer.shaker_compact(lf_shared, lf_e);
+            if lf_e < best_shared_end {
+                best_shared = lf_shared;
+            }
+            let total_end = packer.pack_into(&isolated, &mut best_shared, &mut forbidden);
+            if total_end < best_end {
+                best_end = total_end;
+                best_placed = best_shared;
+            }
+        }
+
+        let _ = best_end;
+        let out = &mut placed_all[h];
+        out.reserve(best_placed.len());
+        for (from, to, li) in best_placed {
+            let g = packer.global[li];
+            offsets[g] = from;
+            out.push((from, to, g));
+        }
+    }
+
+    (placed_all, offsets)
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -1714,6 +2113,84 @@ mod overlap_tests {
         // A second pass with unchanged placement/ranges extracts nothing.
         assert!(s.take_stale(2, &live, 14).is_empty());
     }
+
+    #[test]
+    fn pack_members_best_respects_limits_and_never_regresses() {
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let n = 64;
+        let mut specs = Vec::new();
+        let mut overlaps = Overlaps::new();
+        for i in 0..n {
+            specs.push(((next() % 48 + 1) * 4, 1 << (next() % 3), (next() % 2) as usize));
+            for j in (i + 1)..n {
+                // Leave some members isolated (~15% isolated via i % 7 != 0).
+                if i % 7 != 0 && j % 7 != 0 && next() % 4 == 0 {
+                    overlaps.insert((i, j), (next() % 32 + 1) * 4);
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(specs[i].0), i));
+
+        let (base_placed, _) = pack_members(&specs, &order, &overlaps, 2);
+        let (best_placed, best_offsets) = pack_members_best(&specs, &order, &overlaps, 2);
+
+        for h in 0..2 {
+            let base_top = base_placed[h].iter().map(|p| p.1).max().unwrap_or(0);
+            let best_top = best_placed[h].iter().map(|p| p.1).max().unwrap_or(0);
+            assert!(best_top <= base_top, "heap {h}: best {best_top} > base {base_top}");
+            for (idx, &(fr1, to1, i)) in best_placed[h].iter().enumerate() {
+                assert_eq!(best_offsets[i], fr1);
+                assert_eq!(to1 - fr1, specs[i].0);
+                assert_eq!(fr1 % specs[i].1, 0);
+                for &(fr2, to2, j) in &best_placed[h][idx + 1..] {
+                    let ov = to1.min(to2).saturating_sub(fr1.max(fr2));
+                    let lim = overlaps.get(&(i.min(j), i.max(j))).copied().unwrap_or(0);
+                    assert!(ov <= lim, "overlap violation ({i},{j}): {ov} > {lim}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn own_policy_supports_default_history_and_explicit_formats() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+
+        assert_eq!(own_policy(None), OwnPolicy::History);
+        assert_eq!(own_policy(Some("default")), OwnPolicy::Default);
+        assert_eq!(own_policy(Some("")), OwnPolicy::Formats(Vec::new()));
+        assert_eq!(own_policy(Some("0")), OwnPolicy::Formats(Vec::new()));
+        assert_eq!(own_policy(Some("26, 10 x")), OwnPolicy::Formats(vec![26, 10]));
+        assert_eq!(own_policy(Some("history")), OwnPolicy::History);
+        assert_eq!(own_policy(Some(" HISTORY ")), OwnPolicy::History);
+
+        let mut history_tex = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1088,
+            MipLevels: 6,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(is_colour_history(&history_tex));
+        history_tex.MipLevels = 0;
+        assert!(is_colour_history(&history_tex));
+        history_tex.MipLevels = 1;
+        assert!(!is_colour_history(&history_tex));
+        history_tex.MipLevels = 6;
+        history_tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!is_colour_history(&history_tex));
+        history_tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(!is_colour_history(&history_tex));
+        assert!(!is_colour_history(&buffer_desc(PAGE as u64)));
+    }
 }
 
 #[cfg(test)]
@@ -1912,5 +2389,26 @@ mod tiled_layout_tests {
         assert!(maps[0].is_none(), "TEXTURE1D must be placed whole, never reserved-tiled");
         assert_eq!(maps[1].as_deref(), Some(&[0, 1][..]));
         assert_eq!(top, 2);
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
+    };
+
+    fn texture(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Flags: flags, ..Default::default() }
+    }
+
+    /// A member with the render target flag added to its unordered access goes to the targets' heap on a host whose
+    /// heaps hold one kind (upstream #6604).
+    #[test]
+    fn a_member_with_the_render_target_flag_goes_to_the_targets_heap() {
+        let unordered = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(kind(&texture(unordered)), 1);
+        assert_eq!(kind(&texture(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0))), 0);
     }
 }

@@ -7,7 +7,11 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
 //! under `shaders/`), or the compiler; and a `.views` or `.interface` file
-//! beside a source of the same name is copied beside the output. A file that fails,
+//! beside a source of the same name is copied beside the output. A source
+//! that names `LARP_SUN_LEAF_ALPHA` (the twenty sun shadow traces, through
+//! `sun_leaf_alpha.hlsli`) is compiled once more with `-DLARP_SUN_LEAF_ALPHA=1`
+//! into `sun-leaf/` (and `sun-leaf/heap-2097152/`), which the layer loads when
+//! that switch is enabled (`shader_replace`). A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
 //!
@@ -48,8 +52,8 @@ fn source_commit() {
         let text = String::from_utf8(out.stdout).ok()?;
         (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
     };
-    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
-    for file in ["HEAD", "logs/HEAD"] {
+    // A commit, checkout, or staging change moves HEAD / logs/HEAD / index.
+    for file in ["HEAD", "logs/HEAD", "index"] {
         if let Some(path) = git(&["rev-parse", "--git-path", file]) {
             println!("cargo:rerun-if-changed={path}");
         }
@@ -306,8 +310,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    rt_counts: bool,
-    nvidia_user_zero: bool,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -329,11 +332,8 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
-    if rt_counts {
-        command.arg("-DLARP_RT_COUNTS=1");
-    }
-    if nvidia_user_zero {
-        command.arg("-DLARP_NVIDIA_USER_ZERO=1");
+    if let Some(define) = define {
+        command.arg(define);
     }
     let run = command
         .arg(from)
@@ -416,7 +416,7 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -463,6 +463,13 @@ fn replacements() {
         let uses_rt_counts = shader_sources::mentions(&source, &sources, "LARP_RT_COUNTS", &mut |include| {
             std::fs::read_to_string(include).ok()
         });
+        // The sun shadow traces' alpha test (`LARP_SUN_LEAF_ALPHA`, `sun_leaf_alpha.hlsli`): a source that
+        // names the define (itself or through an include) is compiled once more with it, into `sun-leaf/`,
+        // which the layer reads in place of the plain file where the switch is on (`shader_replace`). The
+        // plain file is compiled without the define, so it stays byte-identical to before the include.
+        let uses_sun_leaf = shader_sources::mentions(&source, &sources, "LARP_SUN_LEAF_ALPHA", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let is_graphics = !name.ends_with(".compute");
         let uses_nvidia_uz = is_graphics
@@ -471,29 +478,39 @@ fn replacements() {
             });
         let counted = out.join("rt-counts");
         let uz = out.join("nvidia-uz");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
+        let leaf = out.join("sun-leaf");
+        let counts_define = Some("-DLARP_RT_COUNTS=1");
+        let uz_define = Some("-DLARP_NVIDIA_USER_ZERO=1");
+        let leaf_define = Some("-DLARP_SUN_LEAF_ALPHA=1");
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&'static str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
         }))
-        .chain(uses_nvidia_uz.then(|| (uz.clone(), uses_layout.then_some(1_000_000), "-O3", false, true)))
+        .chain(uses_nvidia_uz.then(|| (uz.clone(), uses_layout.then_some(1_000_000), "-O3", uz_define)))
         .chain((uses_nvidia_uz && uses_layout).then(|| {
-            (uz.join("heap-2097152"), Some(2_097_152), "-O3", false, true)
+            (uz.join("heap-2097152"), Some(2_097_152), "-O3", uz_define)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true, false)))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true, false)))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", counts_define)))
+        .chain((uses_rt_counts && uses_layout).then(|| {
+            (counted.join("heap-2097152"), Some(2_097_152), "-O3", counts_define)
+        }))
+        .chain(uses_sun_leaf.then(|| (leaf.clone(), uses_layout.then_some(1_000_000), "-O3", leaf_define)))
+        .chain((uses_sun_leaf && uses_layout).then(|| {
+            (leaf.join("heap-2097152"), Some(2_097_152), "-O3", leaf_define)
+        }))
         .collect();
-        for (dir, heap_size, opt_flag, rt_counts, nvidia_user_zero) in variants {
+        for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts, nvidia_user_zero));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
         }
     }
     if !jobs.is_empty() {
@@ -508,10 +525,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts, nvidia_user_zero)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts, nvidia_user_zero) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

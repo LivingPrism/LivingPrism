@@ -147,8 +147,9 @@ const FRAMED_MOST: usize = 1 << 15;
 /// count ([`met_since`], [`changes_in`]).
 const LOG: usize = super::STREAM_HISTORY;
 // A single stale view can be rebuilt instead of scanning a large streaming burst for it
-// (GPL-3.0-or-later, ported from Project-Kovak / upstream #4910).
-const MET_LOOK: u64 = 4096;
+// (GPL-3.0-or-later, ported from Project-Kovak / upstream #4910; raised to 32768 to
+// match STREAM_HISTORY bursts and prevent spurious MetWhileMade draw-table rebuilds).
+const MET_LOOK: u64 = 32_768;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -977,28 +978,57 @@ struct Entry {
 }
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
+/// Entries covered by one bit of `Table::pending` (`4096 / 64 = 64` entries per bit).
+const GROUP: usize = PAGE / 64;
 
-/// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+/// Entries by index, in pages made at their first use, paired with a per-page
+/// 64-bit group bitmask (`pending`) so [`sweep_table_sparse`] visits only groups
+/// that actually hold a published view.
+struct Table {
+    pages: [OnceLock<Box<[Entry]>>; PAGES],
+    pending: [AtomicU64; PAGES],
+}
 
 impl Table {
+    const fn new() -> Self {
+        Self {
+            pages: [const { OnceLock::new() }; PAGES],
+            pending: [const { AtomicU64::new(0) }; PAGES],
+        }
+    }
+
     /// Entry `i`, its page made now if it is not yet; none past the table.
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let page = self
+            .pages
+            .get(i as usize / PAGE)?
+            .get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
         page.get(i as usize % PAGE)
     }
 
     /// Entry `i`, if its page is made.
     fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+        self.pages.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+    }
+
+    /// Marks the 64-entry group containing `i` as holding a published view so
+    /// [`sweep_table_sparse`] visits it. Must be called AFTER `e.used` is set.
+    #[inline]
+    fn mark(&self, i: u32) {
+        let idx = i as usize;
+        let page = idx / PAGE;
+        let group = (idx % PAGE) / GROUP;
+        if let Some(word) = self.pending.get(page) {
+            word.fetch_or(1u64 << group, Release);
+        }
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static TABLE: Table = Table::new();
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static PLACED_TABLE: Table = Table::new();
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1695,7 +1725,9 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new)
+        let prev = put_kept(e, &mut held, &kept, new);
+        TABLE.mark(i);
+        prev
     };
     drop(held);
     if let Some(old) = old {
@@ -1774,7 +1806,9 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new)
+        let prev = put_kept(e, &mut held, &kept, new);
+        PLACED_TABLE.mark(i);
+        prev
     };
     drop(held);
     if let Some(old) = old {
@@ -2093,7 +2127,22 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    /// A thread that made views exited (its last reference, or the sweep's,
+    /// let go): the slots it took and never used go back to the heap's free
+    /// list at once, and its set ends with it (upstream #6885). Before, the
+    /// registry held every thread's own for the run.
+    fn drop(&mut self) {
+        if !self.slots.is_empty()
+            && let Some(heap) = heap()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+/// Every thread's own, weakly: an exited thread's goes at the next sweep.
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2106,7 +2155,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2375,6 +2424,97 @@ fn claim_idle(e: &Entry, now: u64) -> Option<std::sync::MutexGuard<'_, Option<Ar
     Some(held)
 }
 
+fn parse_stage_sparse(val: Option<&str>) -> bool {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+/// Whether [`sweep`] uses the sparse 64-bit group bitmask sweep
+/// (`LARP_STAGE_SPARSE`, default ON; `=0` falls back to linear quarter-page
+/// [`sweep_table_incremental`]).
+fn stage_sparse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_stage_sparse(std::env::var("LARP_STAGE_SPARSE").ok().as_deref());
+        if !on {
+            tracing::info!("descriptor stage: sparse 64-bit group sweep disabled (LARP_STAGE_SPARSE=0)");
+        }
+        on
+    })
+}
+
+/// Sweeps only active 64-entry groups marked in `table.pending`, avoiding full
+/// 4096-entry linear page scans. Returns how many active groups were visited.
+fn sweep_table_sparse(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    now: u64,
+    retired: &mut Vec<Ended>,
+) -> usize {
+    let mut visited_groups = 0usize;
+    for p in 0..PAGES {
+        // Fast read-only check keeps untouched pages out of exclusive cache state.
+        if table.pending[p].load(Acquire) == 0 {
+            continue;
+        }
+        let Some(page) = table.pages[p].get() else { continue };
+        let mut bits = table.pending[p].swap(0, AcqRel);
+        if bits == 0 {
+            continue;
+        }
+        let mut again = 0u64;
+        while bits != 0 {
+            let g = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            visited_groups += 1;
+            let base = g * GROUP;
+            let mut keep_bit = false;
+            for offset in 0..GROUP {
+                let n = base + offset;
+                let e = &page[n];
+                let used = e.used.load(Relaxed);
+                if used == 0 {
+                    continue;
+                }
+                if used + IDLE_FRAMES >= now && e.key.load(Acquire) != 0 {
+                    keep_bit = true;
+                    continue;
+                }
+                let Some(mut held) = claim_idle(e, now) else {
+                    keep_bit = true;
+                    continue;
+                };
+                e.used.store(0, Relaxed);
+                // Its key cleared, then its place: it answers no more, and
+                // ends.
+                e.view.store(std::ptr::null_mut(), Release);
+                if let Some(kept) = held.take() {
+                    count(let_go);
+                    if kept.range.is_some()
+                        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    {
+                        ranged.remove((p * PAGE + n) as u32);
+                    }
+                    retired.push(Ended::Kept(kept));
+                }
+            }
+            if keep_bit {
+                again |= 1u64 << g;
+            }
+        }
+        if again != 0 {
+            table.pending[p].fetch_or(again, Release);
+        }
+    }
+    visited_groups
+}
+
 fn sweep_table_incremental(
     table: &Table,
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
@@ -2383,7 +2523,7 @@ fn sweep_table_incremental(
     now: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
-    let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
+    let alloc_count = table.pages.iter().filter(|p| p.get().is_some()).count();
     if alloc_count == 0 {
         return 0;
     }
@@ -2394,7 +2534,7 @@ fn sweep_table_incremental(
     for offset in 0..PAGES {
         let p = (start + offset) % PAGES;
         next_cursor = (p + 1) % PAGES;
-        let Some(page) = table.0[p].get() else { continue };
+        let Some(page) = table.pages[p].get() else { continue };
         for (n, e) in page.iter().enumerate() {
             let used = e.used.load(Relaxed);
             if used == 0 {
@@ -2442,11 +2582,16 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
+    let sparse = stage_sparse();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        if sparse {
+            sweep_table_sparse(table, ranged, let_go, now, &mut retired);
+        } else {
+            sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        }
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2470,7 +2615,20 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // The registry is let go before a mine is locked or its last strong
+    // reference dropped here: a thread can exit while the sweep holds it.
+    let mines: Vec<Arc<Mutex<Mine>>> = {
+        let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|entry| match entry.upgrade() {
+            Some(mine) => {
+                live.push(mine);
+                true
+            }
+            None => false,
+        });
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
@@ -2687,11 +2845,11 @@ pub(crate) fn line(frames: f64) {
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
-    for page in TABLE.0.iter().filter_map(OnceLock::get) {
+    for page in TABLE.pages.iter().filter_map(OnceLock::get) {
         kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
-    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
+    for page in PLACED_TABLE.pages.iter().filter_map(OnceLock::get) {
         kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
@@ -2915,7 +3073,7 @@ mod tests {
     }
 
     fn init_page(table: &Table, page_idx: usize) {
-        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let _ = table.pages[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
     }
 
     fn put_entry(
@@ -2941,11 +3099,12 @@ mod tests {
         *e.kept.lock().unwrap() = Some(kept);
         e.view.store(view_ptr, Release);
         e.key.store(key_val, Release);
+        table.mark(idx);
     }
 
     #[test]
     fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
-        let table = Table([const { OnceLock::new() }; PAGES]);
+        let table = Table::new();
         let ranged = Mutex::new(None);
         let cursor = AtomicUsize::new(0);
 
@@ -2990,8 +3149,8 @@ mod tests {
 
     #[test]
     fn sweep_skips_ranged_lock_when_range_none_and_batches_past_reaped_from() {
-        let table_a = Table([const { OnceLock::new() }; PAGES]);
-        let table_b = Table([const { OnceLock::new() }; PAGES]);
+        let table_a = Table::new();
+        let table_b = Table::new();
         let ranged_a = Mutex::new(None);
         let ranged_b = Mutex::new(None);
         let cursor_a = AtomicUsize::new(0);
@@ -3142,7 +3301,7 @@ mod tests {
 
     #[test]
     fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
-        let table = Table([const { OnceLock::new() }; PAGES]);
+        let table = Table::new();
         let ranged = Mutex::new(None);
         let idx = 7u32;
         let generation = 3u32;
@@ -3189,7 +3348,7 @@ mod tests {
 
     #[test]
     fn forgot_preserves_reused_entry_of_newer_generation() {
-        let table = Table([const { OnceLock::new() }; PAGES]);
+        let table = Table::new();
         let ranged = Mutex::new(None);
         let idx = 9u32;
         let old_gen = 3u32;
@@ -3244,7 +3403,7 @@ mod tests {
         const ROUNDS: usize = 128;
 
         // Baseline: full-table sweep + per-entry Order::retire_batch + unconditional ranged.lock().
-        let old_table = Table([const { OnceLock::new() }; PAGES]);
+        let old_table = Table::new();
         let old_ranged = Mutex::new(None);
         for p in 0..ALLOC_PAGES {
             init_page(&old_table, p);
@@ -3266,7 +3425,7 @@ mod tests {
             let t0 = Instant::now();
             let mut swept_pages = 0usize;
             let mut retired_n = 0usize;
-            for (p, page) in old_table.0.iter().enumerate() {
+            for (p, page) in old_table.pages.iter().enumerate() {
                 let Some(page) = page.get() else { continue };
                 swept_pages += 1;
                 for (n, e) in page.iter().enumerate() {
@@ -3302,7 +3461,7 @@ mod tests {
         }
 
         // Patched: quarter-page incremental sweep + batched Order::retire_batch.
-        let new_table = Table([const { OnceLock::new() }; PAGES]);
+        let new_table = Table::new();
         let new_ranged = Mutex::new(None);
         for p in 0..ALLOC_PAGES {
             init_page(&new_table, p);
@@ -3446,5 +3605,54 @@ mod tests {
         assert!(old.upgrade().is_some());
         drop(ended);
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn sparse_sweep_visits_only_marked_groups_and_rearms_live_entries() {
+        assert!(parse_stage_sparse(None));
+        assert!(parse_stage_sparse(Some("")));
+        assert!(parse_stage_sparse(Some("1")));
+        assert!(!parse_stage_sparse(Some("0")));
+        assert!(!parse_stage_sparse(Some("off")));
+        assert!(!parse_stage_sparse(Some("false")));
+        assert!(!parse_stage_sparse(Some("no")));
+
+        let table = Table::new();
+        let ranged = Mutex::new(None);
+        // Allocate 16 pages, but only populate 3 sparse groups across 2 pages.
+        for p in 0..16 {
+            init_page(&table, p);
+        }
+        let idle_a = (2 * PAGE + 5) as u32; // page 2, group 0
+        let live_b = (2 * PAGE + 10) as u32; // same group (page 2, group 0) — stays live!
+        let idle_c = (11 * PAGE + 3 * GROUP + 7) as u32; // page 11, group 3
+        let now = IDLE_FRAMES + 50;
+        put_entry(&table, &ranged, idle_a, 10, 1, Some((0x1000, 0x1100)));
+        put_entry(&table, &ranged, live_b, now, 2, Some((0x2000, 0x2100)));
+        put_entry(&table, &ranged, idle_c, 10, 3, None);
+
+        let mut retired = Vec::new();
+        let visited = sweep_table_sparse(&table, &ranged, N::LetGo, now, &mut retired);
+        assert_eq!(visited, 2, "must visit only the 2 active 64-entry groups, not 16 full pages");
+        assert_eq!(retired.len(), 2, "both idle entries must retire");
+        assert!(table.made(idle_a).unwrap().kept.lock().unwrap().is_none());
+        assert!(table.made(idle_c).unwrap().kept.lock().unwrap().is_none());
+        assert!(table.made(live_b).unwrap().kept.lock().unwrap().is_some());
+        // Page 11 group 3 bit cleared; page 2 group 0 bit re-armed because live_b remains.
+        assert_eq!(table.pending[11].load(Acquire), 0);
+        assert_eq!(table.pending[2].load(Acquire), 1u64 << 0);
+
+        // Once `live_b` ages out, a subsequent sparse sweep retires it and clears page 2's bit.
+        retired.clear();
+        let visited2 = sweep_table_sparse(&table, &ranged, N::LetGo, now + IDLE_FRAMES + 1, &mut retired);
+        assert_eq!(visited2, 1);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(table.pending[2].load(Acquire), 0);
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        // Next sweep on an empty bitmask visits 0 groups.
+        retired.clear();
+        assert_eq!(sweep_table_sparse(&table, &ranged, N::LetGo, now + IDLE_FRAMES + 10, &mut retired), 0);
+        assert!(retired.is_empty());
     }
 }

@@ -9,8 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod gates;
+pub(super) mod lds_cas;
 pub mod opt;
 mod pairs;
+pub(super) mod sig_ids;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -333,6 +335,9 @@ pub(crate) struct Module {
     /// True when the module emits SM 6.2 native 16-bit (`half` / `i16`) instructions,
     /// switching `target datalayout` to `i8:8-i16:16-...-f16:16`.
     native_low_precision: bool,
+    /// `dx.op.legacyF16ToF32` instructions emitted for FP16 render-target export clamping
+    /// (`LARP_FP16_EXPORT_CLAMP`) that `opt::widened_half_source` must never fold away.
+    preserve_half_exports: FxHashSet<u32>,
 }
 
 /// How many instructions deep the f32 value-range analyses look
@@ -517,6 +522,40 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Extracts the `u32` value of a 32-bit integer constant `v`.
+    pub(crate) fn i32_k(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match (&self.types[ty.0 as usize], c) {
+                    (TypeDef::Int(32), Const::Int(x)) => Some(*x as u32),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns true if `h` is an annotated descriptor-heap handle
+    /// (`dx.op.annotateHandle(dx.op.createHandleFromHeap(...))`), as opposed to
+    /// an unbounded root descriptor (`dx.op.createHandleFromBinding`).
+    pub(crate) fn is_heap_handle(&self, h: V) -> bool {
+        let V::Inst(a) = h else { return false };
+        let Op::Call(af, aargs) = &self.insts[a as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Inst(c)) = aargs.get(1) else {
+            return false;
+        };
+        let Op::Call(cf, _) = &self.insts[c as usize].op else {
+            return false;
+        };
+        self.funcs[*cf as usize].name == "dx.op.createHandleFromHeap"
     }
 
     /// The raw 16-bit payload of an f16 constant; `None` for anything else.
@@ -1970,6 +2009,26 @@ impl Module {
         self.whole_quad.insert(block);
     }
 
+    pub fn mark_preserve_half_export(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.preserve_half_exports.insert(i);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn call_count(&self, name: &str) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter(|&&i| {
+                matches!(
+                    self.insts[i as usize].op,
+                    Op::Call(f, _) if self.funcs.get(f as usize).is_some_and(|func| func.name == name)
+                )
+            })
+            .count()
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -2222,9 +2281,35 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Takes `block`'s terminator, so that it can end otherwise, and makes
+    /// every phi that came from `block` come from `to` (the block that now
+    /// leads where `block` led).
+    pub(crate) fn reroute(&mut self, block: usize, to: usize) -> Option<Term> {
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for (_, blk) in inc {
+                    if *blk == block {
+                        *blk = to;
+                    }
+                }
+            }
+        }
+        self.blocks[block].term.take()
+    }
+
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atomic_add_const_count(&self, addend: u32) -> usize {
+        self.insts
+            .iter()
+            .filter(|inst| {
+                matches!(inst.op, Op::AtomicRmw(Rmw::Add, _, val) if self.i32_k(val) == Some(addend))
+            })
+            .count()
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

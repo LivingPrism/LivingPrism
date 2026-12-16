@@ -55,12 +55,21 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// `ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12`.
+pub const REGISTER_UI: u64 = 0x0003_0002;
+/// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`.
+pub const CREATE_SWAP_CHAIN: u64 = 0x0003_0006;
+/// `ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12`.
+pub const WAIT_FOR_PRESENTS: u64 = 0x0003_0007;
+/// `ffxCreateContextDescFrameGenerationSwapChainVersionDX12`.
+pub const SWAP_CHAIN_VERSION: u64 = 0x0003_000B;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+pub const STATE_COPY_SOURCE: u32 = 1 << 4;
 
 /// `ffxOverrideVersion`: forces a specific FidelityFX provider version ID
 /// (e.g. forcing FSR 3.1.x on RDNA 4 via `LARP_FSR_VERSION=3`).

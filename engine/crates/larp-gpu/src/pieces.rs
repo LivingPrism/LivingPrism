@@ -1138,7 +1138,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        // The piece went while its bytes were read: its reservation goes
+        // back, and a writer waiting for room is woken (upstream #6855).
+        let released = release_room_locked(s, len as u64);
+        drop(g);
+        if released {
+            DRAINED.notify_all();
+        }
         return;
     };
     let (to, offset_in) = to;
@@ -1174,9 +1180,18 @@ fn wait_for_room(len: u64) {
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+    let released = state().as_mut().is_some_and(|s| release_room_locked(s, len));
+    if released {
+        DRAINED.notify_all();
     }
+}
+
+/// [`release_room`] under `STATE`: true if bytes were given back (the
+/// caller wakes [`DRAINED`]'s waiters once the lock is let go).
+fn release_room_locked(s: &mut State, len: u64) -> bool {
+    let had = s.bytes;
+    s.bytes = had.saturating_sub(len);
+    s.bytes != had
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -1192,8 +1207,12 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the queued copies taken leave the bound: bytes reserved by
+    // uploads still being prepared outside `STATE` stay counted until they
+    // are queued or given back (upstream #6855).
+    let taken: u64 = copies.iter().map(|c| c.len).sum();
+    let had = taken.min(s.bytes);
+    s.bytes -= had;
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);

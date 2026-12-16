@@ -16,6 +16,7 @@ pub const MANIFEST_RESTORED: &str = "manifest.restored.tsv";
 pub const PS1_BLOCK_START: &str = "# >>> LivingPrism Managed Settings >>>";
 pub const PS1_BLOCK_END: &str = "# <<< LivingPrism Managed Settings <<<";
 pub const PS1_MIGRATION_STAMP_V100: &str = "# lp-migrated: v1.0.0";
+pub const PS1_MIGRATION_STAMP_V102: &str = "# lp-migrated: v1.0.2";
 pub const ARABIC_VICE_FONTS: [&str; 3] = ["Tahoma", "Segoe UI", "Arial"];
 
 /// Retired LivingPrism-managed `user.ps1` env vars that are always stripped from inside
@@ -33,7 +34,7 @@ pub const RETIRED_MANAGED_PS1_KEYS: [&str; 4] = [
 /// vendor switch) is cleanly stripped from inside the managed block while preserving
 /// independent experience toggles (`LARP_CUSTOM_LOADING`, `LARP_PREWARM_MODE`,
 /// `LP_SHADER_CACHE_CAP_GB`) and all lines outside the managed block.
-pub const RECOMMENDER_MANAGED_PS1_KEYS: [&str; 11] = [
+pub const RECOMMENDER_MANAGED_PS1_KEYS: [&str; 14] = [
     "LARP_AUTO_FPS",
     "LARP_DSTORAGE_STAGING_MB",
     "LARP_KEPT_MIPS_MB",
@@ -45,6 +46,9 @@ pub const RECOMMENDER_MANAGED_PS1_KEYS: [&str; 11] = [
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
     "LARP_CVV",
+    "LARP_ANISOTROPY",
+    "LARP_SUN_LEAF_ALPHA",
+    "LARP_RT_SPECULAR_FULL",
 ];
 
 fn is_retired_managed_ps1_key(name: &str) -> bool {
@@ -843,13 +847,21 @@ pub fn patch_user_ps1(original: &str, vars: &[(&str, &str)]) -> String {
     let is_recommender_update = vars
         .iter()
         .any(|(k, _)| is_recommender_managed_ps1_key(k));
-    let mut merged_managed: Vec<String> = Vec::with_capacity(existing_managed.len() + vars.len() + 1);
+    let mut merged_managed: Vec<String> = Vec::with_capacity(existing_managed.len() + vars.len() + 2);
     let mut saw_v100_stamp = false;
+    let mut saw_v102_stamp = false;
     for line in existing_managed {
         if line.trim() == PS1_MIGRATION_STAMP_V100 {
             if !saw_v100_stamp {
                 merged_managed.push(PS1_MIGRATION_STAMP_V100.to_string());
                 saw_v100_stamp = true;
+            }
+            continue;
+        }
+        if line.trim() == PS1_MIGRATION_STAMP_V102 {
+            if !saw_v102_stamp {
+                merged_managed.push(PS1_MIGRATION_STAMP_V102.to_string());
+                saw_v102_stamp = true;
             }
             continue;
         }
@@ -893,8 +905,17 @@ pub fn patch_user_ps1(original: &str, vars: &[(&str, &str)]) -> String {
         }
     }
 
-    if !merged_managed.is_empty() && !saw_v100_stamp {
-        merged_managed.insert(0, PS1_MIGRATION_STAMP_V100.to_string());
+    if !merged_managed.is_empty() {
+        if !saw_v100_stamp {
+            merged_managed.insert(0, PS1_MIGRATION_STAMP_V100.to_string());
+        }
+        if !saw_v102_stamp {
+            let insert_at = merged_managed
+                .iter()
+                .position(|l| l.trim() == PS1_MIGRATION_STAMP_V100)
+                .map_or(0, |p| p + 1);
+            merged_managed.insert(insert_at, PS1_MIGRATION_STAMP_V102.to_string());
+        }
     }
 
     // Trim excess trailing blank lines before appending the managed block.
@@ -1818,9 +1839,10 @@ fn migrate_legacy_managed_settings_text(original: &str) -> Option<String> {
     }
 
     // First pass: detect properly terminated managed blocks and whether `# lp-migrated: v1.0.0`
-    // is already stamped inside any managed block.
+    // and `# lp-migrated: v1.0.2` are already stamped inside any managed block.
     let mut has_managed_block = false;
     let mut already_v100_migrated = false;
+    let mut already_v102_migrated = false;
     let mut scan = 0usize;
     while scan < raw_lines.len() {
         if raw_lines[scan].trim() == PS1_BLOCK_START
@@ -1829,11 +1851,12 @@ fn migrate_legacy_managed_settings_text(original: &str) -> Option<String> {
                 .position(|l| l.trim() == PS1_BLOCK_END)
         {
             has_managed_block = true;
-            if raw_lines[scan + 1..scan + 1 + rel_end]
-                .iter()
-                .any(|l| l.trim() == PS1_MIGRATION_STAMP_V100)
-            {
+            let block = &raw_lines[scan + 1..scan + 1 + rel_end];
+            if block.iter().any(|l| l.trim() == PS1_MIGRATION_STAMP_V100) {
                 already_v100_migrated = true;
+            }
+            if block.iter().any(|l| l.trim() == PS1_MIGRATION_STAMP_V102) {
+                already_v102_migrated = true;
             }
             scan += rel_end + 2;
             continue;
@@ -1847,9 +1870,10 @@ fn migrate_legacy_managed_settings_text(original: &str) -> Option<String> {
 
     // Second pass: rebuild verbatim outside managed blocks, migrating strictly inside
     // properly terminated managed blocks.
-    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 1);
+    let mut out_lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 2);
     let mut changed = false;
-    let mut stamped_in_output = false;
+    let mut stamped_v100_in_output = false;
+    let mut stamped_v102_in_output = false;
     let mut idx = 0usize;
     while idx < raw_lines.len() {
         if raw_lines[idx].trim() == PS1_BLOCK_START
@@ -1858,16 +1882,30 @@ fn migrate_legacy_managed_settings_text(original: &str) -> Option<String> {
                 .position(|l| l.trim() == PS1_BLOCK_END)
         {
             out_lines.push(raw_lines[idx].to_string());
-            if !already_v100_migrated && !stamped_in_output {
+            if !already_v100_migrated && !stamped_v100_in_output {
                 out_lines.push(PS1_MIGRATION_STAMP_V100.to_string());
-                stamped_in_output = true;
+                stamped_v100_in_output = true;
+                changed = true;
+            }
+            if !already_v102_migrated && !stamped_v102_in_output {
+                out_lines.push(PS1_MIGRATION_STAMP_V102.to_string());
+                stamped_v102_in_output = true;
                 changed = true;
             }
             for &m_line in &raw_lines[idx + 1..idx + 1 + rel_end] {
                 if m_line.trim() == PS1_MIGRATION_STAMP_V100 {
-                    if !stamped_in_output {
+                    if !stamped_v100_in_output {
                         out_lines.push(m_line.to_string());
-                        stamped_in_output = true;
+                        stamped_v100_in_output = true;
+                    } else {
+                        changed = true;
+                    }
+                    continue;
+                }
+                if m_line.trim() == PS1_MIGRATION_STAMP_V102 {
+                    if !stamped_v102_in_output {
+                        out_lines.push(m_line.to_string());
+                        stamped_v102_in_output = true;
                     } else {
                         changed = true;
                     }
@@ -1885,6 +1923,12 @@ fn migrate_legacy_managed_settings_text(original: &str) -> Option<String> {
                         && value.trim().eq_ignore_ascii_case("M")
                     {
                         out_lines.push(format!("{prefix}$env:{var_name} = 'K'{trailing_comment}"));
+                        changed = true;
+                        continue;
+                    }
+                    if !already_v102_migrated
+                        && var_name.eq_ignore_ascii_case("LARP_PACK_COPIES")
+                    {
                         changed = true;
                         continue;
                     }
@@ -1985,6 +2029,10 @@ pub struct HealthReport {
     pub game_dir_valid: bool,
     pub backup_count: usize,
     pub play_log: PlayLogSummary,
+    /// Non-blocking virtual memory / pagefile preflight advisory (`commit < 26 GiB + adapter_vram`).
+    pub pagefile_advisory: Option<crate::hardware::PagefilePreflightAdvisory>,
+    /// Read-only NVIDIA `DXCache` stats (`applicable == false` / 0-I/O no-op on AMD/Intel).
+    pub nvidia_dxcache: crate::nvidia_dxcache::NvidiaDxCacheStats,
 }
 
 impl HealthReport {
@@ -2101,7 +2149,40 @@ pub fn inspect_health(root: &Path) -> HealthReport {
         game_dir_valid,
         backup_count,
         play_log,
+        pagefile_advisory: None,
+        nvidia_dxcache: crate::nvidia_dxcache::NvidiaDxCacheStats::default(),
     }
+}
+
+/// Strictly read-only runtime + hardware preflight health audit:
+/// - Evaluates the non-blocking virtual memory / pagefile advisory (`ullTotalPageFile < 26 GiB + adapter_vram`).
+/// - When `scan_nvidia_dxcache` is `true` and `vendor == GpuVendor::Nvidia`, inspects
+///   `LivingPrismEngine` entries inside `%LOCALAPPDATA%\NVIDIA\DXCache` (strictly 0-I/O no-op on AMD/Intel).
+pub fn inspect_health_with_hardware(
+    root: &Path,
+    vendor: crate::hardware::GpuVendor,
+    adapter_vram_mb: u64,
+    ram_total_mb: u64,
+    mem_commit: &crate::hardware::MemoryCommitInfo,
+    scan_nvidia_dxcache: bool,
+) -> HealthReport {
+    let mut report = inspect_health(root);
+    report.pagefile_advisory =
+        crate::hardware::evaluate_pagefile_preflight(mem_commit, adapter_vram_mb);
+    report.nvidia_dxcache = if scan_nvidia_dxcache {
+        crate::nvidia_dxcache::inspect_nvidia_dxcache(vendor, ram_total_mb)
+    } else {
+        crate::nvidia_dxcache::NvidiaDxCacheStats {
+            applicable: vendor == crate::hardware::GpuVendor::Nvidia,
+            threshold_bytes: if vendor == crate::hardware::GpuVendor::Nvidia {
+                crate::nvidia_dxcache::dxcache_threshold_bytes(ram_total_mb)
+            } else {
+                0
+            },
+            ..Default::default()
+        }
+    };
+    report
 }
 
 /// Parse the last 64 KiB of `logs\play.log` for recent FPS, VRAM usage, and error indicators.

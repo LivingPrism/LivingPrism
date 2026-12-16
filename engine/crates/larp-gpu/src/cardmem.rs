@@ -252,6 +252,172 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// Invalidates the cached per-frame DXGI memory sample so the very next
+/// [`figures`] call immediately re-queries `QueryVideoMemoryInfo`.
+pub(crate) fn invalidate_look() {
+    LOOK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .at = None;
+}
+
+static BUDGET_EVENTS: AtomicU64 = AtomicU64::new(0);
+static BUDGET_WATCH_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BUDGET_WATCH_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUDGET_WATCH_COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BUDGET_WATCH_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BUDGET_WATCH_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn parse_budget_event(val: Option<&str>) -> bool {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Whether instant DXGI video-memory budget change notifications are enabled
+/// (`LARP_BUDGET_EVENT`, default ON).
+pub(crate) fn budget_event_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_budget_event(std::env::var("LARP_BUDGET_EVENT").ok().as_deref());
+        if !on {
+            tracing::info!("card memory: DXGI budget change event watch disabled (LARP_BUDGET_EVENT=0)");
+        }
+        on
+    })
+}
+
+/// Called when DXGI signals `RegisterVideoMemoryBudgetChangeNotificationEvent`:
+/// invalidates the cached sample, reads the new budget immediately, and trims
+/// idle VRAM caches right away if usage now exceeds target/budget.
+pub(crate) fn on_budget_changed() {
+    BUDGET_EVENTS.fetch_add(1, Relaxed);
+    invalidate_look();
+    let Some(fig) = figures() else {
+        return;
+    };
+    let over_target = fig.used > fig.target();
+    let over_budget = fig.over_budget();
+    if over_target || over_budget {
+        tracing::debug!(
+            used_mb = fig.used >> 20,
+            budget_mb = fig.budget >> 20,
+            target_mb = fig.target() >> 20,
+            over_budget,
+            "card memory: DXGI budget shrunk; triggering immediate VRAM trim"
+        );
+        crate::heaps::trim_idle_card_spare();
+        crate::heaps::second();
+        if over_budget {
+            crate::heaps::release_empty_spares();
+            crate::detile_gpu::trim_idle();
+            crate::rt::trim_transient_pool();
+        }
+    }
+}
+
+/// Starts a zero-polling background watcher blocking on DXGI's
+/// `RegisterVideoMemoryBudgetChangeNotificationEvent` handle so VRAM trims
+/// wake instantaneously when WDDM shrinks the process budget.
+///
+/// Takes ownership of `(event, cookie)` on `true`; returns `false` without
+/// taking ownership if the watcher is disabled, invalid, already running, or
+/// failed to spawn.
+pub(crate) fn start_budget_watch(event: windows::Win32::Foundation::HANDLE, cookie: u32) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
+    let event_handle = event.0 as usize;
+    if event.is_invalid() || event_handle == 0 || !budget_event_enabled() {
+        return false;
+    }
+    let mut slot = BUDGET_WATCH_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some()
+        || BUDGET_WATCH_EVENT
+            .compare_exchange(0, event_handle, AcqRel, Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    BUDGET_WATCH_STOP.store(false, SeqCst);
+    BUDGET_WATCH_COOKIE.store(cookie, Release);
+    BUDGET_WATCH_REGISTERED.store(true, Release);
+    let spawned = std::thread::Builder::new()
+        .name("larp-budget-watch".into())
+        .spawn(move || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                WaitForSingleObject,
+            };
+            // SAFETY: `GetCurrentThread` returns a valid pseudo-handle.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let handle = event_handle as *mut std::ffi::c_void;
+            loop {
+                if BUDGET_WATCH_STOP.load(SeqCst) {
+                    break;
+                }
+                // SAFETY: `handle` is an auto-reset Win32 event registered with DXGI
+                // and remains open until `stop_budget_watch` joins this thread.
+                let res = unsafe { WaitForSingleObject(handle, INFINITE) };
+                if BUDGET_WATCH_STOP.load(SeqCst) || res != 0 {
+                    break;
+                }
+                on_budget_changed();
+            }
+        });
+    match spawned {
+        Ok(join) => {
+            *slot = Some(join);
+            tracing::info!("card memory: DXGI budget change event watch active (LARP_BUDGET_EVENT)");
+            true
+        }
+        Err(e) => {
+            BUDGET_WATCH_REGISTERED.store(false, Release);
+            BUDGET_WATCH_EVENT.store(0, Release);
+            tracing::warn!(error = %e, "card memory: failed to spawn larp-budget-watch thread");
+            false
+        }
+    }
+}
+
+/// Unregisters the DXGI budget-change cookie, wakes and joins the
+/// `larp-budget-watch` thread cleanly so `on_budget_changed()` can never race
+/// shutdown drains, and closes the Win32 event handle only after join.
+pub(crate) fn stop_budget_watch() {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
+    let join = BUDGET_WATCH_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if BUDGET_WATCH_REGISTERED.swap(false, AcqRel)
+        && let Some(host) = crate::host::host_if_initialized()
+    {
+        host.unregister_budget_event(BUDGET_WATCH_COOKIE.load(Acquire));
+    }
+    BUDGET_WATCH_STOP.store(true, SeqCst);
+    let handle = BUDGET_WATCH_EVENT.swap(0, AcqRel);
+    if handle != 0 {
+        // SAFETY: valid event handle stored by `start_budget_watch`, kept open
+        // until after `join` completes below.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(handle as *mut std::ffi::c_void);
+        }
+    }
+    if let Some(join) = join {
+        let _ = join.join();
+    }
+    if handle != 0 {
+        // SAFETY: DXGI notification was unregistered and the watcher thread has
+        // exited, so no thread can wait on or signal this handle anymore.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(handle as *mut std::ffi::c_void);
+        }
+    }
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -737,12 +903,14 @@ fn shares_under(budget: u64) -> bool {
     budget < SHARE_UNDER
 }
 
-/// [`pack_copies`]' rule by the card: an AMD UMA APU (`uma`) always packs on
-/// native Windows; otherwise an AMD card with a budget under [`SHARE_UNDER`]
-/// on Windows' own driver. Under Wine each copy stays committed unless
-/// `LARP_PACK_COPIES=1`.
-fn packs_on(amd: bool, wine: bool, budget: u64, uma: bool) -> bool {
-    uma || (amd && !wine && shares_under(budget))
+/// [`pack_copies`]' rule by the card: an AMD UMA APU (`uma`) or any native
+/// Windows AMD card (`amd && !wine`) packs small buffers into shared
+/// `DEFAULT` heaps (`crate::copyheaps`), eliminating AMD's 4x 256 KiB
+/// per-committed-resource alignment bloat (`~1 GB` saved on 16 GB RX 9070 XT)
+/// and mid-frame `CreateCommittedResource` stalls. Under Wine each copy stays
+/// committed unless `LARP_PACK_COPIES=1`.
+fn packs_on(amd: bool, wine: bool, _budget: u64, uma: bool) -> bool {
+    uma || (amd && !wine)
 }
 
 /// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
@@ -870,13 +1038,13 @@ mod tests {
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
         let gb = |n: u64| n << 30;
-        // 8 GB (~6.5–7.4 GiB) and 12 GB (~10.5–11.2 GiB) AMD cards: packed.
+        // Native Windows AMD cards (8/12/16+ GB) pack small copies to avoid 4x 256 KiB bloat.
         assert!(packs_on(true, false, gb(6) + (512 << 20), false));
         assert!(packs_on(true, false, gb(11), false));
         assert!(packs_on(true, false, gb(12) - 1, false));
-        // A 16+ GB AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, false, gb(12), false));
-        assert!(!packs_on(true, false, gb(15), false));
+        assert!(packs_on(true, false, gb(12), false));
+        assert!(packs_on(true, false, gb(15), false));
+        // Non-AMD discrete cards stay committed unless LARP_PACK_COPIES=1.
         assert!(!packs_on(false, false, gb(6), false));
         assert!(!packs_on(false, false, gb(11), false));
         assert!(!packs_on(false, false, gb(23), false));
@@ -1047,5 +1215,43 @@ mod tests {
         assert_eq!(parse_max_texture_dim(Some("512")), 512);
         assert_eq!(parse_max_texture_dim(Some("1024")), 1024);
         assert_eq!(parse_max_texture_dim(Some("8192")), 4096);
+    }
+
+    #[test]
+    fn budget_event_parser_and_invalidate_look_work_cleanly() {
+        assert!(parse_budget_event(None));
+        assert!(parse_budget_event(Some("")));
+        assert!(parse_budget_event(Some("1")));
+        assert!(parse_budget_event(Some("on")));
+        assert!(!parse_budget_event(Some("0")));
+        assert!(!parse_budget_event(Some("off")));
+        assert!(!parse_budget_event(Some("false")));
+        assert!(!parse_budget_event(Some("no")));
+
+        {
+            let mut l = LOOK.lock().unwrap();
+            l.at = Some(Instant::now());
+        }
+        invalidate_look();
+        assert!(LOOK.lock().unwrap().at.is_none());
+
+        // Start, join, and clean up a real Win32 event watcher without leaking handles.
+        assert!(!start_budget_watch(windows::Win32::Foundation::HANDLE::default(), 0));
+        if budget_event_enabled() {
+            // SAFETY: private auto-reset Win32 event created for this test.
+            let event = unsafe {
+                windows::Win32::System::Threading::CreateEventW(None, false, false, None)
+                    .expect("CreateEventW")
+            };
+            assert!(start_budget_watch(event, 42));
+            assert_eq!(BUDGET_WATCH_COOKIE.load(std::sync::atomic::Ordering::Acquire), 42);
+            assert!(BUDGET_WATCH_REGISTERED.load(std::sync::atomic::Ordering::Acquire));
+            stop_budget_watch();
+            assert_eq!(BUDGET_WATCH_EVENT.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(!BUDGET_WATCH_REGISTERED.load(std::sync::atomic::Ordering::Acquire));
+            assert!(BUDGET_WATCH_THREAD.lock().unwrap().is_none());
+            // Idempotent second stop.
+            stop_budget_watch();
+        }
     }
 }

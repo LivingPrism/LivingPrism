@@ -16,9 +16,10 @@ use living_prism::cache_prune::{
 };
 use living_prism::config::{
     AddonState, ConfigError, MANIFEST_RESTORED, PS1_BLOCK_END, PS1_BLOCK_START,
-    PS1_MIGRATION_STAMP_V100, WorkspaceMode, WorkspacePaths, backfill_missing_sync_interval,
+    PS1_MIGRATION_STAMP_V100, PS1_MIGRATION_STAMP_V102, WorkspaceMode, WorkspacePaths, backfill_missing_sync_interval,
     count_cached_warm_pipelines, cycle_arabic_vice_font, inspect_addons, inspect_arabic_pack,
-    inspect_engine_tweaks, inspect_health, is_valid_upscaler_sharpening, list_backups,
+    inspect_engine_tweaks, inspect_health, inspect_health_with_hardware,
+    is_valid_upscaler_sharpening, list_backups,
     migrate_legacy_managed_settings, normalize_prewarm_mode, parse_play_log_text, patch_ini_text,
     patch_user_ps1, read_config_text_or_empty_if_missing, read_game_dir, read_ini_value,
     read_ps1_env_value, rollback_latest, sanitize_upscaler_sharpening, set_prewarm_mode,
@@ -31,14 +32,21 @@ use living_prism::diagnostics::{
     resolve_system_powershell_exe,
 };
 use living_prism::graphics::{
-    FrameGenChoice, FrameRateChoice, GraphicsSettingId, GraphicsSettings, LowLatencyChoice,
-    QualityTier, RayReconChoice, ResolutionChoice, TextureQuality, UpscalerChoice,
-    UpscalerQuality, WindowMode, apply_graphics_settings,
+    AnisotropyChoice, FrameGenChoice, FrameRateChoice, GraphicsSettingId, GraphicsSettings,
+    LowLatencyChoice, QualityTier, RayReconChoice, ResolutionChoice, TextureQuality,
+    UpscalerChoice, UpscalerQuality, WindowMode, apply_graphics_settings,
 };
 use living_prism::hardware::{
-    CpuInfo, DiskInfo, DisplayInfo, GpuArch, GpuInfo, GpuVendor, SystemSpecs, VENDOR_AMD,
-    VENDOR_INTEL, VENDOR_NVIDIA, classify_gpu, detect_memory_commit_info, detect_system_specs,
-    evaluate_memory_commit,
+    COMMIT_PREFLIGHT_BASE_GIB, CpuInfo, DiskInfo, DisplayInfo, GpuArch, GpuInfo, GpuVendor,
+    SystemSpecs, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA, classify_gpu, detect_memory_commit_info,
+    detect_system_specs, evaluate_memory_commit, evaluate_pagefile_preflight,
+    recommended_commit_limit_mb,
+};
+use living_prism::nvidia_dxcache::{
+    DXCACHE_OLD_RETENTION_SECS, DXCACHE_THRESHOLD_16G_BYTES, DXCACHE_THRESHOLD_32G_BYTES,
+    DXCACHE_THRESHOLD_OVER_32G_BYTES, dxcache_threshold_bytes, dxcache_threshold_gb,
+    inspect_nvidia_dxcache_with_threshold_in, is_engine_dxcache_file,
+    is_engine_dxcache_rotated_file, maintain_nvidia_dxcache_with_threshold_in,
 };
 use living_prism::recommender::{
     ConsoleProfile, Preset, apply_recommendation, guard_frame_rate_for_fg, recommend,
@@ -281,7 +289,7 @@ fn recommender_amd_rdna4_locks_stability_and_forbids_dxgi_spoofing() {
     for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
         let rec = recommend(&specs, preset, &amdnr);
         assert_eq!(rec.console_profile, ConsoleProfile::SeriesX);
-        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), None);
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_AUTO_FPS"), Some("0"));
@@ -448,17 +456,17 @@ fn recommender_covers_eight_hardware_tiers() {
     let r1 = recommend(&handheld, Preset::Balanced, &absent);
     assert_eq!(r1.console_profile, ConsoleProfile::SeriesS);
     assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_DSTORAGE_STAGING_MB"), Some("32"));
-    assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
+    assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_PACK_COPIES"), None);
     assert_eq!(find_ps1(&r1.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
     assert_eq!(find_ini(&r1.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ini(&r1.settings_ini, "picture", "texture_detail"), Some("1 level down"));
 
-    // 2. AMD RDNA 3 (RX 7900 XTX 24 GB, 32 GB RAM) -> Series X + staging 64 + PACK_COPIES=0 + ALIAS_SHARE=0
+    // 2. AMD RDNA 3 (RX 7900 XTX 24 GB, 32 GB RAM) -> Series X + staging 64 + PACK_COPIES=1 + ALIAS_SHARE=0
     let rdna3 = mock_specs(MockRig { vendor_id: VENDOR_AMD, device_id: 0x744C, gpu_name: "AMD Radeon RX 7900 XTX", vram_mb: 24_576, ram_total_mb: 32_768, hz: 165, free_disk_mb: 250_000, is_x3d: true });
     let r2 = recommend(&rdna3, Preset::UltraRr, &full);
     assert_eq!(r2.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_DSTORAGE_STAGING_MB"), Some("64"));
-    assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+    assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_PACK_COPIES"), None);
     assert_eq!(find_ps1(&r2.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
     assert_eq!(find_ini(&r2.settings_ini, "untested", "vrs_enabled"), Some("off"));
     assert_eq!(find_ini(&r2.optiscaler_ini, "Spoofing", "Dxgi"), Some("false"));
@@ -468,7 +476,7 @@ fn recommender_covers_eight_hardware_tiers() {
     let r3 = recommend(&rdna2, Preset::Balanced, &absent);
     assert_eq!(r3.console_profile, ConsoleProfile::SeriesX);
     assert_eq!(find_ini(&r3.settings_ini, "picture", "upscaler"), Some("fsr"));
-    assert_eq!(find_ps1(&r3.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
+    assert_eq!(find_ps1(&r3.user_ps1_vars, "LARP_PACK_COPIES"), None);
     assert_eq!(find_ps1(&r3.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
     assert_eq!(find_ini(&r3.settings_ini, "untested", "vrs_enabled"), Some("off"));
 
@@ -710,7 +718,7 @@ fn apply_recommendation_creates_backup_and_rollback_restores_exact_bytes() {
     assert_eq!(read_ini_value(&new_opti, "Spoofing", "Dxgi").as_deref(), Some("false"));
     let new_ps1 = fs::read_to_string(&p_ps1).unwrap();
     assert!(new_ps1.contains("$env:LARP_AUTO_FPS = '0'"));
-    assert!(new_ps1.contains("$env:LARP_PACK_COPIES = '0'"));
+    assert!(!new_ps1.contains("$env:LARP_PACK_COPIES"));
     assert!(new_ps1.contains("$env:LARP_ALIAS_SHARE = '0'"));
     let new_settings = fs::read_to_string(&p_settings).unwrap();
     assert_eq!(read_ini_value(&new_settings, "picture", "ray_reconstruction").as_deref(), Some("on"));
@@ -1102,6 +1110,9 @@ fn graphics_settings_round_trip_writes_exact_valid_larp_enums_and_locks_dxgi_fal
         hair_fur: QualityTier::Low,
         subsurface_scattering: QualityTier::High,
         film_grain: true,
+        anisotropy: AnisotropyChoice::Auto,
+        sun_leaf_alpha: false,
+        rt_specular_full: false,
     };
 
     let rep = apply_graphics_settings(sb.path(), &custom, &specs, &amdnr)
@@ -1138,7 +1149,7 @@ fn graphics_settings_round_trip_writes_exact_valid_larp_enums_and_locks_dxgi_fal
     let ps1 = fs::read_to_string(&p_ps1).unwrap();
     assert!(ps1.contains("$env:MY_KEEP = 'yes'"));
     assert_eq!(read_ps1_env_value(&ps1, "LARP_DISPLAY_MODE").as_deref(), Some("fullscreen"));
-    assert_eq!(read_ps1_env_value(&ps1, "LARP_PACK_COPIES").as_deref(), Some("0"));
+    assert_eq!(read_ps1_env_value(&ps1, "LARP_PACK_COPIES"), None);
     assert_eq!(read_ps1_env_value(&ps1, "LARP_ALIAS_SHARE").as_deref(), Some("0"));
     assert_eq!(read_ps1_env_value(&ps1, "LARP_AUTO_FPS").as_deref(), Some("0"));
 
@@ -1653,7 +1664,7 @@ fn verified_profile_rx_9070_xt_and_9800x3d_emits_exact_owner_verified_settings()
 
     assert_eq!(get_ps1("LARP_KEPT_MIPS_MB"), Some("256"));
     assert_eq!(get_ps1("LARP_ALIAS_SHARE"), Some("0"));
-    assert_eq!(get_ps1("LARP_PACK_COPIES"), Some("0"));
+    assert_eq!(get_ps1("LARP_PACK_COPIES"), None);
     assert_eq!(get_ps1("LARP_DSTORAGE_STAGING_MB"), Some("64"));
     assert_eq!(get_ps1("LARP_AUTO_FPS"), Some("0"));
 
@@ -1760,9 +1771,9 @@ fn engine_experience_switches_and_avpk_arabic_pack_header_parsing() {
         Some("1")
     );
     assert_eq!(
-        read_ps1_env_value(&ps1_text, "LARP_PACK_COPIES").as_deref(),
-        Some("0"),
-        "toggling custom loading screen must preserve preset stability locks"
+        read_ps1_env_value(&ps1_text, "LARP_PACK_COPIES"),
+        None,
+        "LARP_PACK_COPIES stays omitted so engine packs_on auto-enables on native AMD"
     );
     assert_eq!(
         read_ps1_env_value(&ps1_text, "LARP_ALIAS_SHARE").as_deref(),
@@ -5968,7 +5979,7 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
     for preset in [Preset::MaxFps, Preset::Balanced, Preset::UltraRr] {
         let rec = recommend(&rx9070xt, preset, &full);
         assert_eq!(find_ini(&rec.settings_ini, "picture", "sync_interval"), Some("1"));
-        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), None);
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
         assert_eq!(find_ini(&rec.optiscaler_ini, "Spoofing", "Dxgi"), Some("false"));
@@ -6002,7 +6013,7 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
         assert_eq!(find_ini(&rec.settings_ini, "picture", "frame_generation"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
-        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), None);
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
     }
 
@@ -6025,7 +6036,7 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
         assert_eq!(find_ini(&rec.settings_ini, "picture", "frame_generation"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
-        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("0"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), None);
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("0"));
     }
 
@@ -6051,7 +6062,7 @@ fn beta6_amd_rdna2_3_35_4_presets_fully_preserved_with_sync_interval_1() {
         assert_eq!(find_ini(&rec.settings_ini, "picture", "frame_generation"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "picture", "antilag2"), Some("off"));
         assert_eq!(find_ini(&rec.settings_ini, "untested", "vrs_enabled"), Some("off"));
-        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), Some("1"));
+        assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"), None);
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"), Some("1"));
         assert_eq!(find_ps1(&rec.user_ps1_vars, "LARP_TRUE_ASYNC_COMPUTE"), None);
     }
@@ -6595,7 +6606,7 @@ fn v100_patch_user_ps1_strips_retired_and_omitted_recommender_keys_inside_manage
     apply_recommendation(sb.path(), &recommend(&rx7600_8g, Preset::Balanced, &absent), &absent)
         .unwrap();
     let ps1_amd8 = fs::read_to_string(sb.path().join("user.ps1")).unwrap();
-    assert_eq!(read_ps1_env_value(&ps1_amd8, "LARP_PACK_COPIES").as_deref(), Some("1"));
+    assert_eq!(read_ps1_env_value(&ps1_amd8, "LARP_PACK_COPIES"), None);
     assert_eq!(read_ps1_env_value(&ps1_amd8, "LARP_ALIAS_SHARE").as_deref(), Some("1"));
 
     apply_recommendation(sb.path(), &recommend(&rtx4080_16g, Preset::Balanced, &absent), &absent)
@@ -6612,8 +6623,26 @@ fn v100_patch_user_ps1_strips_retired_and_omitted_recommender_keys_inside_manage
     let ps1_amd16 = fs::read_to_string(sb.path().join("user.ps1")).unwrap();
     assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_DLSS_PRESET"), None);
     assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_CVV"), None);
-    assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_PACK_COPIES").as_deref(), Some("0"));
+    assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_PACK_COPIES"), None);
     assert_eq!(read_ps1_env_value(&ps1_amd16, "LARP_ALIAS_SHARE").as_deref(), Some("0"));
+    assert!(
+        ps1_amd16.contains(PS1_MIGRATION_STAMP_V102),
+        "fresh apply_recommendation must stamp # lp-migrated: v1.0.2 so later manual LARP_PACK_COPIES opt-in is preserved"
+    );
+    let user_opt_out = ps1_amd16.replace(
+        PS1_BLOCK_END,
+        &format!("$env:LARP_PACK_COPIES = '0'\r\n{PS1_BLOCK_END}"),
+    );
+    fs::write(sb.path().join("user.ps1"), &user_opt_out).unwrap();
+    assert!(
+        !migrate_legacy_managed_settings(sb.path()).unwrap(),
+        "fresh v1.0.2 install must preserve a subsequent managed LARP_PACK_COPIES='0' opt-in"
+    );
+    assert_eq!(
+        read_ps1_env_value(&fs::read_to_string(sb.path().join("user.ps1")).unwrap(), "LARP_PACK_COPIES")
+            .as_deref(),
+        Some("0")
+    );
 }
 
 #[test]
@@ -6659,6 +6688,7 @@ fn v100_migrate_legacy_managed_settings_strips_retired_and_one_shot_dlss_m_to_k(
          $env:LARP_HOST_FLOAT = '1'\r\n\
          $env:LARP_TRUE_ASYNC_COMPUTE = '1'\r\n\
          $env:LARP_DLSS_PRESET = 'M' # old beta5 default\r\n\
+         $env:LARP_PACK_COPIES = '0' # stale v1.0.0 managed pin\r\n\
          $env:LARP_CVV = '1'\r\n\
          {PS1_BLOCK_END}\r\n"
     );
@@ -6675,23 +6705,27 @@ fn v100_migrate_legacy_managed_settings_strips_retired_and_one_shot_dlss_m_to_k(
     assert!(outside.contains("$env:LARP_DLSS_PRESET = 'M' # manual outside\r\n"));
 
     assert!(managed.contains(PS1_MIGRATION_STAMP_V100));
+    assert!(managed.contains(PS1_MIGRATION_STAMP_V102));
     assert!(!managed.contains("LARP_HOST_FLOAT"));
     assert!(!managed.contains("LARP_TRUE_ASYNC_COMPUTE"));
+    assert!(!managed.contains("LARP_PACK_COPIES"));
     assert!(managed.contains("$env:LARP_DLSS_PRESET = 'K' # old beta5 default"));
     assert!(managed.contains("$env:LARP_AUTO_FPS = '0'"));
     assert!(managed.contains("$env:LARP_CVV = '1'"));
     assert_eq!(read_ps1_env_value(&after, "LARP_DLSS_PRESET").as_deref(), Some("K"));
+    assert_eq!(read_ps1_env_value(&after, "LARP_PACK_COPIES"), None);
 
     // Second call is strictly a zero-write idempotent no-op.
     assert!(!migrate_legacy_managed_settings(sb_mig.path()).unwrap());
     assert_eq!(fs::read_to_string(&mig_path).unwrap(), after);
 
-    // 5. If user later explicitly opts back into `LARP_DLSS_PRESET = 'M'` inside the stamped
-    //    managed block, future launches MUST respect their choice and NEVER overwrite it!
-    let user_opt_in_m = after.replace(
-        "$env:LARP_DLSS_PRESET = 'K' # old beta5 default",
-        "$env:LARP_DLSS_PRESET = 'M' # user explicitly wants M",
-    );
+    // 5. If user later explicitly opts back into `LARP_DLSS_PRESET = 'M'` or `LARP_PACK_COPIES = '0'`
+    //    inside the stamped managed block, future launches MUST respect their choice and NEVER overwrite it!
+    let user_opt_in_m = after
+        .replace(
+            "$env:LARP_DLSS_PRESET = 'K' # old beta5 default",
+            "$env:LARP_DLSS_PRESET = 'M' # user explicitly wants M\r\n$env:LARP_PACK_COPIES = '0' # user manual opt-out",
+        );
     fs::write(&mig_path, &user_opt_in_m).unwrap();
     assert!(
         !migrate_legacy_managed_settings(sb_mig.path()).unwrap(),
@@ -6853,8 +6887,8 @@ fn v100_nvidia_vrs_off_all_presets_and_amd_rdna2_rdna3_uma_apu_classification() 
             );
             assert_eq!(
                 find_ps1(&rec.user_ps1_vars, "LARP_PACK_COPIES"),
-                Some("1"),
-                "{name} ({preset:?}) must enable LARP_PACK_COPIES=1"
+                None,
+                "{name} ({preset:?}) must omit LARP_PACK_COPIES (engine packs_on auto-enables on native AMD/UMA)"
             );
             assert_eq!(
                 find_ps1(&rec.user_ps1_vars, "LARP_ALIAS_SHARE"),
@@ -6945,4 +6979,372 @@ fn v100_nvidia_resident_cap_vram_tiering_and_renamed_exe_drs_profile_args() {
         format_nvidia_profile_install_params(Path::new(r"E:\LivingPrism\bin\My Larp Engine.exe")),
         "nv-profile --mb 2048 --exe LivingPrismEngine.exe --exe larp.exe --exe \"My Larp Engine.exe\""
     );
+}
+
+// ============================================================================
+// 29. NVIDIA DXCache Safe Rotation Guard & 26 GiB + VRAM Pagefile Preflight
+// ============================================================================
+
+#[test]
+fn nvidia_dxcache_ram_thresholds_and_strict_engine_stem_matching() {
+    // 1. RAM-tiered thresholds: <=16 GiB -> 8 GiB, <=32 GiB -> 16 GiB, >32 GiB -> 32 GiB.
+    for ram_mb in [0u64, 8 * 1024, 15_800, 16 * 1024] {
+        assert_eq!(dxcache_threshold_bytes(ram_mb), DXCACHE_THRESHOLD_16G_BYTES);
+        assert_eq!(dxcache_threshold_gb(ram_mb), 8);
+    }
+    for ram_mb in [16 * 1024 + 1, 24 * 1024, 31_800, 32 * 1024] {
+        assert_eq!(dxcache_threshold_bytes(ram_mb), DXCACHE_THRESHOLD_32G_BYTES);
+        assert_eq!(dxcache_threshold_gb(ram_mb), 16);
+    }
+    for ram_mb in [32 * 1024 + 1, 48 * 1024, 64 * 1024, 128 * 1024] {
+        assert_eq!(dxcache_threshold_bytes(ram_mb), DXCACHE_THRESHOLD_OVER_32G_BYTES);
+        assert_eq!(dxcache_threshold_gb(ram_mb), 32);
+    }
+
+    // 2. Active LivingPrismEngine DXCache filename matching (exact engine stem/prefix ONLY).
+    for ok_active in [
+        "LivingPrismEngine_408da91c.bin",
+        "livingprismengine_408da91c.toc",
+        "LivingPrismEngine_0002a91c415ef499.nvph",
+        "LivingPrismEngine.exe_1a2b3c4d.bin",
+        "LivingPrismEngine.exe.nvph",
+        "LivingPrismEngine.nvph",
+        "LivingPrismEngine-dx12.cache",
+    ] {
+        assert!(
+            is_engine_dxcache_file(ok_active),
+            "{ok_active} must match as active engine DXCache file"
+        );
+        assert!(
+            !is_engine_dxcache_rotated_file(ok_active),
+            "{ok_active} must NOT match as rotated .old file"
+        );
+    }
+
+    // 3. Other games, unowned .nvph, shared memory, executables, saves & traversal MUST be rejected.
+    for rejected in [
+        "",
+        "Cyberpunk2077_408da91c.bin",
+        "0002a91c415ef499.nvph",
+        "f4eb0000_ven_10de.dxcache-shm",
+        "LivingPrismEngine_408da91c.dxcache-shm",
+        "LivingPrismEngine_408da91c.shm",
+        "LivingPrismEngine.exe",
+        "LivingPrismEngine_",
+        "LivingPrismEngine.",
+        "LivingPrismEngine.exe_",
+        "LivingPrismEngine2_408da91c.bin",
+        "LivingPrism_408da91c.bin",
+        "prefix_LivingPrismEngine_408da91c.bin",
+        "../LivingPrismEngine_408da91c.bin",
+        r"sub\LivingPrismEngine_408da91c.bin",
+        ".LivingPrismEngine_hidden.bin",
+        "LivingPrismEngine_save.sav",
+        "LivingPrismEngine_408da91c.bin.old",
+        "LivingPrismEngine_408da91c.bin.old2",
+    ] {
+        assert!(
+            !is_engine_dxcache_file(rejected),
+            "{rejected} must NOT match as active engine DXCache file"
+        );
+    }
+
+    // 4. Rotated `.old` / `.old2`..`.old99` matching for engine files ONLY.
+    for ok_old in [
+        "LivingPrismEngine_408da91c.bin.old",
+        "LivingPrismEngine_408da91c.bin.old2",
+        "LivingPrismEngine_408da91c.bin.old99",
+        "LivingPrismEngine.exe_abcd.nvph.old",
+    ] {
+        assert!(
+            is_engine_dxcache_rotated_file(ok_old),
+            "{ok_old} must match as rotated engine DXCache file"
+        );
+    }
+    for bad_old in [
+        "Cyberpunk2077_408da91c.bin.old",
+        "0002a91c415ef499.nvph.old",
+        "f4eb0000_ven_10de.dxcache-shm.old",
+        "LivingPrismEngine_408da91c.bin.old0",
+        "LivingPrismEngine_408da91c.bin.old1",
+        "LivingPrismEngine_408da91c.bin.old02",
+        "LivingPrismEngine_408da91c.bin.old100",
+        "LivingPrismEngine_408da91c.bin.old.old",
+        "LivingPrismEngine_408da91c.bin.oldfoo",
+    ] {
+        assert!(
+            !is_engine_dxcache_rotated_file(bad_old),
+            "{bad_old} must NOT match as rotated engine DXCache file"
+        );
+    }
+}
+
+#[test]
+fn nvidia_dxcache_safe_rotation_7day_prune_amd_noop_engine_guard_and_junction_safety() {
+    use std::time::{Duration, SystemTime};
+
+    let sb = TestSandbox::new("nvidia_dxcache_rotation");
+    let dxcache = sb.path().join("DXCache");
+    fs::create_dir_all(&dxcache).unwrap();
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let day = Duration::from_secs(24 * 60 * 60);
+    let threshold = 1024u64;
+
+    let set_mtime = |path: &Path, t: SystemTime| {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(t).unwrap();
+    };
+
+    // Active oversized engine file with an OLD mtime (30 days ago!) — proves rotation refreshes
+    // mtime and NEVER deletes the freshly rotated file in the same pass!
+    let big_engine = dxcache.join("LivingPrismEngine_big.bin");
+    let big_payload = vec![0xABu8; 2048];
+    fs::write(&big_engine, &big_payload).unwrap();
+    set_mtime(&big_engine, now - day * 30);
+
+    // Active engine file at exact threshold (1024 bytes) -> must stay untouched!
+    let small_engine = dxcache.join("LivingPrismEngine_small.bin");
+    fs::write(&small_engine, vec![0x11u8; 1024]).unwrap();
+
+    // Recent engine .old (6 days old) -> kept on Pass 1, pruned on Pass 2 (+2 days = 8 days old).
+    let recent_old = dxcache.join("LivingPrismEngine_recent.bin.old");
+    fs::write(&recent_old, vec![0x22u8; 512]).unwrap();
+    set_mtime(&recent_old, now - day * 6);
+
+    // Expired engine .old (8 days old) -> pruned on Pass 1.
+    let expired_old = dxcache.join("LivingPrismEngine_expired.bin.old");
+    fs::write(&expired_old, vec![0x33u8; 768]).unwrap();
+    set_mtime(&expired_old, now - day * 8);
+
+    // Foreign / protected files that MUST NEVER be touched under any circumstance.
+    let other_game = dxcache.join("Cyberpunk2077_huge.bin");
+    fs::write(&other_game, vec![0x44u8; 4096]).unwrap();
+    let other_old = dxcache.join("Cyberpunk2077_ancient.bin.old");
+    fs::write(&other_old, vec![0x55u8; 4096]).unwrap();
+    set_mtime(&other_old, now - day * 30);
+    let unowned_nvph = dxcache.join("0002a91c415ef499.nvph");
+    fs::write(&unowned_nvph, vec![0x66u8; 4096]).unwrap();
+    let shm_file = dxcache.join("f4eb0000_ven_10de.dxcache-shm");
+    fs::write(&shm_file, vec![0x77u8; 4096]).unwrap();
+    let nested_save = dxcache.join("saves").join("SARC0000~slot");
+    fs::create_dir_all(nested_save.parent().unwrap()).unwrap();
+    fs::write(&nested_save, b"PLAYER_SAVE").unwrap();
+
+    // 1. AMD & Intel GPUs: strictly a 0-I/O no-op for both inspect & maintain!
+    for vendor in [GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other(0)] {
+        let st = inspect_nvidia_dxcache_with_threshold_in(&dxcache, vendor, threshold, now);
+        assert!(!st.applicable);
+        assert_eq!(st.active_files, 0);
+        assert!(st.summary_line(false).is_none());
+        let rep = maintain_nvidia_dxcache_with_threshold_in(&dxcache, vendor, threshold, false, now);
+        assert!(rep.skipped_non_nvidia);
+        assert!(!rep.changed());
+    }
+    assert!(big_engine.is_file() && expired_old.is_file());
+
+    // 2. NVIDIA inspect reports exact engine-only counts & oversized / stale flags.
+    let pre = inspect_nvidia_dxcache_with_threshold_in(&dxcache, GpuVendor::Nvidia, threshold, now);
+    assert!(pre.applicable);
+    assert_eq!(pre.active_files, 2);
+    assert_eq!(pre.active_bytes, 2048 + 1024);
+    assert_eq!(pre.oversized_files, 1);
+    assert_eq!(pre.oversized_bytes, 2048);
+    assert_eq!(pre.rotated_old_files, 2);
+    assert_eq!(pre.stale_old_files, 1);
+    assert!(pre.needs_rotation());
+    assert!(pre.needs_maintenance());
+    assert!(pre.summary_line(false).unwrap().contains("exceeds"));
+    assert!(pre.summary_line(true).unwrap().contains("DXCache"));
+
+    // 3. Engine running guard: NEVER rotates or prunes while LivingPrismEngine.exe is running!
+    let rep_running = maintain_nvidia_dxcache_with_threshold_in(
+        &dxcache,
+        GpuVendor::Nvidia,
+        threshold,
+        true,
+        now,
+    );
+    assert!(rep_running.skipped_engine_running);
+    assert!(!rep_running.changed());
+    assert!(big_engine.is_file() && expired_old.is_file());
+
+    // 4. Pass 1 (NVIDIA, engine stopped): prunes 8-day expired .old, rotates oversized active -> .old!
+    let rep1 = maintain_nvidia_dxcache_with_threshold_in(
+        &dxcache,
+        GpuVendor::Nvidia,
+        threshold,
+        false,
+        now,
+    );
+    assert!(!rep1.skipped_non_nvidia && !rep1.skipped_engine_running && !rep1.skipped_unsafe_dir);
+    assert_eq!(rep1.pruned_old_files, vec![("LivingPrismEngine_expired.bin.old".to_string(), 768)]);
+    assert_eq!(rep1.pruned_old_bytes, 768);
+    assert_eq!(
+        rep1.rotated_files,
+        vec![(
+            "LivingPrismEngine_big.bin".to_string(),
+            "LivingPrismEngine_big.bin.old".to_string(),
+            2048
+        )]
+    );
+    assert_eq!(rep1.rotated_bytes, 2048);
+    assert!(!big_engine.exists(), "oversized active file moved to .old");
+    assert_eq!(
+        fs::read(dxcache.join("LivingPrismEngine_big.bin.old")).unwrap(),
+        big_payload,
+        "rotated .old file must retain exact active bytes (never hard-deleted!)"
+    );
+    assert!(!expired_old.exists(), "8-day expired engine .old pruned");
+    assert!(recent_old.is_file(), "6-day recent engine .old kept");
+    assert!(small_engine.is_file(), "file at exact threshold kept");
+    // Every foreign/protected file untouched!
+    assert!(other_game.is_file());
+    assert!(other_old.is_file());
+    assert!(unowned_nvph.is_file());
+    assert!(shm_file.is_file());
+    assert_eq!(fs::read(&nested_save).unwrap(), b"PLAYER_SAVE");
+
+    // 5. Pass 2 (+2 days): recreating LivingPrismEngine_big.bin rotates to .old2 without
+    //    clobbering .old; recent_old (now 8 days old) is pruned; Pass 1's .old (2 days old) stays!
+    let big_payload_v2 = vec![0xCDu8; 3072];
+    fs::write(&big_engine, &big_payload_v2).unwrap();
+    let day2 = now + day * 2;
+    let rep2 = maintain_nvidia_dxcache_with_threshold_in(
+        &dxcache,
+        GpuVendor::Nvidia,
+        threshold,
+        false,
+        day2,
+    );
+    assert_eq!(rep2.pruned_old_files, vec![("LivingPrismEngine_recent.bin.old".to_string(), 512)]);
+    assert_eq!(
+        rep2.rotated_files,
+        vec![(
+            "LivingPrismEngine_big.bin".to_string(),
+            "LivingPrismEngine_big.bin.old2".to_string(),
+            3072
+        )]
+    );
+    assert_eq!(fs::read(dxcache.join("LivingPrismEngine_big.bin.old")).unwrap(), big_payload);
+    assert_eq!(fs::read(dxcache.join("LivingPrismEngine_big.bin.old2")).unwrap(), big_payload_v2);
+    assert!(!recent_old.exists());
+
+    // 6. Pass 3 (+8 days from Pass 1, +6 days from Pass 2): Pass 1's .old is auto-pruned (>= 7d),
+    //    while Pass 2's .old2 (only 6 days old) is retained!
+    assert_eq!(DXCACHE_OLD_RETENTION_SECS, 7 * 24 * 60 * 60);
+    let day8 = now + day * 8;
+    let rep3 = maintain_nvidia_dxcache_with_threshold_in(
+        &dxcache,
+        GpuVendor::Nvidia,
+        threshold,
+        false,
+        day8,
+    );
+    assert_eq!(
+        rep3.pruned_old_files,
+        vec![("LivingPrismEngine_big.bin.old".to_string(), 2048)]
+    );
+    assert!(rep3.rotated_files.is_empty());
+    assert!(!dxcache.join("LivingPrismEngine_big.bin.old").exists());
+    assert!(dxcache.join("LivingPrismEngine_big.bin.old2").is_file());
+    assert!(other_old.is_file(), "other game's 38-day .old file must NEVER be pruned");
+
+    // 7. NTFS junction / reparse-point DXCache dir fails closed!
+    let ext = TestSandbox::new("nvidia_dxcache_junction_target");
+    let ext_big = ext.write("LivingPrismEngine_ext.bin", &"X".repeat(2048));
+    let junc = sb.path().join("DXCacheJunction");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junc)
+        .arg(ext.path())
+        .status()
+        .expect("run mklink /J");
+    assert!(status.success());
+    let j_stats = inspect_nvidia_dxcache_with_threshold_in(&junc, GpuVendor::Nvidia, threshold, now);
+    assert_eq!(j_stats.active_files, 0);
+    let j_rep =
+        maintain_nvidia_dxcache_with_threshold_in(&junc, GpuVendor::Nvidia, threshold, false, now);
+    assert!(j_rep.skipped_unsafe_dir);
+    assert!(!j_rep.changed());
+    assert!(ext_big.is_file(), "external target behind junction must stay untouched");
+    let _ = fs::remove_dir(&junc);
+}
+
+#[test]
+fn pagefile_preflight_26gb_plus_vram_advisory_and_non_blocking_health_report() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(COMMIT_PREFLIGHT_BASE_GIB, 26);
+
+    // 1. Recommended commit limit math: 26 GiB + adapter VRAM.
+    assert_eq!(recommended_commit_limit_mb(0), 26 * 1024);
+    assert_eq!(recommended_commit_limit_mb(8 * 1024), 34 * 1024);
+    assert_eq!(recommended_commit_limit_mb(12 * 1024), 38 * 1024);
+    assert_eq!(recommended_commit_limit_mb(16 * 1024), 42 * 1024);
+    assert_eq!(recommended_commit_limit_mb(24 * 1024), 50 * 1024);
+
+    // 2. 16 GiB RAM + 16 GiB pagefile (32 GiB commit) on 8 GiB VRAM (< 34 GiB) -> emits advisory!
+    let mem_32 = evaluate_memory_commit(16 * GIB, 32 * GIB);
+    assert!(!mem_32.low_pagefile_warning, "legacy <=16G pagefile check stays compatible");
+    let adv_8g = evaluate_pagefile_preflight(&mem_32, 8 * 1024).expect("32 GiB < 26+8 GiB must advise");
+    assert_eq!(adv_8g.commit_limit_mb, 32 * 1024);
+    assert_eq!(adv_8g.recommended_commit_mb, 34 * 1024);
+    let msg_en = adv_8g.message(false);
+    let msg_ar = adv_8g.message(true);
+    assert!(msg_en.contains("system-managed") && msg_en.contains("26 GB + VRAM"), "got: {msg_en}");
+    assert!(msg_ar.contains("بإدارة النظام") && msg_ar.contains("26"), "got: {msg_ar}");
+    assert!(mem_32.advisory_banner(8 * 1024, false).unwrap().contains("system-managed"));
+    assert!(mem_32.advisory_banner(8 * 1024, true).unwrap().contains("بإدارة النظام"));
+
+    // 3. Exact boundary (34 GiB commit on 8 GiB VRAM) -> clean (no advisory).
+    let mem_34 = evaluate_memory_commit(16 * GIB, 34 * GIB);
+    assert!(evaluate_pagefile_preflight(&mem_34, 8 * 1024).is_none());
+    assert!(mem_34.advisory_banner(8 * 1024, false).is_none());
+
+    // 4. 32 GiB RAM + small 4 GiB fixed pagefile (36 GiB commit) on 16 GiB VRAM (< 42 GiB) -> advises!
+    let mem_36 = evaluate_memory_commit(32 * GIB, 36 * GIB);
+    let adv_16g = evaluate_pagefile_preflight(&mem_36, 16 * 1024)
+        .expect("36 GiB < 26+16 GiB must advise even on 32 GiB RAM");
+    assert_eq!(adv_16g.recommended_commit_mb, 42 * 1024);
+    // Raising commit to 48 GiB clears the advisory cleanly.
+    let mem_48 = evaluate_memory_commit(32 * GIB, 48 * GIB);
+    assert!(evaluate_pagefile_preflight(&mem_48, 16 * 1024).is_none());
+
+    // 5. Failed / zero memory status probe never produces false positives.
+    let mem_zero = evaluate_memory_commit(0, 0);
+    assert!(evaluate_pagefile_preflight(&mem_zero, 16 * 1024).is_none());
+
+    // 6. Health integration (`inspect_health_with_hardware`) is strictly non-blocking:
+    //    `can_launch()` remains `true` even with an active pagefile advisory, and AMD stays DXCache no-op.
+    let sb = TestSandbox::new("health_pagefile_advisory");
+    let game_dir = sb.path().join("Game");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    sb.write(r"runtime\LivingPrismEngine.exe", "MZ");
+    sb.write("game-dir.txt", &format!("{}\r\n", game_dir.display()));
+
+    let health_amd = inspect_health_with_hardware(
+        sb.path(),
+        GpuVendor::Amd,
+        16 * 1024,
+        32 * 1024,
+        &mem_36,
+        true,
+    );
+    assert!(health_amd.can_launch(), "pagefile advisory must never block launching");
+    assert_eq!(health_amd.pagefile_advisory, Some(adv_16g));
+    assert!(!health_amd.nvidia_dxcache.applicable, "AMD must never activate NVIDIA DXCache guard");
+
+    let health_nv_ok = inspect_health_with_hardware(
+        sb.path(),
+        GpuVendor::Nvidia,
+        16 * 1024,
+        32 * 1024,
+        &mem_48,
+        false,
+    );
+    assert!(health_nv_ok.can_launch());
+    assert!(health_nv_ok.pagefile_advisory.is_none());
+    assert!(health_nv_ok.nvidia_dxcache.applicable);
+    assert_eq!(health_nv_ok.nvidia_dxcache.threshold_bytes, DXCACHE_THRESHOLD_32G_BYTES);
 }

@@ -11,8 +11,8 @@ use living_prism::bundle::{
 use living_prism::cache_prune::{format_gb_short, inspect_shader_cache};
 use living_prism::config::{
     WorkspaceMode, WorkspacePaths, backfill_missing_sync_interval, discover_runtime_root,
-    inspect_addons, inspect_engine_tweaks, inspect_health, migrate_legacy_managed_settings,
-    sync_arabic_vice_subtitles,
+    inspect_addons, inspect_engine_tweaks, inspect_health_with_hardware,
+    migrate_legacy_managed_settings, sync_arabic_vice_subtitles,
 };
 use living_prism::diagnostics::{
     LAUNCHER_GUI_MUTEX_NAME, MutexAcquireOutcome, NamedMutexGuard, focus_existing_window_by_class,
@@ -276,7 +276,14 @@ fn main() -> ExitCode {
         let specs = detect_system_specs(&root);
         let mem_commit = detect_memory_commit_info();
         let tdr = probe_tdr_status();
-        let health = inspect_health(&root);
+        let health = inspect_health_with_hardware(
+            &root,
+            specs.gpu.vendor,
+            specs.gpu.vram_mb,
+            specs.ram_total_mb,
+            &mem_commit,
+            true,
+        );
         let addons = inspect_addons(&root);
         let tweaks = inspect_engine_tweaks(&root);
         let cache_stats = inspect_shader_cache(&root);
@@ -328,7 +335,9 @@ fn main() -> ExitCode {
             specs.display.refresh_hz,
             specs.disk.free_mb
         );
-        if let Some(warn) = mem_commit.warning_banner(false) {
+        if let Some(adv) = health.pagefile_advisory {
+            println!("PagefileAdv: {}", adv.message(false));
+        } else if let Some(warn) = mem_commit.warning_banner(false) {
             println!("PagefileWarn: {warn}");
         }
         println!(
@@ -350,6 +359,9 @@ fn main() -> ExitCode {
                 nv_mb.map(|v| v.to_string()).unwrap_or_else(|| "unverified".to_string()),
                 auto_cap.unwrap_or("off")
             );
+            if let Some(dx_summary) = health.nvidia_dxcache.summary_line(false) {
+                println!("DXCache:     {dx_summary}");
+            }
         }
         println!(
             "Health:      engine={} ({}) shaders={}({}) agility={} fsr={} dlss={}({}) xess={}({}) game_dir_valid={} backups={}",

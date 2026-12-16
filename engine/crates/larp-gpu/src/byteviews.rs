@@ -119,7 +119,20 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses by byte offset is made null, said once.
+/// `LARP_BYTEVIEW_PLAIN` (on unless `0`/`off`): see [`srv`].
+fn byteview_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_BYTEVIEW_PLAIN").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        tracing::info!(
+            on,
+            "buffer views under 4 GiB made by element with the plain method (LARP_BYTEVIEW_PLAIN, on unless 0)"
+        );
+        on
+    })
+}
+
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -127,7 +140,15 @@ pub(crate) fn srv(
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+    // (`LARP_BYTEVIEW_PLAIN`, on unless 0; SFL-Larp v1.0.0 by way of larp frontier RC12) A view by
+    // element that ends where the runtime takes it is made by element: the same view, through the
+    // plain `CreateShaderResourceView` (the byte-offset method goes through more of the runtime).
+    let plain = byteview_plain() && element > 0 && {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element) <= LIMIT
+    };
+    let Some(by_offset) = by_offset(device).filter(|_| element > 0 && !plain) else {
         // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
         // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
         // module notes); on such a device it removed the device or left a view that faulted.
@@ -184,8 +205,14 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, made null (said once)"
             );
         });
+        // Not left as it was (upstream #6858): the slot would go on showing
+        // the buffer of its previous view, which a shader then reads in
+        // place of this one. A null view of the same kind reads zeros.
+        // SAFETY: a null view of the same kind into a slot of a heap of ours.
+        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+        crate::shows::wrote(at, None, "as a null buffer view");
     }
 }

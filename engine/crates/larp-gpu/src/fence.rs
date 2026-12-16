@@ -822,4 +822,29 @@ mod tests {
             CloseHandle(ev_later);
         }
     }
+
+    #[test]
+    fn wait_on_address_wakes_when_fence_set_advances_value() {
+        let f = Arc::new(TestFence::new(10));
+        let waiter_fence = Arc::clone(&f);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let addr = gpu_address(waiter_fence.ptr()) as *const AtomicU64;
+            // SAFETY: `waiter_fence` keeps the live aligned `AtomicU64` value alive.
+            let atomic = unsafe { &*addr };
+            let mut observed = atomic.load(Ordering::Acquire);
+            while observed < 11 {
+                // SAFETY: `addr` and `observed` are aligned readable 8-byte values.
+                let _ = unsafe {
+                    wait_on_address(addr.cast::<c_void>(), (&raw const observed).cast(), 8, 500)
+                };
+                observed = atomic.load(Ordering::Acquire);
+            }
+            let _ = tx.send(observed);
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        set(f.ptr(), 11);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(11));
+        handle.join().unwrap();
+    }
 }

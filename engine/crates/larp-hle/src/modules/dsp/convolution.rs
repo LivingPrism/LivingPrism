@@ -98,22 +98,26 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: runtime AVX2 + FMA feature check passed and `Spectrum` holds `HALF_BINS` (1024) f32 lanes.
+            unsafe {
+                convolve_partitions_avx2_fma(
+                    &mut self.fft_buf,
+                    &self.ring,
+                    &self.ir_partitions,
+                    head,
+                    n,
+                );
             }
+        } else {
+            convolve_partitions_scalar(&mut self.fft_buf, &self.ring, &self.ir_partitions, head, n);
         }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
-            }
-        }
+        #[cfg(not(target_arch = "x86_64"))]
+        convolve_partitions_scalar(&mut self.fft_buf, &self.ring, &self.ir_partitions, head, n);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
@@ -130,6 +134,183 @@ impl ConvolutionState {
             output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
             output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
         }
+    }
+}
+
+fn convolve_partitions_scalar(
+    acc: &mut Spectrum,
+    ring: &[Spectrum],
+    ir: &[Spectrum],
+    head: usize,
+    n: usize,
+) {
+    let x0 = &ring[head];
+    let h0 = &ir[0];
+    for b in 0..HALF_BINS {
+        acc.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
+        acc.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+    }
+    for k in 1..n {
+        let x_part = &ring[ring_slot(head, n, k)];
+        let ir_part = &ir[k];
+        for b in 0..HALF_BINS {
+            acc.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
+            acc.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+        }
+    }
+}
+
+/// AVX2+FMA 4-partition batched complex MAC over split real/imag `Spectrum` buffers
+/// (vodka-amd `0244875aa` / LarperZ3n). Keeps each 8-bin accumulator pair in YMM
+/// registers across 4 partitions to cut L1 accumulator load/store traffic 4x.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn convolve_partitions_avx2_fma(
+    acc: &mut Spectrum,
+    ring: &[Spectrum],
+    ir: &[Spectrum],
+    head: usize,
+    n: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_load_ps, _mm256_mul_ps, _mm256_store_ps,
+    };
+    const _: () = assert!(HALF_BINS % 8 == 0);
+    debug_assert!(n > 0 && ring.len() >= n && ir.len() >= n && head < n);
+
+    let acc_re = acc.re.as_mut_ptr();
+    let acc_im = acc.im.as_mut_ptr();
+
+    // First partition initializes `acc` (or batches partitions 0..4 in one pass).
+    let mut k = if n >= 4 {
+        let x0 = &ring[ring_slot(head, n, 0)];
+        let x1 = &ring[ring_slot(head, n, 1)];
+        let x2 = &ring[ring_slot(head, n, 2)];
+        let x3 = &ring[ring_slot(head, n, 3)];
+        let h0 = &ir[0];
+        let h1 = &ir[1];
+        let h2 = &ir[2];
+        let h3 = &ir[3];
+        let mut b = 0usize;
+        while b < HALF_BINS {
+            // SAFETY: `Spectrum` is 32-byte aligned with `HALF_BINS` (1024) f32 elements.
+            unsafe {
+                let xr0 = _mm256_load_ps(x0.re.as_ptr().add(b));
+                let xi0 = _mm256_load_ps(x0.im.as_ptr().add(b));
+                let hr0 = _mm256_load_ps(h0.re.as_ptr().add(b));
+                let hi0 = _mm256_load_ps(h0.im.as_ptr().add(b));
+                let mut ar = _mm256_fnmadd_ps(xi0, hi0, _mm256_mul_ps(xr0, hr0));
+                let mut ai = _mm256_fmadd_ps(xi0, hr0, _mm256_mul_ps(xr0, hi0));
+
+                macro_rules! mac_spec {
+                    ($x:expr, $h:expr) => {{
+                        let xr = _mm256_load_ps($x.re.as_ptr().add(b));
+                        let xi = _mm256_load_ps($x.im.as_ptr().add(b));
+                        let hr = _mm256_load_ps($h.re.as_ptr().add(b));
+                        let hi = _mm256_load_ps($h.im.as_ptr().add(b));
+                        ar = _mm256_fmadd_ps(xr, hr, ar);
+                        ar = _mm256_fnmadd_ps(xi, hi, ar);
+                        ai = _mm256_fmadd_ps(xr, hi, ai);
+                        ai = _mm256_fmadd_ps(xi, hr, ai);
+                    }};
+                }
+
+                mac_spec!(x1, h1);
+                mac_spec!(x2, h2);
+                mac_spec!(x3, h3);
+
+                _mm256_store_ps(acc_re.add(b), ar);
+                _mm256_store_ps(acc_im.add(b), ai);
+            }
+            b += 8;
+        }
+        4
+    } else {
+        let x0 = &ring[head];
+        let h0 = &ir[0];
+        let mut b = 0usize;
+        while b < HALF_BINS {
+            // SAFETY: 32-byte aligned `Spectrum` slices of length `HALF_BINS`.
+            unsafe {
+                let xr = _mm256_load_ps(x0.re.as_ptr().add(b));
+                let xi = _mm256_load_ps(x0.im.as_ptr().add(b));
+                let hr = _mm256_load_ps(h0.re.as_ptr().add(b));
+                let hi = _mm256_load_ps(h0.im.as_ptr().add(b));
+                let ar = _mm256_fnmadd_ps(xi, hi, _mm256_mul_ps(xr, hr));
+                let ai = _mm256_fmadd_ps(xi, hr, _mm256_mul_ps(xr, hi));
+                _mm256_store_ps(acc_re.add(b), ar);
+                _mm256_store_ps(acc_im.add(b), ai);
+            }
+            b += 8;
+        }
+        1
+    };
+
+    while k + 4 <= n {
+        let x0 = &ring[ring_slot(head, n, k)];
+        let x1 = &ring[ring_slot(head, n, k + 1)];
+        let x2 = &ring[ring_slot(head, n, k + 2)];
+        let x3 = &ring[ring_slot(head, n, k + 3)];
+        let h0 = &ir[k];
+        let h1 = &ir[k + 1];
+        let h2 = &ir[k + 2];
+        let h3 = &ir[k + 3];
+        let mut b = 0usize;
+        while b < HALF_BINS {
+            // SAFETY: 32-byte aligned `Spectrum` slices of length `HALF_BINS`.
+            unsafe {
+                let mut ar = _mm256_load_ps(acc_re.add(b));
+                let mut ai = _mm256_load_ps(acc_im.add(b));
+
+                macro_rules! mac_spec {
+                    ($x:expr, $h:expr) => {{
+                        let xr = _mm256_load_ps($x.re.as_ptr().add(b));
+                        let xi = _mm256_load_ps($x.im.as_ptr().add(b));
+                        let hr = _mm256_load_ps($h.re.as_ptr().add(b));
+                        let hi = _mm256_load_ps($h.im.as_ptr().add(b));
+                        ar = _mm256_fmadd_ps(xr, hr, ar);
+                        ar = _mm256_fnmadd_ps(xi, hi, ar);
+                        ai = _mm256_fmadd_ps(xr, hi, ai);
+                        ai = _mm256_fmadd_ps(xi, hr, ai);
+                    }};
+                }
+
+                mac_spec!(x0, h0);
+                mac_spec!(x1, h1);
+                mac_spec!(x2, h2);
+                mac_spec!(x3, h3);
+
+                _mm256_store_ps(acc_re.add(b), ar);
+                _mm256_store_ps(acc_im.add(b), ai);
+            }
+            b += 8;
+        }
+        k += 4;
+    }
+
+    while k < n {
+        let xp = &ring[ring_slot(head, n, k)];
+        let hp = &ir[k];
+        let mut b = 0usize;
+        while b < HALF_BINS {
+            // SAFETY: 32-byte aligned `Spectrum` slices of length `HALF_BINS`.
+            unsafe {
+                let mut ar = _mm256_load_ps(acc_re.add(b));
+                let mut ai = _mm256_load_ps(acc_im.add(b));
+                let xr = _mm256_load_ps(xp.re.as_ptr().add(b));
+                let xi = _mm256_load_ps(xp.im.as_ptr().add(b));
+                let hr = _mm256_load_ps(hp.re.as_ptr().add(b));
+                let hi = _mm256_load_ps(hp.im.as_ptr().add(b));
+                ar = _mm256_fmadd_ps(xr, hr, ar);
+                ar = _mm256_fnmadd_ps(xi, hi, ar);
+                ai = _mm256_fmadd_ps(xr, hi, ai);
+                ai = _mm256_fmadd_ps(xi, hr, ai);
+                _mm256_store_ps(acc_re.add(b), ar);
+                _mm256_store_ps(acc_im.add(b), ai);
+            }
+            b += 8;
+        }
+        k += 1;
     }
 }
 

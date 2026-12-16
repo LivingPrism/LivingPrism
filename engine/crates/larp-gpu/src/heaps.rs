@@ -431,6 +431,31 @@ static RELEASE_WAKE: Condvar = Condvar::new();
 static RELEASE_DRAINED: Condvar = Condvar::new();
 static RELEASE_CLOSED: AtomicBool = AtomicBool::new(false);
 
+fn parse_heap_release_thread(val: Option<&str>) -> bool {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+/// Whether empty 64–128 MiB `ID3D12Heap` teardowns offload to the dedicated
+/// `larp-heap-release` thread (`LARP_HEAP_RELEASE_THREAD`, default ON).
+fn heap_release_thread_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_heap_release_thread(
+            std::env::var("LARP_HEAP_RELEASE_THREAD").ok().as_deref(),
+        );
+        if !on {
+            tracing::info!("heaps: async heap release thread disabled (LARP_HEAP_RELEASE_THREAD=0)");
+        }
+        on
+    })
+}
+
 fn should_release_async(
     size: u64,
     pending_bytes: u64,
@@ -457,6 +482,14 @@ fn ensure_release_worker() -> bool {
         let spawned = std::thread::Builder::new()
             .name("larp-heap-release".into())
             .spawn(|| {
+                // Keep background WDDM unmaps below active render/submit threads.
+                // SAFETY: `GetCurrentThread` returns a valid pseudo-handle.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    );
+                }
                 let mut q = RELEASE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let Some(job) = q.items.pop_front() else {
@@ -577,12 +610,44 @@ fn retire_heaps_async(kind: Kind, heaps: Vec<Heap>) {
         &RELEASE_CLOSED,
         &RELEASE_QUEUE,
         &RELEASE_WAKE,
-        under_release_pressure(kind),
+        !heap_release_thread_on() || under_release_pressure(kind),
         ASYNC_RELEASE_CAP_BYTES,
         ensure_release_worker,
         items,
         |job| release_card_heap(job.kind, Some(job.heap)),
     );
+}
+
+/// Synchronously flushes any empty `ID3D12Heap`s currently queued on
+/// `larp-heap-release` (without permanently closing the worker) so commit
+/// returns to WDDM immediately on an `E_OUTOFMEMORY` retry.
+///
+/// Must NEVER be called while holding `POOLS`.
+pub(crate) fn drain_pending_releases() {
+    let stolen: Vec<PendingRelease> = {
+        let mut q = RELEASE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(q.items.len());
+        while let Some(job) = q.items.pop_front() {
+            q.pending_bytes = q.pending_bytes.saturating_sub(job.heap.size);
+            out.push(job);
+        }
+        out
+    };
+    for job in stolen {
+        release_card_heap(job.kind, Some(job.heap));
+    }
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut q = RELEASE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    while q.active {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let (guard, _) = RELEASE_DRAINED
+            .wait_timeout(q, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        q = guard;
+    }
 }
 
 /// Permanently closes the async heap release queue and drains any pending or
@@ -710,12 +775,19 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let made = create_buffer_heap_with(|flags| {
-        let desc = D3D12_HEAP_DESC { Flags: flags, ..base_desc };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
-    });
+    let make_heap = || {
+        create_buffer_heap_with(|flags| {
+            let desc = D3D12_HEAP_DESC { Flags: flags, ..base_desc };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
+        })
+    };
+    let made = if len != 0 {
+        crate::host::retry_on_oom("buffer heap", size, make_heap)
+    } else {
+        make_heap()
+    };
     let Some(heap) = made.ok().flatten() else {
         if len == 0 {
             return None;
@@ -821,28 +893,39 @@ pub(crate) fn release_empty_spares() {
     }
 }
 
-/// Releases cold, fully empty `DEFAULT` card heaps under local memory pressure
-/// (5 s idle on `< 10 GiB` cards at/past target; 1 s idle whenever VRAM exceeds
-/// the OS budget). The pool lock covers the age check and removal so a racing
-/// allocation either takes the heap and clears `empty_since` or skips it.
+/// Releases cold, fully empty `DEFAULT` card heaps:
+/// - `1 s` idle whenever VRAM exceeds the OS budget (reclaims all empty heaps);
+/// - `5 s` idle on `< 10 GiB` cards at/past target (reclaims 1 per call);
+/// - `10 s` idle on `>= 10 GiB` cards whenever > 1 empty spare is retained
+///   (keeps 1 warm spare for zero-stall reuse while returning excess 128 MiB spares).
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let over_budget = f.used > f.budget;
-    if !over_budget && (!crate::cardmem::tight_budget() || f.used < f.target()) {
-        return;
-    }
+    let tight_over_target = crate::cardmem::tight_budget() && f.used >= f.target();
     let now = crate::host::now_ms();
-    let idle_ms = if over_budget { OVER_BUDGET_IDLE_MS } else { SPARE_IDLE_MS };
+    let idle_ms = if over_budget {
+        OVER_BUDGET_IDLE_MS
+    } else if tight_over_target {
+        SPARE_IDLE_MS
+    } else {
+        SPARE_IDLE_MS * 2
+    };
+    let keep_warm = if over_budget || tight_over_target { 0usize } else { 1usize };
     let mut released: Vec<Heap> = Vec::new();
     {
         let mut pools = pools();
+        let mut kept = 0usize;
         for slot in &mut pools[Kind::Card as usize].heaps {
-            if slot.as_ref().is_some_and(|h| spare_idle_for(h.empty_since, now, idle_ms))
-                && let Some(h) = slot.take()
-            {
-                released.push(h);
-                if !over_budget {
-                    break;
+            if slot.as_ref().is_some_and(|h| spare_idle_for(h.empty_since, now, idle_ms)) {
+                if kept < keep_warm {
+                    kept += 1;
+                    continue;
+                }
+                if let Some(h) = slot.take() {
+                    released.push(h);
+                    if !over_budget {
+                        break;
+                    }
                 }
             }
         }
@@ -1384,5 +1467,18 @@ mod tests {
         release_empty_spares();
         let after = counts();
         assert_eq!(after[3], before[3]);
+    }
+
+    #[test]
+    fn parse_heap_release_thread_defaults_on_and_honors_kill_switch() {
+        assert!(parse_heap_release_thread(None));
+        assert!(parse_heap_release_thread(Some("")));
+        assert!(parse_heap_release_thread(Some("1")));
+        assert!(parse_heap_release_thread(Some("on")));
+        assert!(!parse_heap_release_thread(Some("0")));
+        assert!(!parse_heap_release_thread(Some(" 0 ")));
+        assert!(!parse_heap_release_thread(Some("off")));
+        assert!(!parse_heap_release_thread(Some("false")));
+        assert!(!parse_heap_release_thread(Some("no")));
     }
 }

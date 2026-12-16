@@ -191,22 +191,48 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Applies Windows 11 EcoQoS execution-speed and timer-resolution opt-out masks.
-/// If the combined update is rejected (e.g. older Windows builds that reject
-/// `IGNORE_TIMER_RESOLUTION`), each opt-out is applied independently so the
-/// 1 ms mixer timer opt-out is never dropped silently.
-fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
+/// Parses `LARP_EXECUTION_SPEED`: defaults to ON (`true`, opting out of both
+/// Windows 11 EcoQoS execution-speed throttling and timer-resolution throttling).
+/// `0`, `off`, `false`, or `no` leaves execution-speed throttling to Windows
+/// while still opting out of timer-resolution throttling.
+fn execution_speed_wanted(setting: Option<&str>) -> bool {
+    !setting.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Applies Windows 11 EcoQoS execution-speed and timer-resolution opt-out masks
+/// and returns the bitmask of flags Windows accepted. If the combined update is
+/// rejected (e.g. older Windows builds that reject `IGNORE_TIMER_RESOLUTION`),
+/// each opt-out is applied independently so neither opt-out is dropped silently.
+fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) -> u32 {
     use windows_sys::Win32::System::Threading::{
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
     };
-    if setting.map(str::trim) == Some("0") {
-        apply(TIMER);
-    } else if !apply(SPEED | TIMER) {
-        // If the combined update is rejected, apply each opt-out independently
-        // so the 1 ms mixer timer opt-out is never dropped silently.
-        apply(SPEED);
-        apply(TIMER);
+    let mut take = |mask| if apply(mask) { mask } else { 0 };
+    if !execution_speed_wanted(setting) {
+        return take(TIMER);
+    }
+    match take(SPEED | TIMER) {
+        0 => take(SPEED) | take(TIMER),
+        both => both,
+    }
+}
+
+fn throttling_words(taken: u32) -> &'static str {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    match (taken & SPEED != 0, taken & TIMER != 0) {
+        (true, true) => "both",
+        (true, false) => "execution speed alone",
+        (false, true) => "timer resolution alone",
+        (false, false) => "neither",
     }
 }
 
@@ -270,22 +296,31 @@ fn request_nt_timer_resolution(desired_100ns: u32) -> Option<(i32, u32)> {
 }
 
 /// Gives the process the console's 1 ms timers (`timeBeginPeriod(1)`) and opts
-/// out of Windows 11 EcoQoS CPU execution-speed throttling. Opt-in
-/// `LARP_TIMER_RES_US=500` requests sub-millisecond `NtSetTimerResolution`, and
-/// opt-in `LARP_PROCESS_PRIORITY=above_normal` elevates process priority class.
+/// out of Windows 11 EcoQoS CPU execution-speed (`LARP_EXECUTION_SPEED`, default
+/// ON) and timer-resolution throttling. Opt-in `LARP_TIMER_RES_US=500` requests
+/// sub-millisecond `NtSetTimerResolution`, and opt-in
+/// `LARP_PROCESS_PRIORITY=above_normal` elevates process priority class.
+///
 /// Titles pace themselves with short waits (the title's audio mixer sleeps about
 /// 4 ms per 5.3 ms block) and cannot tune the timer on the console; a desktop
 /// process waits in 15.6 ms ticks unless it asks for finer ones, and Windows 11
 /// drops both timer resolution and CPU speed while the window is unfocused or
-/// occluded unless the process opts out. Process-wide, for the whole run.
+/// occluded unless the process opts out. Idempotent process-wide (`Once`).
 pub fn use_console_timers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(apply_console_timers);
+}
+
+fn apply_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
         SetProcessInformation,
     };
-    configure_throttling(None, |mask| {
+    let speed_env = std::env::var("LARP_EXECUTION_SPEED").ok();
+    let speed = execution_speed_wanted(speed_env.as_deref());
+    let taken = configure_throttling(speed_env.as_deref(), |mask| {
         let keep = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: mask,
@@ -301,6 +336,16 @@ pub fn use_console_timers() {
             ) != 0
         }
     });
+    let asked = if speed {
+        "execution speed and timer"
+    } else {
+        "timer alone"
+    };
+    tracing::info!(
+        asked,
+        accepted = throttling_words(taken),
+        "process power throttling opt-out (LARP_EXECUTION_SPEED)"
+    );
     // Always keep `timeBeginPeriod(1)` active as the baseline/fallback.
     // SAFETY: process-wide timer resolution request.
     unsafe {
@@ -347,7 +392,10 @@ pub fn use_console_timers() {
 
 #[cfg(test)]
 mod throttling_tests {
-    use super::{configure_throttling, parse_timer_res_100ns, wants_above_normal_priority};
+    use super::{
+        configure_throttling, execution_speed_wanted, parse_timer_res_100ns, throttling_words,
+        wants_above_normal_priority,
+    };
     use windows_sys::Win32::System::Threading::{
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
@@ -355,9 +403,9 @@ mod throttling_tests {
 
     #[test]
     fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
-        let masks = |setting: Option<&str>, combined_ok: bool| {
+        let run = |setting: Option<&str>, combined_ok: bool| {
             let mut calls = Vec::new();
-            configure_throttling(setting, |mask| {
+            let taken = configure_throttling(setting, |mask| {
                 calls.push(mask);
                 if mask == (SPEED | TIMER) {
                     combined_ok
@@ -365,12 +413,24 @@ mod throttling_tests {
                     true
                 }
             });
-            calls
+            (calls, taken)
         };
-        assert_eq!(masks(None, true), [SPEED | TIMER]);
-        assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
-        assert_eq!(masks(Some(" 0 "), true), [TIMER]);
-        assert_eq!(masks(Some("0"), false), [TIMER]);
+        assert_eq!(run(None, true), (vec![SPEED | TIMER], SPEED | TIMER));
+        assert_eq!(run(Some("1"), false), (vec![SPEED | TIMER, SPEED, TIMER], SPEED | TIMER));
+        assert_eq!(run(Some(" 0 "), true), (vec![TIMER], TIMER));
+        assert_eq!(run(Some("off"), false), (vec![TIMER], TIMER));
+
+        assert!(execution_speed_wanted(None));
+        assert!(execution_speed_wanted(Some("1")));
+        assert!(!execution_speed_wanted(Some("0")));
+        assert!(!execution_speed_wanted(Some("off")));
+        assert!(!execution_speed_wanted(Some("false")));
+        assert!(!execution_speed_wanted(Some("no")));
+
+        assert_eq!(throttling_words(SPEED | TIMER), "both");
+        assert_eq!(throttling_words(SPEED), "execution speed alone");
+        assert_eq!(throttling_words(TIMER), "timer resolution alone");
+        assert_eq!(throttling_words(0), "neither");
     }
 
     #[test]

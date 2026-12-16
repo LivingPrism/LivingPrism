@@ -40,6 +40,9 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// The title's depth format was a 16-bit one, which the host keeps in a
+    /// 24-bit stand-in ([`scale_depth_bias`]).
+    dsv_was_d16: bool,
     samples: DXGI_SAMPLE_DESC,
 }
 
@@ -97,6 +100,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            dsv_was_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -164,7 +168,49 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// `LARP_D16_BIAS=0` hands the host the console's 16-bit depth bias unscaled,
+/// as before (on by default). From VIctory Bogdy (ByBogdy/victory-bogdy
+/// engine V2.3, GPL-3.0).
+fn d16_bias_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_D16_BIAS").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
+/// A title's constant depth bias as the host takes it. On a UNORM depth
+/// buffer D3D12 applies `DepthBias * 2^-bits`: the console's 16-bit depth
+/// formats (118 to 120) have 24-bit stand-ins on the host
+/// (`crate::resource::pc_format`), where the same bias is 2^8 times too
+/// small (shadow acne), so it is scaled by 256. The slope-scaled bias and
+/// the clamp are in depth units and stay as they are.
+///
+/// The pipeline's description (its key and blob name) keeps the title's
+/// value: a blob made before carries the unscaled bias, which the host
+/// refuses for the scaled description, and the pipeline is made again and
+/// its entry replaced once (`super::blobs::pipeline`).
+fn scale_depth_bias(bias: i32, dsv_was_d16: bool) -> i32 {
+    if dsv_was_d16 {
+        bias.saturating_mul(256)
+    } else {
+        bias
+    }
+}
+
 impl GraphicsState {
+    /// The title's rasterizer state as the host takes it ([`scale_depth_bias`]).
+    fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        D3D12_RASTERIZER_DESC {
+            DepthBias: scale_depth_bias(self.rasterizer.DepthBias, self.dsv_was_d16),
+            ..self.rasterizer
+        }
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -248,6 +294,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.dsv_was_d16 = matches!(f, 118..=120) && d16_bias_fix();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -918,34 +965,79 @@ impl HostPipeline {
         });
         use larp_shader::emit::TranslateVariant;
         // Each stage, and its translation variant (Normal, QuadMasked, or MeshDepthOnly).
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, TranslateVariant::Normal)]
-        } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (
-                    ms,
-                    D3D12_SHADER_VISIBILITY_MESH,
-                    if mesh_depth_only {
-                        TranslateVariant::MeshDepthOnly
-                    } else {
-                        TranslateVariant::Normal
-                    },
-                ),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, TranslateVariant::Normal),
-                (None, None) => return refuse("no vertex or mesh shader", shaders),
-            };
-            let mut stages = vec![first];
-            let ps_variant = if quad {
-                TranslateVariant::QuadMasked
+        let mut stages: Vec<(Arc<Shader>, D3D12_SHADER_VISIBILITY, TranslateVariant)> =
+            if let Some(cs) = compute {
+                vec![(Arc::clone(cs), D3D12_SHADER_VISIBILITY_ALL, TranslateVariant::Normal)]
             } else {
-                TranslateVariant::Normal
+                let first = match (mesh, find("vertex")) {
+                    (Some(ms), _) => (
+                        Arc::clone(ms),
+                        D3D12_SHADER_VISIBILITY_MESH,
+                        if mesh_depth_only {
+                            TranslateVariant::MeshDepthOnly
+                        } else {
+                            TranslateVariant::Normal
+                        },
+                    ),
+                    (None, Some(vs)) => {
+                        (Arc::clone(vs), D3D12_SHADER_VISIBILITY_VERTEX, TranslateVariant::Normal)
+                    }
+                    (None, None) => return refuse("no vertex or mesh shader", shaders),
+                };
+                let mut stages = vec![first];
+                let ps_variant = if quad {
+                    TranslateVariant::QuadMasked
+                } else {
+                    TranslateVariant::Normal
+                };
+                stages.extend(
+                    find("pixel").map(|ps| (Arc::clone(ps), D3D12_SHADER_VISIBILITY_PIXEL, ps_variant)),
+                );
+                stages.extend(
+                    quad_stage
+                        .as_ref()
+                        .map(|ps| (Arc::clone(ps), D3D12_SHADER_VISIBILITY_PIXEL, TranslateVariant::Normal)),
+                );
+                stages
             };
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, ps_variant)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, TranslateVariant::Normal)));
-            stages
-        };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        }
+        // Mesh output pruning (`LARP_MESH_OUTPUT_PRUNE`): if a mesh shader's
+        // output payload exceeds D3D12's 32 KiB limit, re-translate the MS+PS
+        // pair without arbitrary-semantic outputs that the PS never reads.
+        let mut active_prune = None;
+        if mesh.is_some()
+            && !mesh_depth_only
+            && quad_stage.is_none()
+            && stages.len() == 2
+            && stages[1].1 == D3D12_SHADER_VISIBILITY_PIXEL
+            && let Some((pruned_ms, pruned_ps, prune)) =
+                mesh_prune::pair(&stages[0].0, &stages[1].0, quad)
+        {
+            stages[0].0 = pruned_ms;
+            stages[1].0 = pruned_ps;
+            active_prune = Some(prune);
+        }
+        // FP16 export clamping (`LARP_FP16_EXPORT_CLAMP`): clamp pixel shader
+        // color exports targeting 16-bit float / R11G11B10 / R9G9B9E5 render
+        // targets to finite half range (preventing NaN/Inf bloom fireflies).
+        if quad_stage.is_none()
+            && let Some(g) = g
+        {
+            let mask = fp16_exports::targets(g);
+            if mask != 0
+                && let Some((ps_slot, _, ps_variant)) = stages
+                    .iter_mut()
+                    .find(|(_, v, _)| *v == D3D12_SHADER_VISIBILITY_PIXEL)
+            {
+                let is_quad = *ps_variant == TranslateVariant::QuadMasked;
+                if let Some(clamped_ps) =
+                    fp16_exports::variant(&*ps_slot, mask, is_quad, active_prune.as_ref())
+                {
+                    *ps_slot = clamped_ps;
+                }
+            }
         }
         fn translation(s: &Shader, variant: TranslateVariant, unreplaced: bool) -> Option<&Translated> {
             if unreplaced {
@@ -959,14 +1051,14 @@ impl HostPipeline {
             }
         }
         let mut dxils: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(stages.len());
-        for &(s, _, variant) in &stages {
-            translation(s, variant, false)?;
-            dxils.push(Some(s.dxil_bytes(variant, false)?));
+        for (s, _, variant) in &stages {
+            translation(s, *variant, false)?;
+            dxils.push(Some(s.dxil_bytes(*variant, false)?));
         }
         let rect_plan = if compute.is_none() && mesh.is_none() {
             match stages.first() {
-                Some(&(vs_shader, _, vs_variant)) => {
-                    let vs_t = translation(vs_shader, vs_variant, false)?;
+                Some((vs_shader, _, vs_variant)) => {
+                    let vs_t = translation(vs_shader, *vs_variant, false)?;
                     let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
                     resolve_zero_gs_rect_plan(
                         g.map(|g| g.topology.0),
@@ -1022,15 +1114,22 @@ impl HostPipeline {
             let wanted = stages
                 .iter()
                 .enumerate()
-                .map(|(k, &(shader, visibility, variant))| {
-                    Some((translation(shader, variant, k == 0 && vs_unreplaced)?.host.user_data_dwords(), visibility))
+                .map(|(k, (shader, visibility, variant))| {
+                    Some((
+                        translation(shader, *variant, k == 0 && vs_unreplaced)?
+                            .host
+                            .user_data_dwords(),
+                        *visibility,
+                    ))
                 })
                 .collect::<Option<Vec<_>>>()?;
             hoist_user_data(&mut params, &wanted)
         } else {
             vec![None; stages.len()]
         };
-        for (k, &(shader, visibility, variant)) in stages.iter().enumerate() {
+        for (k, (shader, visibility, variant)) in stages.iter().enumerate() {
+            let visibility = *visibility;
+            let variant = *variant;
             let unreplaced = k == 0 && vs_unreplaced;
             let translated = translation(shader, variant, unreplaced)?;
             let t = &translated.host;
@@ -1153,11 +1252,14 @@ impl HostPipeline {
         if is_amd {
             note_root_cost(&params);
         }
-        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
-        let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
+        let deny = if !deny_unused_stages(is_amd) {
             D3D12_ROOT_SIGNATURE_FLAG_NONE
         } else {
-            denied_stages(&visible)
+            let has_pixel = stages
+                .iter()
+                .any(|(_, v, _)| *v == D3D12_SHADER_VISIBILITY_PIXEL);
+            let rect_gs_possible = g.is_some_and(|s| s.topology.0 == RECTANGLES) && !zero_gs_rect;
+            denied_stages_for(compute.is_some(), mesh.is_some(), has_pixel, rect_gs_possible)
         };
         let allow_input_layout = compute.is_none() && !zero_gs_rect;
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, allow_input_layout, deny) {
@@ -1206,9 +1308,38 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                    host.log_messages();
-                    return None;
+                    let Some(other) = wave_pin::again(&stages[0].0, dxil(0), &host.device, &e) else {
+                        tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                        host.log_messages();
+                        return None;
+                    };
+                    let retry_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: a borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: other.dxil.as_ptr().cast(),
+                            BytecodeLength: other.dxil.len(),
+                        },
+                        ..Default::default()
+                    };
+                    let retry_name = super::blobs::name("compute", &root_blob, &[other.dxil.as_slice()], "");
+                    let retry_made = super::blobs::pipeline(
+                        &retry_name,
+                        "compute",
+                        // SAFETY: `retry_desc` and `other.dxil` outlive the call.
+                        |attempt| unsafe {
+                            let desc = with_cached(&retry_desc, attempt.cached, |d, c| d.CachedPSO = c);
+                            attempt.create(larp_shader::emit::host::PipelineDesc::Compute(&host.device, &desc))
+                        },
+                    );
+                    if retry_made.is_err() && super::blobs::passed_over() {
+                        return None;
+                    }
+                    let Some(pso) = wave_pin::made(&stages[0].0, retry_made) else {
+                        host.log_messages();
+                        return None;
+                    };
+                    pso
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -1327,7 +1458,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: if zero_gs_rect {
                 D3D12_INPUT_LAYOUT_DESC::default()
@@ -1676,7 +1807,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1695,7 +1826,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1781,22 +1912,41 @@ pub(crate) fn hoist_user_data(
         .collect()
 }
 
-/// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
-/// any stage's root views. Temporary A/B kill-switch `LARP_ROOT_CONSTANTS_FIRST=0`
-/// disables this for comparison; remove the env var once RX 9070 XT A/B confirms
-/// the win. Never enabled when `!is_amd`.
-fn constants_first(is_amd: bool) -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
+/// Parses an environment switch that defaults ON (`0`/`off`/`false`/`no` disables).
+pub(crate) fn parse_bool_default_on(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
 }
 
-/// Set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS` for graphics
-/// stages absent from the pipeline on both AMD and NVIDIA (so NVIDIA also
-/// benefits from tighter driver root-argument binding). Kill-switch
-/// `LARP_ROOT_DENY_UNUSED=0` disables this for comparison.
+/// `LARP_AMD_ROOTS` (default ON; `0`/`off`/`false`/`no` disables):
+/// prioritizes 32-bit root constants at parameter index 0 on AMD (keeping hot
+/// per-draw constants in the first user-data SGPRs) and denies absent stage
+/// root access (including GS on non-rectangle / mesh / compute pipelines and
+/// all graphics stages on compute pipelines).
+fn amd_roots_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bool_default_on(std::env::var("LARP_AMD_ROOTS").ok().as_deref()))
+}
+
+/// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
+/// any stage's root views. Kill-switches `LARP_AMD_ROOTS=0` or
+/// `LARP_ROOT_CONSTANTS_FIRST=0` disable this for comparison. Never enabled when `!is_amd`.
+fn constants_first(is_amd: bool) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    is_amd
+        && amd_roots_enabled()
+        && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
+}
+
+/// Set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS` for stages absent
+/// from the pipeline on both AMD and NVIDIA (so NVIDIA also benefits from
+/// tighter driver root-argument binding). Kill-switches `LARP_AMD_ROOTS=0` or
+/// `LARP_ROOT_DENY_UNUSED=0` disable this for comparison.
 fn deny_unused_stages(_is_amd: bool) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
-    !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
+    amd_roots_enabled()
+        && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
 }
 
 /// Root dwords one AMD graphics stage can take before the driver spills the
@@ -1864,6 +2014,7 @@ fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
 /// translated pipeline runs (hull, domain, amplification), plus any of vertex,
 /// mesh, and pixel absent from `visible`. Geometry access is kept because
 /// `rect_list_gs` may be attached after the root signature is created.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
     let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
         | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
@@ -1878,6 +2029,462 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
         }
     }
     deny
+}
+
+/// Full absent-stage root-access denial (`LARP_AMD_ROOTS`):
+/// denies hull, domain, and amplification always; vertex on compute or mesh;
+/// mesh whenever `!mesh`; pixel whenever `!pixel`; and geometry whenever
+/// `!rectangles || mesh || compute` (only actual `rect_list_gs` pipelines keep GS).
+pub(crate) fn denied_stages_for(
+    compute: bool,
+    mesh: bool,
+    pixel: bool,
+    rectangles: bool,
+) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    if compute || mesh {
+        deny |= D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS;
+    }
+    if !mesh {
+        deny |= D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+    }
+    if !pixel {
+        deny |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+    }
+    if !rectangles || mesh || compute {
+        deny |= D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+    }
+    deny
+}
+
+/// Builds a pipeline-local derived `Shader` (used by `mesh_prune` and
+/// `fp16_exports`) whose `dxil` stays pinned in memory (`persisted_in_cache: false`)
+/// so `shed_dxil` never evicts it and `dxil_bytes` serves it directly without
+/// re-loading the base container's default variant.
+fn derived_shader(
+    base: &Shader,
+    host_shader: larp_shader::emit::HostShader,
+    base_t: &Translated,
+    quad: bool,
+) -> Arc<Shader> {
+    let mut t = Translated {
+        host: host_shader,
+        used: base_t.used.clone(),
+        stores: base_t.stores,
+        stores_by_address: base_t.stores_by_address,
+        stores_images: base_t.stores_images,
+        threads: base_t.threads,
+        replaced: false,
+        persisted_in_cache: false,
+        dxil: std::sync::Mutex::new(None),
+    };
+    t.store_dxil();
+    let translated = OnceLock::new();
+    let quad_slot = OnceLock::new();
+    if quad {
+        let _ = quad_slot.set(Some(t));
+    } else {
+        let _ = translated.set(Some(t));
+    }
+    Arc::new(Shader {
+        stage: base.stage,
+        hash: base.hash.clone(),
+        cull: base.cull,
+        container: Arc::clone(&base.container),
+        translated,
+        unreplaced: OnceLock::new(),
+        quad: quad_slot,
+        mesh_depth: OnceLock::new(),
+    })
+}
+
+mod mesh_prune {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+
+    use larp_shader::emit::{
+        OutputPrune, TranslateVariant, inputs_unlinked, mesh_output_limit, mesh_output_prune,
+        mesh_output_size, rows_differ, unread_outputs,
+    };
+
+    use super::{Shader, Translated, derived_shader};
+
+    #[allow(dead_code)]
+    pub(crate) static MESH_PRUNED: [AtomicU64; 3] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+
+    type PairKey = (String, String, bool);
+    type PairVal = Option<(Arc<Shader>, Arc<Shader>, Arc<OutputPrune>)>;
+
+    static PAIRS: Mutex<Option<HashMap<PairKey, PairVal>>> = Mutex::new(None);
+
+    pub(super) fn pair(
+        ms: &Arc<Shader>,
+        ps: &Arc<Shader>,
+        quad: bool,
+    ) -> Option<(Arc<Shader>, Arc<Shader>, Arc<OutputPrune>)> {
+        if !mesh_output_prune() || ms.container.is_empty() || ps.container.is_empty() {
+            return None;
+        }
+        let mt = ms.translated()?;
+        let ps_variant = if quad {
+            TranslateVariant::QuadMasked
+        } else {
+            TranslateVariant::Normal
+        };
+        let pt = if quad {
+            ps.quad_translated()?
+        } else {
+            ps.translated()?
+        };
+        if mt.replaced || pt.replaced {
+            return None;
+        }
+        let ms_dxil = ms.dxil_bytes(TranslateVariant::Normal, false)?;
+        let before = mesh_output_size(&ms_dxil)?;
+        if before <= mesh_output_limit() {
+            return None;
+        }
+        let key = (ms.hash.clone(), ps.hash.clone(), quad);
+        if let Some(cached) = PAIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key))
+        {
+            return cached.clone();
+        }
+        let ps_dxil = ps.dxil_bytes(ps_variant, false)?;
+        let made = prune(ms, ps, mt, pt, &ms_dxil, &ps_dxil, quad, before);
+        let mut pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        pairs
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert(made)
+            .clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prune(
+        ms: &Arc<Shader>,
+        ps: &Arc<Shader>,
+        mt: &Translated,
+        pt: &Translated,
+        ms_dxil: &[u8],
+        ps_dxil: &[u8],
+        quad: bool,
+        before: u64,
+    ) -> Option<(Arc<Shader>, Arc<Shader>, Arc<OutputPrune>)> {
+        let kept = |why: &str| {
+            MESH_PRUNED[2].fetch_add(1, Relaxed);
+            tracing::warn!(
+                mesh = %ms.hash,
+                pixel = %ps.hash,
+                bytes = before,
+                "mesh outputs past D3D12's 32 KiB, the pair left as it was: {why}"
+            );
+            None
+        };
+        let Some(prune) = unread_outputs(&ms.container, ms_dxil, ps_dxil) else {
+            return kept("its pixel program reads every output that may be left out");
+        };
+        let prune = Arc::new(prune);
+        let Ok((new_ms_host, _)) = crate::shader_cache::host_shader_pruned(&ms.container, false, &prune) else {
+            return kept("mesh translation without the outputs failed");
+        };
+        let Ok((new_ps_host, _)) = crate::shader_cache::host_shader_pruned(&ps.container, quad, &prune) else {
+            return kept("pixel translation without the outputs failed");
+        };
+        if worse(ms_dxil, ps_dxil, &new_ms_host.dxil, &new_ps_host.dxil) {
+            return kept("the pair without the outputs links worse");
+        }
+        let after = mesh_output_size(&new_ms_host.dxil).unwrap_or(u64::MAX);
+        if after >= before {
+            return kept("the outputs it may leave out are not in the mesh program's");
+        }
+        let fits = after <= mesh_output_limit();
+        MESH_PRUNED[0].fetch_add(1, Relaxed);
+        MESH_PRUNED[1].fetch_add(u64::from(fits), Relaxed);
+        tracing::info!(
+            mesh = %ms.hash,
+            pixel = %ps.hash,
+            before,
+            after,
+            fits,
+            left_out = %prune.describe(),
+            "mesh outputs past D3D12's 32 KiB: translated for this pixel program without the outputs it does not read"
+        );
+        let new_ms = derived_shader(ms, new_ms_host, mt, false);
+        let new_ps = derived_shader(ps, new_ps_host, pt, quad);
+        Some((new_ms, new_ps, prune))
+    }
+
+    fn worse(was_ms: &[u8], was_ps: &[u8], ms: &[u8], ps: &[u8]) -> bool {
+        let unlinked = |m: &[u8], p: &[u8]| inputs_unlinked(m, p).unwrap_or(u32::MAX);
+        rows_differ(ms, ps) > rows_differ(was_ms, was_ps)
+            || unlinked(ms, ps) > unlinked(was_ms, was_ps)
+    }
+}
+
+pub(super) mod fp16_exports {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use larp_shader::emit::OutputPrune;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RT_FORMAT_ARRAY;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use super::{GraphicsState, Shader, derived_shader, parse_bool_default_on};
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_bool_default_on(std::env::var("LARP_FP16_EXPORT_CLAMP").ok().as_deref());
+            tracing::info!(
+                on,
+                "pixel programs: exports to 16-bit float targets clamped to finite half range \
+                 (65504, not infinities); LARP_FP16_EXPORT_CLAMP=0 disables"
+            );
+            on
+        })
+    }
+
+    fn half_float(format: DXGI_FORMAT) -> bool {
+        matches!(
+            format,
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R16G16_FLOAT
+                | DXGI_FORMAT_R16_FLOAT
+                | DXGI_FORMAT_R11G11B10_FLOAT
+                | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        )
+    }
+
+    pub(crate) fn half_targets(targets: &D3D12_RT_FORMAT_ARRAY) -> u8 {
+        let count = (targets.NumRenderTargets as usize).min(8);
+        (0..count)
+            .filter(|&n| half_float(targets.RTFormats[n]))
+            .fold(0u8, |mask, n| mask | (1u8 << n))
+    }
+
+    pub(super) fn targets(g: &GraphicsState) -> u8 {
+        if on() { half_targets(&g.targets) } else { 0 }
+    }
+
+    type VariantKey = (String, bool, Option<Vec<u8>>, u8);
+    static VARIANTS: Mutex<Option<HashMap<VariantKey, Option<Arc<Shader>>>>> = Mutex::new(None);
+
+    pub(super) fn variant(
+        ps: &Arc<Shader>,
+        mask: u8,
+        quad: bool,
+        prune: Option<&Arc<OutputPrune>>,
+    ) -> Option<Arc<Shader>> {
+        if mask == 0 || ps.stage != "pixel" || ps.container.is_empty() {
+            return None;
+        }
+        let base_t = if quad {
+            ps.quad_translated()?
+        } else {
+            ps.translated()?
+        };
+        if base_t.replaced {
+            return None;
+        }
+        let key = (ps.hash.clone(), quad, prune.map(|p| p.key()), mask);
+        if let Some(cached) = VARIANTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|v| v.get(&key))
+        {
+            return cached.clone();
+        }
+        let made = match crate::shader_cache::host_shader_fp16(&ps.container, quad, prune, mask) {
+            Ok((host_shader, _)) => Some(derived_shader(ps, host_shader, base_t, quad)),
+            Err(e) => {
+                tracing::warn!(
+                    pixel = %ps.hash,
+                    targets = format_args!("{mask:#04x}"),
+                    error = %e,
+                    "pixel programs: FP16 export-clamped variant did not translate; keeping default translation"
+                );
+                None
+            }
+        };
+        let mut variants = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        variants
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert(made)
+            .clone()
+    }
+}
+
+pub(super) mod wave_pin {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use larp_shader::emit::{HostShader, pinned_wave};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    use super::{Shader, parse_bool_default_on};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Retry {
+        Unpinned,
+        Lanes32,
+        Nothing(&'static str),
+    }
+
+    pub(crate) fn retry_plan(pinned: u32, waves: Option<(u32, u32)>) -> Retry {
+        let Some((min, max)) = waves else {
+            return Retry::Nothing("the host does not say the sizes of its waves");
+        };
+        if (min, max) == (pinned, pinned) {
+            Retry::Unpinned
+        } else if pinned == 64 && (min..=max).contains(&32) {
+            Retry::Lanes32
+        } else if !(min..=max).contains(&pinned) {
+            Retry::Nothing(
+                "the host runs no waves of that size, and the program has no exact form of the sizes it runs",
+            )
+        } else {
+            Retry::Nothing(
+                "the host runs waves of other sizes too, and the program has no exact form of another size",
+            )
+        }
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            parse_bool_default_on(std::env::var("LARP_WAVE_PIN_RETRY").ok().as_deref())
+        })
+    }
+
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static LOST: AtomicU64 = AtomicU64::new(0);
+
+    fn host_waves(device: &ID3D12Device) -> Option<(u32, u32)> {
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: `D3D12_FEATURE_DATA_D3D12_OPTIONS1` matches `D3D12_FEATURE_D3D12_OPTIONS1`.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+        }
+        .ok()
+        .map(|()| (o1.WaveLaneCountMin, o1.WaveLaneCountMax))
+    }
+
+    fn binds_alike(a: &HostShader, b: &HostShader) -> bool {
+        a.stage == b.stage
+            && a.user_data == b.user_data
+            && a.samplers == b.samplers
+            && a.static_samplers == b.static_samplers
+            && a.root_cbvs == b.root_cbvs
+            && a.root_srvs == b.root_srvs
+            && a.root_uavs == b.root_uavs
+            && a.root_indexed_views == b.root_indexed_views
+            && a.half_views == b.half_views
+            && a.constant_reads == b.constant_reads
+            && a.slot_views == b.slot_views
+    }
+
+    pub(super) fn again(
+        cs: &Shader,
+        cur_dxil: &[u8],
+        device: &ID3D12Device,
+        first: &windows::core::Error,
+    ) -> Option<HostShader> {
+        if !on() || cs.container.is_empty() {
+            return None;
+        }
+        let t = cs.translated()?;
+        let pinned = pinned_wave(cur_dxil)?;
+        let tried = TRIED.fetch_add(1, Relaxed) + 1;
+        let waves = host_waves(device);
+        let lost = |why: &str| {
+            let lost = LOST.fetch_add(1, Relaxed) + 1;
+            tracing::warn!(
+                hash = %cs.hash,
+                pinned,
+                host_waves = ?waves,
+                first = %first,
+                tried,
+                lost,
+                "host pipeline: refused with its program pinned to waves of {pinned} lanes, not made again: {why}; \
+                 its dispatches are dropped (LARP_WAVE_PIN_RETRY)"
+            );
+            None
+        };
+        if t.replaced {
+            return lost("its code is a replacement's, of which there is no other form");
+        }
+        let (form, unpinned) = match retry_plan(pinned, waves) {
+            Retry::Nothing(why) => return lost(why),
+            Retry::Unpinned => ("without the pin", true),
+            Retry::Lanes32 => ("in the forms of 32-lane waves", false),
+        };
+        let other = match crate::shader_cache::host_shader_wave_retry(&cs.container, unpinned) {
+            Ok((other, _)) => other,
+            Err(e) => return lost(&format!("its translation {form} failed: {e}")),
+        };
+        if other.dxil == cur_dxil {
+            return lost(&format!("its translation {form} is the same code"));
+        }
+        if !binds_alike(&t.host, &other) {
+            return lost(&format!("its translation {form} binds otherwise"));
+        }
+        tracing::info!(
+            hash = %cs.hash,
+            pinned,
+            host_waves = ?waves,
+            asks = ?pinned_wave(&other.dxil),
+            first = %first,
+            "host pipeline: refused with its program pinned to waves of {pinned} lanes, made again {form} (exact)"
+        );
+        Some(other)
+    }
+
+    pub(super) fn made(
+        cs: &Shader,
+        made: windows::core::Result<ID3D12PipelineState>,
+    ) -> Option<ID3D12PipelineState> {
+        match made {
+            Ok(pso) => {
+                let n = MADE.fetch_add(1, Relaxed) + 1;
+                tracing::info!(
+                    hash = %cs.hash,
+                    made = n,
+                    tried = TRIED.load(Relaxed),
+                    "host pipeline: made again from the other form"
+                );
+                Some(pso)
+            }
+            Err(e) => {
+                let lost = LOST.fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    hash = %cs.hash,
+                    error = %e,
+                    lost,
+                    tried = TRIED.load(Relaxed),
+                    "host pipeline: refused again from the other form of its program, its dispatches are dropped"
+                );
+                None
+            }
+        }
+    }
 }
 
 fn root_signature(

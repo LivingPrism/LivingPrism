@@ -73,6 +73,8 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - name: Build LivingPrismEngine Release & Compile Replacement Shaders
         working-directory: engine
+        env:
+          LARP_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: cargo build --release -p larp
       - name: Run Engine Workspace Tests (incl. DXIL Validation)
         working-directory: engine
@@ -161,18 +163,18 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'beta') }}
           body: |
             ### Highlights
-            - **Auto-Updater Tag Hotfix (`v1.0.1`):** Fixed `LivingPrism.exe` reporting `Update Available: v1.0.0` while already on `v1.0.0` (`CURRENT_RELEASE_TAG` is now auto-injected from the CI release tag at build time so it can never drift again).
-            - **Lossless Shader & GPU FPS Boost (`+8–12%` Free-Roam):** Native SM 6.2 `half` (`LARP_F16_MATH`, strict RNE), `BYTES_IN_HEAP` 4/8/12B offsets (`#6846/#6847`), guarded-loop LICM, `fold_bfi`, cross-type `rawBufferLoad` CSE, dead-store elision, `LARP_BARRIER_RAR_WAR=1`, scoped Enhanced Buffer Barriers, vectorized RT BVH shaders, and off-thread depth-plane PSO prebuild.
-            - **Zero-Hang Stability & Glass-Flat Pacing:** Retired 7 broken ray-walking shaders (`0` page faults), Frame-1 world-entry & reload indirect clamp (`0` TDRs), lock-free `StageListsCache`, `Host::sweep` throttle + `LANDER_WAKE`, Windows 2x/3x/4x MFG Midpoint Pacing (`LARP_FG_MIDFRAME=1`), and `R11G11B10_FLOAT` pool isolation.
-            - **NVIDIA RTX 50/40 Parity & RX 9070 XT QA (`D3D12 Debug 0/0/0`):** RTX 50 `128x128`/`16x16` tile fixes (`Preset K`, `sync_interval=1`, `vrs_enabled=off`), Cold **`44.6s`** / Warm **`3.6–3.8s`**, UQ **`53.1 FPS`**, Quality **`54–55 FPS`**, Balanced **`56.1–56.8 FPS`**, Perf + FSR FG 2x **`111–112 FPS`**.
+            - **Compiler & GPU Gains:** Mesh Early Outputs, CFG Diamond Flattening, Mesh Output Pruning, Root Constant Priority, FP16 Export Clamping, `ScatterQueue` GPU scatter, `poolheap` compaction + `OwnPolicy::History`, parallel RT BVH overlap, `WaitOnAddress` fences, AMD DCC/HTILE preservation (`LARP_ASYNC_COMPUTE=0` on AMD; Compute ON on NVIDIA), and fat-LTO (`--features pgo-gen` ready).
+            - **Above-Console Visuals (Zero FPS Tax):** Default `16x AF`, `20x RTShadowTrace32` alpha-tested sun foliage/fence shadows (`LARP_SUN_LEAF_ALPHA=1`), GI rainbow-bloom fix (`victory_34fb_bloom`), and RT specular lattice fix — zero halos or vertex explosions.
+            - **Stability & Cross-Vendor Parity:** Official AMD FSR `3.1`/`4.0` SwapChain Proxy (native FSR 4.0.2 ML FG on RDNA 4) + NVIDIA Streamline/DLSS-G/RR/Reflex intact, XEL NVIDIA `DISABLE_BACKGROUND_WORK` deadlock fix, Low-4GiB Reservation, Reflex/Watchdog guards, `LARP_POOL_ROOM` fix, and EcoQoS/Pro-Audio hygiene.
+            - **Upgraded Pure-Rust Launcher (~1.6 MB):** Chamfered Prism UI (AR RTL + EN), Above-Console Visuals bar + Settings Diff, Kelvaroq/XSEmu Save Import, 1-click redacted Support Bundle ZIP, Crash Triage Strip, Live Log Viewer, NVIDIA `DXCache` Repair, and Pagefile Preflight.
 
             ### How to Update
-            1. Existing `v1.0.0` users: click **Update Now** in `LivingPrism.exe` (one-click upgrade to `v1.0.1 · Up to date`).
-            2. Manual install: download `LivingPrism-${{ github.ref_name }}-win64.zip` + `SHA256SUMS.txt`, extract anywhere, and run `LivingPrism.exe`.
+            1. Existing users: click **Update Now** in `LivingPrism.exe` (preserves saves, settings & runtimes).
+            2. Manual install: extract `LivingPrism-${{ github.ref_name }}-win64.zip` (verify `SHA256SUMS.txt`) and run `LivingPrism.exe`.
             3. Official SDK DLLs (Agility/FSR/DLSS/XeSS) are never bundled; place in `bin/` or use **Setup Runtimes**.
 
             ### Credits
-            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`); full upstream credits in `CREDITS.md`. See `LICENSE`.
+            `GPL-3.0-or-later` fork of **`larp`** (`larpcity/larp`), with ports from **`Kelvaroq` contributors** (`0.3.1-test.46`), **`XEL`** (`Prime1997-xel`), `sousanamain/larp` (`v1.3.2-rc.6`), and `larp-more-better` (`v0.6.0`). See `CREDITS.md` & `LICENSE`.
           files: |
             ${{ env.ZIP_NAME }}
             SHA256SUMS.txt

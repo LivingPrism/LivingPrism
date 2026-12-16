@@ -1280,6 +1280,18 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// The title's RT specular reflection resolution-shift grid, upscale selector
+/// store, and tile-list teardown hook (`apps/larp/src/reflections.rs`,
+/// `LARP_SPEC_LATTICE_FIX` / `LARP_RT_SPECULAR_FULL`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionSites {
+    pub shifts: [usize; 4],
+    pub upscale: usize,
+    pub update: (usize, [u8; 7]),
+    pub teardown: Function,
+    pub lists: [[usize; 2]; 2],
+}
+
 /// Custom `CSettingsScreen` category hashes assigned to our 3 injected native
 /// tabs (`Display`, `Performance`, `Graphics`) at Tab indices `0, 1, 2`.
 pub const DISPLAY_TAB_CATEGORY_HASH: u32 = 0x4C50_4450; // "LPDP"
@@ -1571,10 +1583,23 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// RT specular reflection shift grid and teardown hook (`apps/larp/src/reflections.rs`).
+    pub reflections: Option<ReflectionSites>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    reflections: Some(ReflectionSites {
+        shifts: [0x6B4_D780, 0x6B4_D880, 0x6B4_D980, 0x6B4_DA80],
+        upscale: 0x6B4_DF58,
+        update: (0x15E_B674, [0x0F, 0x97, 0x05, 0xDD, 0x28, 0x56, 0x05]),
+        teardown: Function {
+            rva: 0x358_D170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        lists: [[0x876_E640, 0x876_E660], [0x876_E680, 0x876_E6A0]],
+    }),
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
@@ -2702,5 +2727,18 @@ mod tests {
         // Never touch 0x037580D0 directly so ArabicVice's PIC trampoline stays intact.
         assert_ne!(g.find_text_entry.rva, 0x375_80D0);
         assert_ne!(g.get_text.rva, 0x375_80D0);
+    }
+
+    #[test]
+    fn reflection_sites_selector_targets_upscale_and_teardown_meets_detour_invariants() {
+        let r = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.reflections)
+            .expect("1.0.2.1 reflections entry");
+        assert!((5..=19).contains(&r.teardown.entry.len()));
+        assert!(r.teardown.rip_relative.is_empty());
+        let (at, [op0, op1, modrm, a, b, c, d]) = r.update;
+        assert_eq!([op0, op1, modrm], [0x0F, 0x97, 0x05]);
+        let disp = i32::from_le_bytes([a, b, c, d]) as isize;
+        assert_eq!((at + 7).checked_add_signed(disp), Some(r.upscale));
     }
 }

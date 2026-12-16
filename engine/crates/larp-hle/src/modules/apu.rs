@@ -236,12 +236,13 @@ fn threads() -> usize {
 fn raise_priority() {
     crate::modules::placement::console_float_mode();
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
-    // Keep Opus decode at HIGHEST on all CPUs so heavy render/thin threads
-    // never preempt audio decoding and cause crackling.
+    // Keep Opus decode at ABOVE_NORMAL (above normal workers and background
+    // streaming/compile threads, but never preempting HIGHEST submit/render
+    // threads and causing frame-time spikes during audio bursts).
     // SAFETY: this thread's own pseudo handle.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 fn workers() -> &'static [Mutex<Sender<Job>>] {
@@ -254,6 +255,8 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .name(format!("larp-apu-{i}"))
                     .spawn(move || {
                         raise_priority();
+                        #[cfg(windows)]
+                        let _mmcss = super::realtime::join_pro_audio("APU Opus decoder");
                         while let Ok(job) = rx.recv() {
                             run_job(job);
                         }

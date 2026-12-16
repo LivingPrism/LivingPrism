@@ -276,7 +276,55 @@ pub(crate) fn init() {
     });
 }
 
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+/// Returns whether any enumerated hardware adapter belongs to NVIDIA (`0x10de`).
+/// Keeps Streamline (`sl.interposer.dll`) from loading or calling `slInit` on
+/// pure AMD/Intel systems while still allowing hybrid AMD-iGPU + NVIDIA-dGPU laptops.
+fn has_nvidia_vendor(vendors: &[u32]) -> bool {
+    vendors.contains(&NVIDIA_VENDOR_ID)
+}
+
+/// Enumerates PCI vendor IDs of all non-software DXGI adapters on the host.
+fn hardware_adapter_vendors() -> Vec<u32> {
+    let mut vendors = Vec::new();
+    // SAFETY: standard DXGI factory/adapter enumeration with no aliasing pointers.
+    unsafe {
+        let Ok(factory): Result<IDXGIFactory1, _> = CreateDXGIFactory1() else {
+            return vendors;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            if let Ok(desc) = adapter.GetDesc1() {
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                    vendors.push(desc.VendorId);
+                }
+            }
+        }
+    }
+    vendors
+}
+
+/// Rejects Streamline interposer loading on pure non-NVIDIA systems (e.g. AMD-only
+/// desktops) while allowing NVIDIA and hybrid AMD-iGPU + NVIDIA-dGPU hosts.
+fn check_nvidia_adapter(interposer: &str) -> Result<(), String> {
+    let vendors = hardware_adapter_vendors();
+    if !vendors.is_empty() && !has_nvidia_vendor(&vendors) {
+        let list = vendors
+            .iter()
+            .map(|v| format!("0x{v:04x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "no NVIDIA GPU found (adapters: [{list}]); skipping {interposer} load"
+        ));
+    }
+    Ok(())
+}
+
 fn load_and_init() -> Result<(), String> {
+    check_nvidia_adapter(INTERPOSER)?;
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
     })?;
@@ -925,6 +973,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<Arc<ID3
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             hudless_tag,
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
         ];
         // SAFETY: tags of live textures of ours in their state of rest (`INPUT_STATE`);
         // the lists that wrote them were submitted before this present.
@@ -951,7 +1000,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<Arc<ID3
         true
     };
     let clear_tags = || {
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };

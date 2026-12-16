@@ -73,7 +73,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -177,6 +177,11 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// Same program with the sun shadows' alpha test of cut-out surfaces
+    /// (`sun-leaf/`, `-DLARP_SUN_LEAF_ALPHA=1`): read, and used in place of
+    /// the plain file, where [`sun_leaf_alpha`] is on. Only the sun shadow
+    /// traces have one.
+    leaf: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -204,6 +209,8 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[
         u8::from(switched_off()),
         u8::from(larp_shader::emit::host_nvidia()),
+        // Which of the sun shadow traces' two files is in use changes the programs the pipelines are made from.
+        u8::from(sun_leaf_alpha()),
     ]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
@@ -249,6 +256,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-uz/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "sun-leaf",
+        "sun-leaf/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -419,6 +428,35 @@ fn switched_off() -> bool {
 fn off_value(value: &str) -> bool {
     let value = value.trim().trim_matches('"').trim();
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// What `LARP_SUN_LEAF_ALPHA` is when it is not set: the twenty sun shadow trace replacements
+/// (`RTShadowTrace32*`) test the alpha of cut-out surfaces, as `shaders/replace/sun_leaf_alpha.hlsli` says.
+/// Verified on RX 9070 XT (1440p Quality: 61.0-62.5 FPS, dMed 0.1-0.2 ms, 0 errors)
+/// for sharper-than-console RT cutout foliage & fence shadows; `LARP_SUN_LEAF_ALPHA=0` disables.
+const SUN_LEAF_ALPHA_DEFAULT: bool = true;
+
+/// `LARP_SUN_LEAF_ALPHA`'s value: `0`, `off`, `false` or `no` turn it off, `1`, `on`, `true` or `yes` on;
+/// unset or blank gives `default`, and any other value is read as on, with a warning.
+fn sun_leaf_alpha_for(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => default,
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some(other) => {
+            tracing::warn!("LARP_SUN_LEAF_ALPHA: {other:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+    }
+}
+
+/// Whether the sun shadow traces' alpha test is on (`LARP_SUN_LEAF_ALPHA`, read once). Where the folder
+/// has no `sun-leaf/` file for a program, its plain file is used whatever this says.
+pub fn sun_leaf_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        sun_leaf_alpha_for(std::env::var("LARP_SUN_LEAF_ALPHA").ok().as_deref(), SUN_LEAF_ALPHA_DEFAULT)
+    })
 }
 
 /// The folder a `LARP_SHADER_REPLACE` value names, the spaces and quotes
@@ -628,6 +666,8 @@ fn read_with_refused(dir: &Path) -> Result<(HashMap<(String, &'static str), File
         with_nvidia_uz = files.values().filter(|f| f.nvidia_uz.is_some()).count(),
         // Diagnostics builds only: plain builds never read `rt-counts/`.
         with_counters = files.values().filter(|f| f.counted.is_some()).count(),
+        with_sun_leaf_alpha = files.values().filter(|f| f.leaf.is_some()).count(),
+        sun_leaf_alpha = sun_leaf_alpha(),
         refused,
         "shader replacements: folder read"
     );
@@ -741,6 +781,17 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
+        }
+        // The sun shadows' alpha test: the same program compiled with `-DLARP_SUN_LEAF_ALPHA=1`.
+        if let Some(mut leaf) = load_variant(&dir.join("sun-leaf").join(&fname), file, "sun leaf alpha", refused) {
+            leaf.wide = load_variant(
+                &dir.join("sun-leaf").join("heap-2097152").join(&fname),
+                file,
+                "sun leaf alpha wide",
+                refused,
+            )
+            .map(Box::new);
+            file.leaf = Some(Box::new(leaf));
         }
     }
 }
@@ -960,6 +1011,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         nvidia_uz: None,
         user_zero_verified: false,
         counted: None,
+        leaf: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1357,11 +1409,22 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    // A diagnostics build's counters variant, when it has one for the heap in use.
-    let o3_variant = base
-        .counted
+    // The sun shadows' alpha test's file (`LARP_SUN_LEAF_ALPHA`) when it is on and the program has one for
+    // the heap in use; else a diagnostics build's counters variant, when it has one; else the plain file.
+    let leaf_variant = base
+        .leaf
         .as_deref()
-        .and_then(|f| pick_heap_variant(hash, stage, f))
+        .filter(|_| sun_leaf_alpha())
+        .and_then(|f| pick_heap_variant(hash, stage, f));
+    if let Some(leaf) = leaf_variant {
+        tracing::info!(
+            hash,
+            file = %leaf.path.display(),
+            "shader replacement: sun shadow alpha test active (LARP_SUN_LEAF_ALPHA)"
+        );
+    }
+    let o3_variant = leaf_variant
+        .or_else(|| base.counted.as_deref().and_then(|f| pick_heap_variant(hash, stage, f)))
         .or_else(|| pick_heap_variant(hash, stage, base));
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -2090,6 +2153,7 @@ mod env_tests {
             nvidia_uz: None,
             user_zero_verified: verified,
             counted: None,
+            leaf: None,
         };
 
         // Graphics shader WITHOUT nvidia-uz sidecar: AMD uses base, NVIDIA fails closed!
@@ -2239,5 +2303,143 @@ mod env_tests {
             nvidia_shadow_policy_with_structured("191ecaed66eea3b1", "compute", Some("0"), Some(61742), true, true, true),
             NvidiaShadowPolicy::SkipByOverride
         );
+    }
+}
+
+/// `LARP_SUN_LEAF_ALPHA`: the switch, the twenty sources' wiring and the compiled variants' contract.
+#[cfg(test)]
+mod sun_leaf_tests {
+    use super::{File, SUN_LEAF_ALPHA_DEFAULT, load, sun_leaf_alpha_for};
+    use larp_shader::emit::validator::Validator;
+    use std::path::{Path, PathBuf};
+
+    /// The twenty `RTShadowTrace32*` sun shadow trace replacements.
+    const SUN_TRACES: [&str; 20] = [
+        "1250dc0656b3c091",
+        "221925bf9ed4e06e",
+        "22f3f0f74693bff9",
+        "43ce3255529b200a",
+        "534b3645dd344ab2",
+        "693d1d787d4a22eb",
+        "7ec122fc9eedf367",
+        "813783478ebb80e6",
+        "881646f629ed5b13",
+        "9701445db7a7e2f9",
+        "9ad3577822ed8af2",
+        "a41f0b553a07e79d",
+        "a96bb7e19625fc8d",
+        "b1e1f8b58b12a8bb",
+        "c2d3fdeffa839418",
+        "d50c03da6d935d87",
+        "e9c39e7efe3c508d",
+        "f656e96a62bb116b",
+        "fb515ca95d694c18",
+        "ffd9788ba9fec033",
+    ];
+
+    fn repo() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    }
+
+    #[test]
+    fn the_switch_reads_its_words_and_keeps_the_default_when_unset_or_blank() {
+        for on in [true, false] {
+            assert_eq!(sun_leaf_alpha_for(None, on), on);
+            assert_eq!(sun_leaf_alpha_for(Some(""), on), on);
+            assert_eq!(sun_leaf_alpha_for(Some("  "), on), on);
+        }
+        for word in ["0", "off", "OFF", "false", "No", " 0 "] {
+            assert!(!sun_leaf_alpha_for(Some(word), true), "{word:?}");
+        }
+        for word in ["1", "on", "TRUE", "yes", " 1 ", "2"] {
+            assert!(sun_leaf_alpha_for(Some(word), false), "{word:?}");
+        }
+        assert!(SUN_LEAF_ALPHA_DEFAULT);
+    }
+
+    /// Each of the twenty sources calls the alpha test at every site of its walks, and only there: one
+    /// `SUN_CAND` before each body call, one `SUN_KIND3` in each body, the include after `view_shifts`.
+    #[test]
+    fn every_walk_site_of_the_twenty_sources_is_wired_once() {
+        let mut sites = 0;
+        for hash in SUN_TRACES {
+            let path = repo().join("shaders").join("replace").join(format!("{hash}.compute.hlsl"));
+            let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bodies = source.matches("\nbool site").count();
+            assert!(bodies >= 2, "{hash}: {bodies} walk bodies");
+            assert_eq!(source.matches("&& site").count(), bodies, "{hash}: calls of the bodies");
+            assert_eq!(source.matches("&& SUN_CAND(rq) && site").count(), bodies, "{hash}: SUN_CAND");
+            assert_eq!(source.matches(" = SUN_KIND3(").count(), bodies, "{hash}: SUN_KIND3");
+            // The console's kind-3 test stays the macro's first argument: one per body, none moved.
+            assert_eq!(source.matches("SUN_KIND3((true && (true && (true && (3u == (7u & ").count(), bodies, "{hash}");
+            let include = "#include \"sun_leaf_alpha.hlsli\"";
+            let (before, after) = source.split_once(include).unwrap_or_else(|| panic!("{hash}: no include"));
+            assert_eq!(source.matches(include).count(), 1, "{hash}: include");
+            assert!(before.contains("ByteAddressBuffer view_shifts : register(t253, space1);"), "{hash}: view_shifts first");
+            assert!(!after.contains("ByteAddressBuffer view_shifts"), "{hash}: view_shifts declared once, before");
+            sites += bodies;
+        }
+        assert_eq!(sites, 256, "the sites of the twenty sources");
+    }
+
+    /// The plain file has no define, so the header is two macros that leave the source as it was.
+    #[test]
+    fn the_header_without_its_define_is_two_inert_macros() {
+        let header = std::fs::read_to_string(repo().join("shaders").join("replace").join("sun_leaf_alpha.hlsli"))
+            .expect("shaders/replace/sun_leaf_alpha.hlsli");
+        let (inert, active) = header.split_once("#else").expect("an #ifndef LARP_SUN_LEAF_ALPHA branch");
+        assert!(inert.contains("#define SUN_CAND(rq) true"));
+        assert!(inert.contains("#define SUN_KIND3(kind3, records, record, shift, smp) (kind3)"));
+        assert!(!inert.contains("ResourceDescriptorHeap"));
+        // The active branch keeps what the console decided where no test applies, and its reject bits.
+        assert!(active.contains("(kinds & 245760u) != 0u || !(threshold > 0.0f)"));
+        assert!(active.contains("return kind3;"));
+        // The facing rule of the see-through kinds the console rejects.
+        assert!(active.contains("(kinds & 512u) != 0u || (!sun_leaf_front && (kinds & 256u) == 0u)"));
+        // Mip level 0 and the UV wrapped: the sun's rays have no distance level.
+        assert!(active.contains("SampleLevel(smp, tuv, 0.0f).w"));
+    }
+
+    fn loaded(path: &Path) -> File {
+        load(path).unwrap_or_else(|why| panic!("{}: {why}", path.display())).1
+    }
+
+    /// The compiled `sun-leaf/` files bind exactly what the plain ones do (the host's root signature is made
+    /// from the translation, so a variant that bound anything else would be refused at its first use), for the
+    /// 1,000,000 and the 2,097,152 slot heap. Needs the build's output (`cargo build -p larp`); with no
+    /// `sun-leaf/` output yet there is nothing to compare.
+    #[test]
+    fn the_compiled_variants_bind_what_the_plain_files_bind() {
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo().join("target"));
+        let out = target_dir.join("shader-replace");
+        if !out.join("sun-leaf").is_dir() {
+            eprintln!("no {}: nothing compiled to compare", out.join("sun-leaf").display());
+            return;
+        }
+        let mut validator = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+        if validator.is_none() {
+            eprintln!("no dxil.dll: the containers are not validated here");
+        }
+        for hash in SUN_TRACES {
+            let name = format!("{hash}.compute.dxil");
+            for sub in ["", "heap-2097152"] {
+                let plain = loaded(&out.join(sub).join(&name));
+                let leaf = loaded(&out.join("sun-leaf").join(sub).join(&name));
+                assert_eq!(leaf.bindings, plain.bindings, "{hash} {sub}: the PSV0 bindings");
+                assert_eq!(leaf.native_16bit, plain.native_16bit, "{hash} {sub}: native 16-bit use");
+                assert_ne!(leaf.bytes, plain.bytes, "{hash} {sub}: the variant is the same program");
+                assert!(!leaf.digest_set && !plain.digest_set, "{hash} {sub}: compiled without validation");
+                if let Some(validator) = validator.as_mut() {
+                    for (what, file) in [("plain", &plain), ("sun-leaf", &leaf)] {
+                        validator
+                            .validate(&mut file.bytes.clone())
+                            .unwrap_or_else(|why| panic!("{hash} {sub} {what}: the DXIL validator: {why}"));
+                    }
+                }
+            }
+        }
     }
 }

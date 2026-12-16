@@ -5,6 +5,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod graphics;
 pub mod hardware;
+pub mod nvidia_dxcache;
 pub mod recommender;
 pub mod runner;
 pub mod runtime_dl;

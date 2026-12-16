@@ -57,14 +57,46 @@ struct ApiDataV1 {
 }
 const _: () = assert!(std::mem::size_of::<ApiDataV1>() == 32);
 
+/// SDK `APIData_v2`: 176 bytes. Frame generation's signals.
+#[repr(C)]
+struct ApiDataV2 {
+    size: u32,
+    version: u32,
+    /// The SDK's `Flags` bit field: [`SIGNAL_FG_FRAME_TYPE`],
+    /// [`IS_INTERPOLATED_FRAME`], [`SIGNAL_END_OF_FRAME`].
+    flags: u32,
+    frame_index: u64,
+    reserved: [u64; 19],
+}
+const _: () = assert!(std::mem::size_of::<ApiDataV2>() == 176);
+const _: () = assert!(std::mem::offset_of!(ApiDataV2, frame_index) == 16);
+
+/// `APIData_v2::Flags` bits (bits 0 and 1 are unused).
+const SIGNAL_FG_FRAME_TYPE: u32 = 1 << 2;
+const IS_INTERPOLATED_FRAME: u32 = 1 << 3;
+const SIGNAL_END_OF_FRAME: u32 = 1 << 5;
+
 /// The SDK's modes (`ffx_antilag2_dx12.h`: 0 quiet, 1 on, 2 off).
 const MODE_ON: u32 = 1;
 const MODE_OFF: u32 = 2;
 
 impl ApiDataV1 {
     fn mode(mode: u32) -> ApiDataV1 {
-        ApiDataV1 { size: 32, version: 1, mode, control: std::ptr::null(), control_len: 0, max_fps: 0 }
+        let max_fps = if mode == MODE_ON { crate::frame::cap_fps() } else { 0 };
+        ApiDataV1 { size: 32, version: 1, mode, control: std::ptr::null(), control_len: 0, max_fps }
     }
+}
+
+impl ApiDataV2 {
+    fn flags(flags: u32) -> ApiDataV2 {
+        ApiDataV2 { size: 176, version: 2, flags, frame_index: 0, reserved: [0; 19] }
+    }
+}
+
+/// Whether AMD Anti-Lag 2 is currently armed (`MODE_ON`) on the driver.
+/// Used by `Host::present` to coordinate queue depth and avoid double-pacing.
+pub(crate) fn is_active() -> bool {
+    GIVEN.load(Acquire) == MODE_ON
 }
 
 /// `IUnknown` + `Update`.
@@ -76,23 +108,39 @@ struct Vtbl {
     update: unsafe extern "system" fn(this: *mut c_void, data: *mut c_void) -> HRESULT,
 }
 
-struct Api(*mut c_void);
+// The AMD FSR swap-chain presenter calls the SDK's frame-type helper with this
+// persistent 16-byte `AMD::AntiLag2DX12::Context` layout (`pAntiLagAPI`,
+// `m_enabled`, `m_maxFPS`). That helper reads only the interface pointer; Rust
+// owns the live mode.
+#[repr(C)]
+struct Api(*mut c_void, bool, u32);
+const _: () = assert!(std::mem::size_of::<Api>() == 16);
 // SAFETY: driver interface is invoked serially at tick_start(), matching SDK rules.
 unsafe impl Send for Api {}
-// SAFETY: shared through the OnceLock; every call on it (`update`) is made
-// with GIVING held, so no two overlap.
+// SAFETY: shared through the OnceLock; mode changes are serialized with GIVING.
 unsafe impl Sync for Api {}
 
 impl Api {
-    /// The SDK's `Update`: the mode (and no frame cap), once per frame.
-    fn update(&self, mode: u32) -> HRESULT {
-        let mut data = ApiDataV1::mode(mode);
+    /// `UpdateAntiLagState` with `data`.
+    fn call(&self, data: *mut c_void) -> HRESULT {
         // SAFETY: live interface returned by AmdExtD3DCreateInterface; first word is its vtable;
         // `data` lives through the call.
         unsafe {
             let vtbl = *(self.0 as *const *const Vtbl);
-            ((*vtbl).update)(self.0, (&raw mut data).cast())
+            ((*vtbl).update)(self.0, data)
         }
+    }
+
+    /// The SDK's `Update`: the mode (and optional FPS cap), once per frame.
+    fn update(&self, mode: u32) -> HRESULT {
+        let mut data = ApiDataV1::mode(mode);
+        self.call((&raw mut data).cast())
+    }
+
+    /// The SDK's `SetFrameGenParamsInternal`.
+    fn signal(&self, flags: u32) -> HRESULT {
+        let mut data = ApiDataV2::flags(flags);
+        self.call((&raw mut data).cast())
     }
 }
 
@@ -153,7 +201,7 @@ fn disable_driver_if_active() {
     if GIVEN.load(Acquire) != MODE_ON || WANTED.load(Relaxed) {
         return;
     }
-    let Some(api) = api(false) else {
+    let Some(api) = api(false, MODE_OFF) else {
         return;
     };
     let hr = api.update(MODE_OFF);
@@ -174,7 +222,7 @@ fn disarm_on_idle_present(expected_tick: u64) {
     if GIVEN.load(Acquire) != MODE_ON || TICK_GEN.load(Acquire) != expected_tick {
         return;
     }
-    let Some(api) = api(false) else {
+    let Some(api) = api(false, MODE_OFF) else {
         return;
     };
     let hr = api.update(MODE_OFF);
@@ -230,7 +278,7 @@ pub fn status() -> String {
     if let Some(Err(why)) = API.get() {
         return larp_core::i18n::format("status.not_there", &[why]);
     }
-    if fg_enabled() {
+    if fg_enabled() && !paired() {
         return larp_core::i18n::text("status.antilag2_frame_generation").to_owned();
     }
     match API.get() {
@@ -241,6 +289,25 @@ pub fn status() -> String {
 
 pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
     wanted && !fg_enabled
+}
+
+/// Whether the AMD FSR swap-chain presenter has been registered with this
+/// Anti-Lag 2 context (`bind_fsr_presenter`).
+static PROXY_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_ANTILAG2_FG=1`: opt-in pairing of Anti-Lag 2 with frame generation
+/// (default off; with `LARP_FSR_FG_PROXY=1`, waits until `bind_fsr_presenter`
+/// registers the Anti-Lag 2 context on AMD's swap chain).
+fn pairing_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ANTILAG2_FG").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn paired() -> bool {
+    if crate::fsrfg::proxy_active() && !PROXY_BOUND.load(Acquire) {
+        return false;
+    }
+    pairing_requested()
 }
 
 fn wanted() -> bool {
@@ -265,14 +332,14 @@ fn fg_enabled() -> bool {
 /// tick that asks for it, and never while the option is off.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
-/// The driver's interface: `make` allows the first call to create it.
-fn api(make: bool) -> Option<&'static Api> {
+/// The driver's interface: `make` allows the first call to create it with `initial_mode`.
+fn api(make: bool, initial_mode: u32) -> Option<&'static Api> {
     let loaded = if make {
         API.get_or_init(|| {
             let made = crate::host::host()
                 .map(|h| h.device.clone())
                 .ok_or_else(|| "no host device".to_owned())
-                .and_then(|device| create(&device));
+                .and_then(|device| create(&device, initial_mode));
             match &made {
                 Ok(_) => tracing::info!("Anti-Lag 2 active"),
                 Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
@@ -285,7 +352,7 @@ fn api(make: bool) -> Option<&'static Api> {
     loaded.as_ref().ok()
 }
 
-fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result<Api, String> {
+fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, initial_mode: u32) -> Result<Api, String> {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows::core::s;
     type Create = unsafe extern "system" fn(
@@ -307,8 +374,8 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     if hr.is_err() || out.is_null() {
         return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
     }
-    let api = Api(out);
-    let hr = api.update(MODE_ON);
+    let api = Api(out, false, 0);
+    let hr = api.update(initial_mode);
     if hr.is_err() {
         return Err(format!("driver refused Anti-Lag 2 initialization ({hr:?})"));
     }
@@ -330,22 +397,26 @@ pub fn tick_start() {
     if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
-    let run = should_run(wanted, fg_enabled());
+    let run = should_run(wanted, fg_enabled() && !paired());
     let mode = if run { MODE_ON } else { MODE_OFF };
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);
     // Off, and the driver already knows (or was never told): nothing more
-    // to say.
-    if !run && given != MODE_ON {
+    // to say, unless `LARP_ANTILAG2_FG=1` still needs to initialize the driver
+    // interface once so `bind_fsr_presenter` can register it.
+    let need_init_for_pair = wanted && pairing_requested() && API.get().is_none();
+    if !run && given != MODE_ON && !need_init_for_pair {
         return;
     }
-    // Only a tick that runs Anti-Lag 2 may create the interface: frame
-    // generation starting or the option going off uses the one there is.
-    let fresh = run && API.get().is_none();
-    let Some(api) = api(run) else {
+    // Only a tick that runs Anti-Lag 2 (or initializes for paired FG) may create
+    // the interface: frame generation starting or the option going off uses the
+    // one there is.
+    let should_create = run || need_init_for_pair;
+    let fresh = should_create && API.get().is_none();
+    let Some(api) = api(should_create, mode) else {
         return;
     };
-    // An interface made at this tick was given MODE_ON by `create`: that was
+    // An interface made at this tick was given `mode` by `create`: that was
     // this tick's Update, and a second would count as another frame.
     let hr = if fresh { HRESULT(0) } else { api.update(mode) };
     let was_idle = IDLE_PAUSED.swap(false, Relaxed);
@@ -370,6 +441,109 @@ pub fn tick_start() {
         IDLE_PRESENTS.store(0, Release);
     }
     GIVEN.store(mode, Release);
+}
+
+/// The interface while the driver was last given [`MODE_ON`] and the pairing
+/// with frame generation is active: frame generation signals are sent only then.
+fn running() -> Option<&'static Api> {
+    if GIVEN.load(Acquire) != MODE_ON || !paired() {
+        return None;
+    }
+    api(false, MODE_OFF)
+}
+
+/// Registers this Anti-Lag 2 context on AMD's DX12 FSR swap-chain proxy
+/// (`SetPrivateData` forwards it to AMD's internal presenter).
+pub(crate) fn bind_fsr_presenter(chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) -> bool {
+    const KEY: GUID = GUID::from_u128(0x5083ae5b_8070_4fca_8ee5_3582dd367d13);
+    #[repr(C)]
+    struct PresenterData {
+        context: *const Api,
+        enabled: u8,
+        padding: [u8; 7],
+    }
+    if !wanted() || !pairing_requested() {
+        return false;
+    }
+    let Some(api) = api(false, MODE_OFF) else { return false };
+    let data = PresenterData { context: api, enabled: 1, padding: [0; 7] };
+    // SAFETY: DXGI copies the bytes; `API` is process-static and never freed.
+    let result = unsafe { chain.SetPrivateData(&KEY, std::mem::size_of_val(&data) as u32, (&raw const data).cast()) };
+    if result.is_ok() {
+        PROXY_BOUND.store(true, Release);
+        tracing::info!("Anti-Lag 2: registered with AMD's FSR presenter");
+        true
+    } else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?result, "Anti-Lag 2: AMD FSR presenter registration failed"));
+        false
+    }
+}
+
+/// Clears the AMD FSR presenter binding when the proxy swap chain is dropped.
+pub(crate) fn unbind_fsr_presenter() {
+    PROXY_BOUND.store(false, Release);
+}
+
+/// The SDK's `MarkEndOfFrameRendering`: the title's frame is submitted and
+/// frame generation is about to present it and the frames generated from it.
+pub(crate) fn end_of_frame() {
+    let Some(api) = running() else {
+        return;
+    };
+    if fg_signals() & SIGNAL_END_OF_FRAME == 0 {
+        return;
+    }
+    signal_said(api, SIGNAL_END_OF_FRAME, "end of frame");
+}
+
+/// The SDK's `SetFrameGenFrameType`: the present about to be made shows a
+/// generated picture (`interpolated`) or the title's own.
+pub(crate) fn frame_type(interpolated: bool) {
+    let Some(api) = running() else {
+        return;
+    };
+    if fg_signals() & SIGNAL_FG_FRAME_TYPE == 0 {
+        return;
+    }
+    signal_said(api, frame_type_flags(interpolated), "frame type");
+}
+
+/// Which frame-generation signals are sent while Anti-Lag 2 is paired with
+/// frame generation (`LARP_ANTILAG2_FG_SIGNALS`): `end` (default), `type`,
+/// `both`, or `none`.
+fn fg_signals() -> u32 {
+    static WHICH: OnceLock<u32> = OnceLock::new();
+    *WHICH.get_or_init(|| {
+        let which = parse_fg_signals(std::env::var("LARP_ANTILAG2_FG_SIGNALS").ok().as_deref());
+        tracing::info!(
+            end_of_frame = which & SIGNAL_END_OF_FRAME != 0,
+            frame_type = which & SIGNAL_FG_FRAME_TYPE != 0,
+            "Anti-Lag 2: frame generation signals sent when paired (LARP_ANTILAG2_FG_SIGNALS)"
+        );
+        which
+    })
+}
+
+fn parse_fg_signals(value: Option<&str>) -> u32 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("type") => SIGNAL_FG_FRAME_TYPE,
+        Some("both") => SIGNAL_FG_FRAME_TYPE | SIGNAL_END_OF_FRAME,
+        Some("none") => 0,
+        _ => SIGNAL_END_OF_FRAME,
+    }
+}
+
+fn frame_type_flags(interpolated: bool) -> u32 {
+    SIGNAL_FG_FRAME_TYPE | if interpolated { IS_INTERPOLATED_FRAME } else { 0 }
+}
+
+fn signal_said(api: &Api, flags: u32, what: &str) {
+    let hr = api.signal(flags);
+    if hr.is_err() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?hr, what, "Anti-Lag 2: the driver refused a frame generation signal (said once)"));
+    }
 }
 
 #[cfg(test)]
@@ -433,5 +607,21 @@ mod tests {
         TICK_GEN.store(0, Release);
         LAST_PRESENT_TICK.store(0, Release);
         IDLE_PRESENTS.store(0, Release);
+    }
+
+    #[test]
+    fn frame_generation_signals_match_the_sdk_bit_field() {
+        use super::{IS_INTERPOLATED_FRAME, SIGNAL_END_OF_FRAME, SIGNAL_FG_FRAME_TYPE, frame_type_flags, parse_fg_signals};
+        assert_eq!(SIGNAL_FG_FRAME_TYPE, 0b0000_0100);
+        assert_eq!(IS_INTERPOLATED_FRAME, 0b0000_1000);
+        assert_eq!(SIGNAL_END_OF_FRAME, 0b0010_0000);
+        assert_eq!(frame_type_flags(true), 0b1100);
+        assert_eq!(frame_type_flags(false), 0b0100);
+        assert_eq!(parse_fg_signals(None), SIGNAL_END_OF_FRAME);
+        assert_eq!(parse_fg_signals(Some("")), SIGNAL_END_OF_FRAME);
+        assert_eq!(parse_fg_signals(Some(" end ")), SIGNAL_END_OF_FRAME);
+        assert_eq!(parse_fg_signals(Some("TYPE")), SIGNAL_FG_FRAME_TYPE);
+        assert_eq!(parse_fg_signals(Some("both")), SIGNAL_FG_FRAME_TYPE | SIGNAL_END_OF_FRAME);
+        assert_eq!(parse_fg_signals(Some("none")), 0);
     }
 }

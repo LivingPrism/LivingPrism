@@ -528,6 +528,18 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     // Cleanly shut down NVIDIA NGX and Streamline before terminating the process.
     larp_gpu::shutdown_nvidia();
+    larp_core::logging::shutdown();
+    // Flush LLVM instrumentation counters before `TerminateProcess` bypasses `atexit`.
+    #[cfg(feature = "pgo-gen")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: Provided by compiler-rt `profiler_builtins` in `-Cprofile-generate` builds.
+        unsafe {
+            let _ = __llvm_profile_write_file();
+        }
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

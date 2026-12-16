@@ -152,6 +152,53 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// Watchdog for stuck driver pre-tick Reflex sleeps (`LARP_TICK_SLEEP_GUARD`,
+/// default ON; `0`/`off`/`false`/`no` disables). If 3 consecutive sleeps exceed
+/// 250 ms, trips for the remainder of the session so NVIDIA RTX 20/30/40/50
+/// drivers cannot deadlock the game tick thread.
+/// Adapted from Kelvaroq `presentation/reflex/sleep_guard.rs` (GPL-3.0-or-later).
+mod sleep_guard {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    pub(super) const LONG_US: u64 = 250_000;
+    pub(super) const LIMIT: u32 = 3;
+
+    static RUN: AtomicU32 = AtomicU32::new(0);
+    static TRIPPED: AtomicBool = AtomicBool::new(false);
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| on_by(std::env::var("LARP_TICK_SLEEP_GUARD").ok().as_deref()))
+    }
+
+    pub(super) fn on_by(value: Option<&str>) -> bool {
+        !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    }
+
+    pub(super) fn step(run: u32, slept_us: u64) -> (u32, bool) {
+        if slept_us > LONG_US {
+            let run = run.saturating_add(1);
+            (run, run >= LIMIT)
+        } else {
+            (0, false)
+        }
+    }
+
+    pub(super) fn note(slept_us: u64) -> bool {
+        if !on() || TRIPPED.load(Relaxed) {
+            return false;
+        }
+        let (run, trip) = step(RUN.load(Relaxed), slept_us);
+        RUN.store(run, Relaxed);
+        trip && !TRIPPED.swap(true, Relaxed)
+    }
+
+    pub(super) fn tripped() -> bool {
+        TRIPPED.load(Relaxed)
+    }
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = wanted_now();
@@ -163,15 +210,31 @@ pub fn status() -> String {
         _ if wanted != Mode::Off as u8 && !submitting().active => {
             larp_core::i18n::text("status.reflex_refused").to_owned()
         }
+        _ if sleep_guard::tripped() => {
+            "Off: driver sleep stalled frames (LARP_TICK_SLEEP_GUARD=0 keeps it).".to_owned()
+        }
         _ => String::new(),
     }
 }
 
-/// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
+fn resolved_mode(asked: u8, tripped: bool, streamline_fg: bool) -> u8 {
+    if tripped {
+        Mode::Off as u8
+    } else if asked == Mode::Off as u8 && streamline_fg {
+        Mode::On as u8
+    } else {
+        asked
+    }
+}
+
+/// The mode asked for; off if the sleep hang watchdog tripped, else at least on
+/// while Streamline generates frames, which needs Reflex.
 fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    resolved_mode(
+        WANTED.load(Relaxed),
+        sleep_guard::tripped(),
+        crate::slfg::live() && crate::dlssfg::asked_count() != 0,
+    )
 }
 
 fn apply_mode() {
@@ -462,7 +525,7 @@ pub fn tick_begin() {
     let policy = sleep_policy();
     if let Some(Ok(api)) = API.get() {
         let direct_dlssfg = !api.streamline && crate::dlssfg::direct_ngx_active();
-        if should_sleep(policy, api.streamline, direct_dlssfg) {
+        if !sleep_guard::tripped() && should_sleep(policy, api.streamline, direct_dlssfg) {
             let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
             let before = Instant::now();
             let refused = if api.streamline {
@@ -474,8 +537,21 @@ pub fn tick_begin() {
             if refused {
                 REFUSED.fetch_add(1, Relaxed);
             }
-            slept(before.elapsed().as_micros() as u64);
-        } else if direct_dlssfg && policy == SleepPolicy::Auto {
+            let us = before.elapsed().as_micros() as u64;
+            slept(us);
+            if sleep_guard::note(us) {
+                let route = if api.streamline { "Streamline" } else { "NVAPI" };
+                tracing::warn!(
+                    route,
+                    slept_ms = us / 1_000,
+                    "Reflex: driver sleep before the game tick lasted over {} ms {} times in a row; \
+                     bypassing further Reflex sleeps for the rest of the session \
+                     (LARP_TICK_SLEEP_GUARD=0 keeps it)",
+                    sleep_guard::LONG_US / 1_000,
+                    sleep_guard::LIMIT,
+                );
+            }
+        } else if !sleep_guard::tripped() && direct_dlssfg && policy == SleepPolicy::Auto {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::info!(
@@ -987,5 +1063,34 @@ mod tests {
         assert_eq!(s.in_flight.pop_front(), Some((10, true)));
         assert_eq!(s.in_flight.pop_front(), Some((11, true)));
         assert_eq!(s.in_flight.pop_front(), None);
+    }
+
+    #[test]
+    fn sleep_guard_trips_only_after_three_consecutive_long_sleeps() {
+        assert!(sleep_guard::on_by(None));
+        assert!(sleep_guard::on_by(Some("")));
+        assert!(sleep_guard::on_by(Some("1")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!sleep_guard::on_by(Some(off)), "{off:?}");
+        }
+
+        // Exact boundary (250 ms) does not count as stuck; strictly > 250 ms does.
+        assert_eq!(sleep_guard::step(0, sleep_guard::LONG_US), (0, false));
+        let (r, trip) = sleep_guard::step(0, sleep_guard::LONG_US + 1);
+        assert_eq!((r, trip), (1, false));
+        let (r, trip) = sleep_guard::step(r, sleep_guard::LONG_US + 50_000);
+        assert_eq!((r, trip), (2, false));
+        // A normal sleep resets the streak.
+        assert_eq!(sleep_guard::step(r, 8_000), (0, false));
+        // Three consecutive stuck sleeps trip the guard.
+        let (r, trip) = sleep_guard::step(2, sleep_guard::LONG_US + 1);
+        assert_eq!((r, trip), (3, true));
+
+        // Tripped guard forces Mode::Off even when Streamline FG is active.
+        assert_eq!(resolved_mode(Mode::On as u8, true, false), Mode::Off as u8);
+        assert_eq!(resolved_mode(Mode::Boost as u8, true, true), Mode::Off as u8);
+        assert_eq!(resolved_mode(Mode::Off as u8, false, true), Mode::On as u8);
+        assert_eq!(resolved_mode(Mode::Off as u8, false, false), Mode::Off as u8);
+        assert_eq!(resolved_mode(Mode::Boost as u8, false, false), Mode::Boost as u8);
     }
 }
