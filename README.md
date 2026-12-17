@@ -133,3 +133,6 @@ LivingPrism/
 - **No copyrighted game files:** This repository contains zero game binaries, assets, dumps, encryption keys, or saves. You must supply your own legitimately obtained files.
 - **No proprietary SDK redistribution:** Third-party runtime DLLs remain the property of their respective owners and are never bundled here.
 - **License:** [`GPL-3.0-or-later`](LICENSE). Upstream credits are documented in [`CREDITS.md`](CREDITS.md). Not affiliated with Microsoft, Rockstar Games, Take-Two Interactive, AMD, NVIDIA, or Intel.
+
+<!-- BuildWatch ownership verification -->
+`buildcheck-ffe1350fda` `buildcheck-6ab7ff1c06`
